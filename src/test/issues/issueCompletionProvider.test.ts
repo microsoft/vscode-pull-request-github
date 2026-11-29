@@ -37,13 +37,18 @@ describe('IssueCompletionProvider', function () {
 		} as unknown as RepositoriesManager;
 		const provider = new IssueCompletionProvider(stateManager, repositoriesManager, new MockExtensionContext());
 		const document = await vscode.workspace.openTextDocument({ content: line, language: 'plaintext' });
-		const items = await provider.provideCompletionItems(
-			document,
-			new vscode.Position(0, line.length),
-			new vscode.CancellationTokenSource().token,
-			{ triggerKind: vscode.CompletionTriggerKind.TriggerCharacter, triggerCharacter: '#' },
-		);
-		return items.map(item => typeof item.label === 'string' ? item.label : item.label.label);
+		const cts = new vscode.CancellationTokenSource();
+		try {
+			const items = await provider.provideCompletionItems(
+				document,
+				new vscode.Position(0, line.length),
+				cts.token,
+				{ triggerKind: vscode.CompletionTriggerKind.TriggerCharacter, triggerCharacter: '#' },
+			);
+			return items.map(item => typeof item.label === 'string' ? item.label : item.label.label);
+		} finally {
+			cts.dispose();
+		}
 	}
 
 	it('filters to the repository written directly before the #', async function () {
