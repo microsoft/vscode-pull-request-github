@@ -51,7 +51,7 @@ describe('Submodule changes', function () {
 			head: { sha: 'head' },
 			base: { sha: 'base' },
 			mergeBase: 'base',
-			githubRepository: { remote: { remoteName: 'origin' }, getFile },
+			githubRepository: { rootUri: repository.rootUri, remote: { remoteName: 'origin' }, getFile },
 			fileChanges: new Map(),
 			fileChangeViewedState: {},
 			reviewThreadsCache: [],

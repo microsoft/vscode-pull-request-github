@@ -21,15 +21,16 @@ describe('InMemPRFileSystemProvider', function () {
 		try {
 			const uris = ['repoA', 'repoB'].map(name => {
 				const remote = { url: `https://github.com/owner/${name}`, remoteName: 'origin' };
-				const pr = { number: 63, remote } as PullRequestModel;
+				const rootUri = vscode.Uri.file(`/work/${name}`);
+				const pr = { number: 63, remote, githubRepository: { rootUri, remote } } as PullRequestModel;
 				const manager = sandbox.createStubInstance(FolderRepositoryManager);
 				manager.findRepo.callsFake(predicate => {
-					const repo = { remote } as GitHubRepository;
+					const repo = { rootUri, remote } as GitHubRepository;
 					return predicate(repo) ? repo : undefined;
 				});
 				const uri = vscode.Uri.from({
 					scheme: 'pr', path: `/work/${name}/Makefile`,
-					query: JSON.stringify({ prNumber: 63, remoteName: 'origin' }),
+					query: JSON.stringify({ prNumber: 63, remoteName: 'origin', repositoryRoot: rootUri.toString() }),
 				});
 				reposManager.getManagerForFile.withArgs(uri).returns(manager as unknown as FolderRepositoryManager);
 				registrations.push(provider.registerTextDocumentContentProvider(pr, async () => name));
@@ -41,6 +42,31 @@ describe('InMemPRFileSystemProvider', function () {
 			assert.strictEqual(new TextDecoder().decode(await provider.readFile(uris[1])), 'repoB');
 		} finally {
 			registrations.forEach(registration => registration.dispose());
+			sandbox.restore();
+		}
+	});
+
+	it('reads a registered PR after the remote URL of its repository is normalized', async function () {
+		const sandbox = createSandbox();
+		const reposManager = sandbox.createStubInstance(RepositoriesManager);
+		const provider = new InMemPRFileSystemProvider(reposManager as unknown as RepositoriesManager, undefined!, undefined!);
+		const rootUri = vscode.Uri.file('/work/repoA');
+		const remote = { url: 'git@github.com:owner/repo.git', remoteName: 'origin' };
+		const repository = { rootUri, remote } as GitHubRepository;
+		const manager = sandbox.createStubInstance(FolderRepositoryManager);
+		manager.findRepo.callsFake(predicate => predicate(repository) ? repository : undefined);
+		const uri = vscode.Uri.from({
+			scheme: 'pr', path: '/work/repoA/Makefile',
+			query: JSON.stringify({ prNumber: 63, remoteName: 'origin', repositoryRoot: rootUri.toString() }),
+		});
+		reposManager.getManagerForFile.returns(manager as unknown as FolderRepositoryManager);
+		const registration = provider.registerTextDocumentContentProvider(
+			{ number: 63, remote, githubRepository: repository } as PullRequestModel, async () => 'content');
+		try {
+			repository.remote = { ...remote, url: 'https://github.com/owner/repo' } as GitHubRepository['remote'];
+			assert.strictEqual(new TextDecoder().decode(await provider.readFile(uri)), 'content');
+		} finally {
+			registration.dispose();
 			sandbox.restore();
 		}
 	});

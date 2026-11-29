@@ -17,6 +17,11 @@ import { FolderRepositoryManager, ReposManagerState } from '../github/folderRepo
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
 
+// The remote URL is left out because it can be rewritten after a provider is registered, e.g. from SSH to HTTPS.
+function getProviderKey(repositoryRoot: string, remoteName: string, prNumber: number): string {
+	return createPRNodeIdentifier({ remote: `${repositoryRoot}#${remoteName}`, prNumber });
+}
+
 export class InMemPRFileSystemProvider extends RepositoryFileSystemProvider {
 	private _prFileChangeContentProviders: { [key: string]: (uri: vscode.Uri) => Promise<string | Uint8Array> } = {};
 
@@ -28,7 +33,7 @@ export class InMemPRFileSystemProvider extends RepositoryFileSystemProvider {
 		pr: PullRequestModel,
 		provider: (uri: vscode.Uri) => Promise<string | Uint8Array>,
 	): vscode.Disposable {
-		const key = createPRNodeIdentifier({ remote: pr.remote.url, prNumber: pr.number });
+		const key = getProviderKey(pr.githubRepository.rootUri.toString(), pr.githubRepository.remote.remoteName, pr.number);
 		this._prFileChangeContentProviders[key] = provider;
 
 		return {
@@ -123,7 +128,7 @@ export class InMemPRFileSystemProvider extends RepositoryFileSystemProvider {
 		if (!repo) {
 			return;
 		}
-		const key = createPRNodeIdentifier({ remote: repo.remote.url, prNumber: params.prNumber });
+		const key = getProviderKey(repo.rootUri.toString(), params.remoteName, params.prNumber);
 		const provider = this._prFileChangeContentProviders[key];
 		if (provider) {
 			const content = await provider(uri);

@@ -19,7 +19,7 @@ import { GitHubRemote, Remote } from '../common/remote';
 import { GITHUB_ENTERPRISE, URI, URIS } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { EventType } from '../common/timelineEvent';
-import { fromRepoUri, Schemes } from '../common/uri';
+import { fromPRUri, fromRepoUri, Schemes } from '../common/uri';
 import { compareIgnoreCase, formatError, isDescendant } from '../common/utils';
 import { EXTENSION_ID } from '../constants';
 
@@ -213,6 +213,13 @@ export class RepositoriesManager extends Disposable {
 		const folderManagers = this._folderManagers
 			.slice()
 			.sort((a, b) => b.repository.rootUri.path.length - a.repository.rootUri.path.length);
+
+		// A PR URI names the repository it was opened from, which the file path cannot tell apart from a nested repository.
+		const repositoryRoot = (uri.scheme === Schemes.Pr) ? fromPRUri(uri)?.repositoryRoot : undefined;
+		const originManager = repositoryRoot ? folderManagers.find(manager => manager.repository.rootUri.toString() === repositoryRoot) : undefined;
+		if (originManager) {
+			return originManager;
+		}
 
 		for (const folderManager of folderManagers) {
 			const managerPath = folderManager.repository.rootUri.path;
