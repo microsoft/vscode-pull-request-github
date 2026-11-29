@@ -600,8 +600,9 @@ describe('ReviewCommentController', function () {
 		it('enables file comments for deleted files (#9207)', async function () {
 			const fileName = 'data/deleted.json';
 			const uri = vscode.Uri.parse(`${repository.rootUri.toString()}/${fileName}`);
+			const modifiedFileUri = toReviewUri(uri, undefined, undefined, '', false, { base: false }, repository.rootUri);
 			const reviewModel = new ReviewModel();
-			const localFileChanges = [createLocalFileChange(uri, fileName, repository.rootUri, GitChangeType.DELETE)];
+			const localFileChanges = [createLocalFileChange(modifiedFileUri, fileName, repository.rootUri, GitChangeType.DELETE)];
 			reviewModel.localFileChanges = localFileChanges;
 			sinon.stub(manager, 'activePullRequest').get(() => activePullRequest);
 			sinon.stub(activePullRequest, 'isResolved').returns(true);
@@ -617,7 +618,7 @@ describe('ReviewCommentController', function () {
 			);
 			context.subscriptions.push(reviewCommentController, ...localFileChanges);
 
-			const document = { uri, lineCount: 0 } as vscode.TextDocument;
+			const document = { uri: modifiedFileUri, lineCount: 0 } as vscode.TextDocument;
 			const result = await reviewCommentController.provideCommentingRanges(document, new vscode.CancellationTokenSource().token);
 
 			assert.deepStrictEqual(result, { ranges: [], enableFileComments: true });

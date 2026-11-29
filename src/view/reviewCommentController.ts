@@ -636,6 +636,10 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 				return false;
 			}
 
+			if (fileChange.status === GitChangeType.DELETE && fileChange.filePath.toString() === uri.toString()) {
+				return true;
+			}
+
 			if (fileChange.fileName !== query.path) {
 				if (!((fileChange.change instanceof InMemFileChange) && fileChange.change.previousFileName === query.path)) {
 					return false;
