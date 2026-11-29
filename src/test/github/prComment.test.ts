@@ -133,6 +133,7 @@ describe('permalink replacement', function () {
 
 		const replaced: string = await (comment as any).replacePermalink(`Compare ${first} and ${second}`);
 
-		assert.deepStrictEqual(replaced.match(/^\[.*$/gm), [`[src/a.ts](${first})`, `[src/b.ts](${second})`]);
+		const expanded = (file: string, permalink: string, lines: string) => `\n***\n[${file}](${permalink})\n\n${lines}\n\`\`\`\ncontents of ${file}\n\`\`\`\n***`;
+		assert.strictEqual(replaced, `Compare ${expanded('src/a.ts', first, 'Line 1 in `5cf56bc`')} and ${expanded('src/b.ts', second, 'Lines 2 to 3 in `5cf56bc`')}`);
 	});
 });
