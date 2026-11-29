@@ -5,6 +5,7 @@
 
 import { default as assert } from 'assert';
 import * as vscode from 'vscode';
+import { EXTENSION_ID } from '../../constants';
 import { COMMIT_SHA_EXPRESSION, GHPRComment, GHPRCommentThread, replaceImages } from '../../github/prComment';
 import { GitHubRepository } from '../../github/githubRepository';
 import { AccountType } from '../../github/interface';
@@ -120,7 +121,10 @@ describe('permalink replacement', function () {
 		} as unknown as GitHubRepository;
 		const document = await vscode.workspace.openTextDocument({ content: '' });
 		const thread = { uri: document.uri, comments: [] } as unknown as GHPRCommentThread;
-		const comment = new GHPRComment(new MockExtensionContext(), {
+		const context = new MockExtensionContext();
+		// Load the emojis from the extension, not from the test folder, so a failed load isn't cached for later tests
+		context.extensionUri = vscode.extensions.getExtension(EXTENSION_ID)!.extensionUri;
+		const comment = new GHPRComment(context, {
 			id: 1,
 			graphNodeId: 'comment-1',
 			body: '',
