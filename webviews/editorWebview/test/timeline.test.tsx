@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { default as assert } from 'assert';
+import { readFileSync } from 'fs';
+import * as path from 'path';
 import * as React from 'react';
 import { cleanup, render } from 'react-testing-library';
 import { createSandbox, SinonSandbox } from 'sinon';
@@ -167,6 +169,33 @@ describe('Timeline', function () {
 			'https://github.com/octo/repo/commit/1234567890',
 			'https://github.com/octo/repo/commit/abcdef0123',
 		]);
+	});
+
+	it('styles the headers of comments in a review like other comment headers', function () {
+		const styles = ['common/common.css', 'editorWebview/index.css'].map(file => {
+			const style = document.createElement('style');
+			style.textContent = readFileSync(path.resolve('webviews', file), 'utf8');
+			return document.head.appendChild(style);
+		});
+		try {
+			const view = renderTimeline([{
+				id: 1, event: EventType.Reviewed, submittedAt: start, body: '', htmlUrl: '', user: bob, authorAssociation: 'MEMBER', state: 'COMMENTED',
+				comments: [{
+					id: 2, pullRequestReviewId: 1, path: 'file.ts', position: 1, diffHunk: '', body: '### Heading', bodyHTML: '<h3>Heading</h3>',
+					url: '', htmlUrl: '', graphNodeId: 'comment', createdAt: start, user: carol,
+				}],
+			}]);
+
+			const [reviewHeader, commentHeader] = Array.from(view.container.querySelectorAll('.review-comment-header'), header => {
+				const { fontSize, fontWeight, lineHeight, marginTop, marginBottom } = window.getComputedStyle(header);
+				return { fontSize, fontWeight, lineHeight, marginTop, marginBottom };
+			});
+			assert(commentHeader);
+			assert.deepStrictEqual(commentHeader, reviewHeader);
+			assert.strictEqual(window.getComputedStyle(view.container.querySelector('.markdown-body h3')!).fontSize, '1.25em');
+		} finally {
+			styles.forEach(style => style.remove());
+		}
 	});
 
 	it('renders review dismissal, auto-merge, and merge queue events with their reasons', function () {
