@@ -1963,10 +1963,10 @@ h3 {
 	font-weight: normal;
 }
 
-/* Markdown headings, lists, and inline code follow github.com's markdown styles. The headers of comments in a review are in their review's comment body. */
+/* Markdown headings, lists, and inline code follow github.com's markdown styles. The headers of comments in a review are in their review's comment body; :where keeps excluding them from raising specificity above the .markdown-body edge margin resets. */
 .comment-body h1,
 .comment-body h2,
-.comment-body h3:not(.review-comment-header),
+.comment-body h3:where(:not(.review-comment-header)),
 .comment-body h4,
 .comment-body h5,
 .comment-body h6 {
@@ -1992,7 +1992,7 @@ h3 {
 	font-size: 1.5em;
 }
 
-.comment-body h3:not(.review-comment-header) {
+.comment-body h3:where(:not(.review-comment-header)) {
 	font-size: 1.25em;
 }
 
