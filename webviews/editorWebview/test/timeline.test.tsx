@@ -242,15 +242,21 @@ describe('Timeline', function () {
 			stylesheet.remove();
 		});
 
-		// jsdom doesn't expand the `border-radius` shorthand into per-corner longhands.
-		function bottomRadii(style: CSSStyleDeclaration) {
-			return [style.borderBottomLeftRadius || style.borderRadius, style.borderBottomRightRadius || style.borderRadius];
+		// jsdom neither expands the `border-radius` shorthand into per-corner longhands nor resolves `inherit`.
+		function computedRadius(element: Element, corner: 'borderBottomLeftRadius' | 'borderBottomRightRadius'): string {
+			const style = window.getComputedStyle(element);
+			const radius = style[corner] || style.borderRadius;
+			return radius === 'inherit' && element.parentElement ? computedRadius(element.parentElement, corner) : radius;
+		}
+
+		function bottomRadii(element: Element) {
+			return [computedRadius(element, 'borderBottomLeftRadius'), computedRadius(element, 'borderBottomRightRadius')];
 		}
 
 		function assertBottomCornersMatch(element: Element, container: Element) {
-			const outer = bottomRadii(window.getComputedStyle(container));
+			const outer = bottomRadii(container);
 			assert(outer.every(radius => radius && radius !== '0px'), `container should have rounded bottom corners, got ${outer}`);
-			assert.deepStrictEqual(bottomRadii(window.getComputedStyle(element)), outer);
+			assert.deepStrictEqual(bottomRadii(element), outer);
 		}
 
 		it('rounds empty review headers, including when a live announcement is present', function () {
