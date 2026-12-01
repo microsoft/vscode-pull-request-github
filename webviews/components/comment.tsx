@@ -11,7 +11,7 @@ import { nbsp, Spaced } from './space';
 import { Timestamp } from './timestamp';
 import { AuthorLink, Avatar } from './user';
 import { IComment } from '../../src/common/comment';
-import { CommentEvent, EventType, ReviewEvent } from '../../src/common/timelineEvent';
+import { CommentEvent, EventType, ReviewEvent, ReviewStateValue } from '../../src/common/timelineEvent';
 import { GithubItemStateEnum } from '../../src/github/interface';
 import { OverviewItemPreview, PullRequest, ReviewCommentContext, ReviewType } from '../../src/github/views';
 import { ariaAnnouncementForReview } from '../common/aria';
@@ -238,15 +238,18 @@ function isIComment(comment: any): comment is IComment {
 		typeof comment.body === 'string' && typeof comment.diffHunk === 'string';
 }
 
-const DESCRIPTORS = {
+const DESCRIPTORS: { [state in ReviewStateValue]: string } = {
 	REQUESTED: 'will review',
 	PENDING: 'will review',
 	COMMENTED: 'reviewed',
 	CHANGES_REQUESTED: 'requested changes',
 	APPROVED: 'approved',
+	DISMISSED: 'reviewed',
 };
 
-const reviewDescriptor = (state: keyof typeof DESCRIPTORS) => DESCRIPTORS[state];
+// Like github.com, a dismissed review is described by the state it had before it was dismissed.
+const reviewDescriptor = ({ state, stateBeforeDismissal }: ReviewEvent) =>
+	state === 'DISMISSED' ? `previously ${DESCRIPTORS[stateBeforeDismissal ?? state]}` : DESCRIPTORS[state];
 
 function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collapsed, collapseToggle, children }: CommentBoxProps) {
 	const asNotPullRequest = comment as Partial<IComment | ReviewEvent | CommentEvent>;
@@ -267,7 +270,7 @@ function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collaps
 
 						{createdAt ? (
 							<>
-								{(isReviewEvent(comment) && comment.state) ? reviewDescriptor(comment.state) : 'commented'}
+								{(isReviewEvent(comment) && comment.state) ? reviewDescriptor(comment) : 'commented'}
 								{nbsp}
 								<Timestamp href={htmlUrl} date={createdAt} />
 							</>

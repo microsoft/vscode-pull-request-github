@@ -12,7 +12,7 @@ import { createSandbox, SinonSandbox } from 'sinon';
 
 import { AccountBuilder } from './builder/account';
 import { PullRequestBuilder } from './builder/pullRequest';
-import { AssignEvent, EventType, TimelineEvent } from '../../../src/common/timelineEvent';
+import { AssignEvent, EventType, ReviewEvent, ReviewStateValue, TimelineEvent } from '../../../src/common/timelineEvent';
 import { ITeam } from '../../../src/github/interface';
 import { PRContext, default as PullRequestContext } from '../../common/context';
 import { Timeline } from '../../components/timeline';
@@ -223,5 +223,19 @@ describe('Timeline', function () {
 			'Pull request was converted to draft',
 			'Checks failed',
 		]);
+	});
+
+	it('describes dismissed reviews by their state before the dismissal', function () {
+		const dismissedReview = (id: number, stateBeforeDismissal?: ReviewStateValue): ReviewEvent => ({
+			id, event: EventType.Reviewed, comments: [], submittedAt: start, body: '', htmlUrl: '', user: bob, authorAssociation: 'MEMBER',
+			state: 'DISMISSED', stateBeforeDismissal,
+		});
+		const view = renderTimeline([dismissedReview(1, 'APPROVED'), dismissedReview(2, 'CHANGES_REQUESTED'), dismissedReview(3)]);
+
+		const headers = Array.from(view.container.querySelectorAll('.review-comment-header'), header => header.textContent!.replace(/\s+/g, ' '));
+		assert.strictEqual(headers.length, 3);
+		assert(headers[0].includes('bob (member) previously approved'), headers[0]);
+		assert(headers[1].includes('bob (member) previously requested changes'), headers[1]);
+		assert(headers[2].includes('bob (member) previously reviewed'), headers[2]);
 	});
 });
