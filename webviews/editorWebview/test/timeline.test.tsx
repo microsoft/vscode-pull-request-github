@@ -258,9 +258,15 @@ describe('Timeline', function () {
 			return [computedRadius(element, 'borderBottomLeftRadius'), computedRadius(element, 'borderBottomRightRadius')];
 		}
 
+		function isRounded(radius: string) {
+			// A corner radius may be one or two lengths (horizontal and vertical); all must be non-zero.
+			const lengths = radius.trim().split(/\s+/).map(parseFloat);
+			return lengths.length > 0 && lengths.every(length => length > 0);
+		}
+
 		function assertBottomCornersMatch(element: Element, container: Element) {
 			const outer = bottomRadii(container);
-			assert(outer.every(radius => radius && radius !== '0px'), `container should have rounded bottom corners, got ${outer}`);
+			assert(outer.every(isRounded), `container should have rounded bottom corners, got ${outer}`);
 			assert.deepStrictEqual(bottomRadii(element), outer);
 		}
 
