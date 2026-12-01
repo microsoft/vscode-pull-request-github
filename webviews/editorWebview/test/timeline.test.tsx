@@ -42,7 +42,7 @@ function renderTimeline(events: TimelineEvent[]) {
 	const context = new PRContext(pr);
 	return render(
 		<PullRequestContext.Provider value={context}>
-			<Timeline events={events} isIssue={false} />
+			<div id="main"><Timeline events={events} isIssue={false} /></div>
 		</PullRequestContext.Provider>
 	);
 }
@@ -237,5 +237,131 @@ describe('Timeline', function () {
 		assert(headers[0].includes('bob (member) previously approved'), headers[0]);
 		assert(headers[1].includes('bob (member) previously requested changes'), headers[1]);
 		assert(headers[2].includes('bob (member) previously reviewed'), headers[2]);
+	});
+
+	describe('review group corners', function () {
+		let stylesheet: HTMLStyleElement;
+		let stylesheetText: string;
+		let dateSandbox: SinonSandbox;
+		const review: ReviewEvent = {
+			id: 1, event: EventType.Reviewed, comments: [], submittedAt: start, body: '', htmlUrl: '',
+			user: alice, authorAssociation: 'MEMBER', state: 'APPROVED',
+		};
+
+		before(function () {
+			stylesheetText = readFileSync(path.resolve('webviews', 'editorWebview', 'index.css'), 'utf8');
+		});
+
+		beforeEach(function () {
+			// Only `Date` is faked: live announcements are limited to reviews submitted in the last minute.
+			dateSandbox = createSandbox();
+			dateSandbox.useFakeTimers({ now: new Date(anHourLater), toFake: ['Date'] });
+			stylesheet = document.createElement('style');
+			stylesheet.textContent = stylesheetText;
+			document.head.appendChild(stylesheet);
+		});
+
+		afterEach(function () {
+			stylesheet.remove();
+			dateSandbox.restore();
+		});
+
+		// Review threads render their comments as nested `.review-comment` elements; keep only the review cards.
+		function reviewCards(container: Element): Element[] {
+			return Array.from(container.querySelectorAll('#main .review-comment')).filter(card => !card.parentElement?.closest('.review-comment'));
+		}
+
+		// jsdom neither expands the `border-radius` shorthand into per-corner longhands nor resolves `inherit`.
+		function computedRadius(element: Element, corner: 'borderBottomLeftRadius' | 'borderBottomRightRadius'): string {
+			const style = window.getComputedStyle(element);
+			const radius = style[corner] || style.borderRadius;
+			return radius === 'inherit' && element.parentElement ? computedRadius(element.parentElement, corner) : radius;
+		}
+
+		function bottomRadii(element: Element) {
+			return [computedRadius(element, 'borderBottomLeftRadius'), computedRadius(element, 'borderBottomRightRadius')];
+		}
+
+		function isRounded(radius: string) {
+			// A corner radius may be one or two lengths (horizontal and vertical, optionally slash-separated); all must be non-zero.
+			const lengths = radius.split(/[\s/]+/).filter(Boolean).map(parseFloat);
+			return lengths.length > 0 && lengths.every(length => length > 0);
+		}
+
+		function assertBottomCornersMatch(element: Element, container: Element) {
+			const outer = bottomRadii(container);
+			assert(outer.every(isRounded), `container should have rounded bottom corners, got ${outer}`);
+			assert.deepStrictEqual(bottomRadii(element), outer);
+		}
+
+		it('rounds empty review headers, including when a live announcement is present', function () {
+			const view = renderTimeline([
+				{ ...review, submittedAt: start },
+				{ ...review, id: 2, submittedAt: anHourLater },
+				{ ...review, id: 3, submittedAt: oneMinuteLater, bodyHTML: '<p>Looks good</p>' },
+				// `CommentBody` still renders a body box for whitespace-only content.
+				{ ...review, id: 4, submittedAt: oneMinuteLater, body: '   ' },
+			]);
+			const cards = reviewCards(view.container);
+			assert.strictEqual(cards.length, 4);
+			const emptyCards = cards.filter(card => !card.querySelector('.comment-body'));
+			const cardsWithBody = cards.filter(card => card.querySelector('.comment-body'));
+			assert.strictEqual(emptyCards.length, 2);
+			assert.strictEqual(cardsWithBody.length, 2);
+			assert.strictEqual(emptyCards.filter(card => card.querySelector('[role="alert"]')).length, 1);
+
+			const themes = ['vscode-light', 'vscode-dark', 'vscode-high-contrast'];
+			const originalBodyClassName = document.body.className;
+			for (const theme of themes) {
+				document.body.classList.remove(...themes);
+				document.body.classList.add(theme);
+				try {
+					for (const card of emptyCards) {
+						assertBottomCornersMatch(card.querySelector('.review-comment-header')!, card);
+					}
+					for (const card of cardsWithBody) {
+						const header = window.getComputedStyle(card.querySelector('.review-comment-header')!);
+						assert.strictEqual(header.borderBottomLeftRadius, '0px');
+						assert.strictEqual(header.borderBottomRightRadius, '0px');
+					}
+				} finally {
+					document.body.className = originalBodyClassName;
+				}
+			}
+		});
+
+		it('rounds pending review forms and collapsed threads without rounding expanded thread headers', function () {
+			const reviewWithThread: ReviewEvent = {
+				...review, id: 2, state: 'COMMENTED',
+				comments: [{
+					id: 10, pullRequestReviewId: 2, threadId: 'thread', path: 'file.ts', position: 1, body: 'Please change this',
+					bodyHTML: '<p>Please change this</p>', diffHunk: '', url: '', htmlUrl: '',
+					graphNodeId: 'comment-10', createdAt: '', user: bob, isResolved: true,
+				}],
+			};
+			const view = renderTimeline([
+				{ ...review, submittedAt: start, state: 'PENDING' },
+				{ ...reviewWithThread, submittedAt: oneMinuteLater },
+				{ ...reviewWithThread, id: 3, submittedAt: anHourLater, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
+			]);
+			const cards = reviewCards(view.container);
+			assert.strictEqual(cards.length, 3);
+			const pendingForms = cards.map(card => card.querySelector(':scope > .review-comment-container > form')).filter(form => form);
+			assert.strictEqual(pendingForms.length, 1);
+			assertBottomCornersMatch(pendingForms[0]!, pendingForms[0]!.closest('.review-comment')!);
+
+			const threads = Array.from(view.container.querySelectorAll('#main .diff-container'));
+			const collapsedThreads = threads.filter(thread => !thread.textContent!.includes('Please change this'));
+			const expandedThreads = threads.filter(thread => thread.textContent!.includes('Please change this'));
+			assert.strictEqual(collapsedThreads.length, 1);
+			assert.strictEqual(expandedThreads.length, 1);
+			const thread = collapsedThreads[0];
+			assertBottomCornersMatch(thread.querySelector('.resolved-container')!, thread);
+			const expandedThread = expandedThreads[0];
+			const expandedHeader = window.getComputedStyle(expandedThread.querySelector('.resolved-container')!);
+			const expandedRadius = window.getComputedStyle(expandedThread).borderRadius;
+			assert.notStrictEqual(expandedHeader.borderBottomLeftRadius, expandedRadius);
+			assert.notStrictEqual(expandedHeader.borderBottomRightRadius, expandedRadius);
+		});
 	});
 });
