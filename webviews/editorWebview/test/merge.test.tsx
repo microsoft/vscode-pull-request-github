@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { default as assert } from 'assert';
+import { readFileSync } from 'fs';
+import * as path from 'path';
 import * as React from 'react';
 import { act, cleanup, fireEvent, render, wait } from 'react-testing-library';
 import { createSandbox, SinonFakeTimers, SinonSandbox } from 'sinon';
@@ -301,6 +303,34 @@ describe('Merge section', function () {
 		assert.strictEqual(summary?.querySelector('.merge-summary-detail')?.textContent, 'Review required · 1 required check failed · Branch out of date');
 		assert.deepStrictEqual(headings(view.container), ['Review required', 'Some checks failed', 'Branch is out of date']);
 		assert.strictEqual(view.container.querySelector('.passing-summary'), null, 'nothing is collapsed while merging is blocked');
+	});
+
+	it('centers the summary\'s icon above the icons of the requirements', function () {
+		// Parsing the editor's stylesheets in jsdom takes seconds.
+		this.timeout(30000);
+		const styles = ['common/common.css', 'editorWebview/index.css'].map(file => {
+			const style = document.createElement('style');
+			style.textContent = readFileSync(path.resolve('webviews', file), 'utf8');
+			return document.head.appendChild(style);
+		});
+		try {
+			const pr = new PullRequestBuilder()
+				.reviewRequirement({ count: 1, state: CheckState.Failure, approvals: [], requestedChanges: [] })
+				.build();
+
+			const view = renderSection(pr);
+
+			const iconCenter = (row: Element, icon: Element) =>
+				parseFloat(window.getComputedStyle(row).paddingLeft) + parseFloat(window.getComputedStyle(icon).width) / 2;
+			const summary = view.container.querySelector('#status-checks > .merge-summary')!;
+			const requirement = view.container.querySelector('#status-checks .status-item')!;
+			assert.strictEqual(
+				iconCenter(summary, summary.querySelector('.merge-summary-icon > .icon')!),
+				iconCenter(requirement, requirement.querySelector('.status-icon > .icon')!),
+			);
+		} finally {
+			styles.forEach(style => style.remove());
+		}
 	});
 
 	it('only presents required checks as blocking the merge', function () {
