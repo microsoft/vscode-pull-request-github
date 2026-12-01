@@ -11,6 +11,8 @@ const installJsDomGlobal = require('jsdom-global');
 
 async function main() {
 	const root = path.resolve(__dirname, '..');
+	// Webpack's default context and tests' fixture reads resolve relative to the repository root.
+	process.chdir(root);
 	const tests = glob.sync('webviews/**/test/**/*.test.{ts,tsx}', { cwd: root, absolute: true }).sort();
 	if (!tests.length) {
 		throw new Error('No webview test files found.');
