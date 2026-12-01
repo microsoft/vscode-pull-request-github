@@ -12,7 +12,7 @@ import { createSandbox, SinonSandbox } from 'sinon';
 
 import { AccountBuilder } from './builder/account';
 import { PullRequestBuilder } from './builder/pullRequest';
-import { AssignEvent, EventType, TimelineEvent } from '../../../src/common/timelineEvent';
+import { AssignEvent, EventType, ReviewEvent, TimelineEvent } from '../../../src/common/timelineEvent';
 import { ITeam } from '../../../src/github/interface';
 import { PRContext, default as PullRequestContext } from '../../common/context';
 import { Timeline } from '../../components/timeline';
@@ -42,7 +42,7 @@ function renderTimeline(events: TimelineEvent[]) {
 	const context = new PRContext(pr);
 	return render(
 		<PullRequestContext.Provider value={context}>
-			<Timeline events={events} isIssue={false} />
+			<div id="main"><Timeline events={events} isIssue={false} /></div>
 		</PullRequestContext.Provider>
 	);
 }
@@ -223,5 +223,90 @@ describe('Timeline', function () {
 			'Pull request was converted to draft',
 			'Checks failed',
 		]);
+	});
+
+	describe('review group corners', function () {
+		let stylesheet: HTMLStyleElement;
+		const review: ReviewEvent = {
+			id: 1, event: EventType.Reviewed, comments: [], submittedAt: start, body: '', htmlUrl: '',
+			user: alice, authorAssociation: 'MEMBER', state: 'APPROVED',
+		};
+
+		beforeEach(function () {
+			stylesheet = document.createElement('style');
+			stylesheet.textContent = readFileSync(path.resolve('webviews', 'editorWebview', 'index.css'), 'utf8');
+			document.head.appendChild(stylesheet);
+		});
+
+		afterEach(function () {
+			stylesheet.remove();
+		});
+
+		function assertBottomCornersMatch(element: Element, container: Element) {
+			const inner = window.getComputedStyle(element);
+			const outer = window.getComputedStyle(container);
+			const radius = outer.borderRadius;
+			assert(radius);
+			assert.deepStrictEqual(
+				[inner.borderBottomLeftRadius, inner.borderBottomRightRadius],
+				[outer.borderBottomLeftRadius || radius, outer.borderBottomRightRadius || radius],
+			);
+		}
+
+		it('rounds empty review headers, including when a live announcement is present', function () {
+			const now = Date.now();
+			const view = renderTimeline([
+				{ ...review, submittedAt: new Date(now - 120_000).toISOString() },
+				{ ...review, id: 2, submittedAt: new Date(now).toISOString() },
+				{ ...review, id: 3, body: 'Looks good', bodyHTML: '<p>Looks good</p>' },
+			]);
+			const cards = view.container.querySelectorAll('#main > .review-comment');
+			assert.strictEqual(cards.length, 3);
+			assert.strictEqual(cards[0].querySelector('[role="alert"]'), null);
+			assert(cards[1].querySelector('[role="alert"]'));
+
+			for (const theme of ['vscode-light', 'vscode-dark', 'vscode-high-contrast']) {
+				document.body.classList.add(theme);
+				try {
+					for (const card of [cards[0], cards[1]]) {
+						assertBottomCornersMatch(card.querySelector('.review-comment-header')!, card);
+					}
+					const headerWithBody = window.getComputedStyle(cards[2].querySelector('.review-comment-header')!);
+					assert.strictEqual(headerWithBody.borderBottomLeftRadius, '0px');
+					assert.strictEqual(headerWithBody.borderBottomRightRadius, '0px');
+				} finally {
+					document.body.classList.remove(theme);
+				}
+			}
+		});
+
+		it('rounds pending review forms and collapsed threads without rounding expanded thread headers', function () {
+			const reviewWithThread: ReviewEvent = {
+				...review, id: 2, state: 'COMMENTED',
+				comments: [{
+					id: 10, pullRequestReviewId: 2, threadId: 'thread', path: 'file.ts', position: 1, body: 'Please change this',
+					bodyHTML: '<p>Please change this</p>', diffHunk: '', url: '', htmlUrl: '',
+					graphNodeId: 'comment-10', createdAt: '', user: bob, isResolved: true,
+				}],
+			};
+			const view = renderTimeline([
+				{ ...review, state: 'PENDING' },
+				reviewWithThread,
+				{ ...reviewWithThread, id: 3, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
+			]);
+			const cards = view.container.querySelectorAll('#main > .review-comment');
+			const form = cards[0].querySelector('form')!;
+			assertBottomCornersMatch(form, cards[0]);
+
+			const thread = cards[1].querySelector('.diff-container')!;
+			const threadHeader = thread.querySelector('.resolved-container')!;
+			assertBottomCornersMatch(threadHeader, thread);
+			assert(view.getByText('Please change this'));
+			const expandedThread = cards[2].querySelector('.diff-container')!;
+			const expandedHeader = window.getComputedStyle(expandedThread.querySelector('.resolved-container')!);
+			const expandedRadius = window.getComputedStyle(expandedThread).borderRadius;
+			assert.notStrictEqual(expandedHeader.borderBottomLeftRadius, expandedRadius);
+			assert.notStrictEqual(expandedHeader.borderBottomRightRadius, expandedRadius);
+		});
 	});
 });
