@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.184.0
+
+### Changes
+
+- The merge section of the pull request overview starts with a summary of whether the pull request can be merged and, if it can't, what's blocking it.
+- The description in the pull request and issue overviews can be collapsed. Whether it's collapsed is remembered for the next pull request or issue you open.
+- Buttons and other actions in the pull request and issue overviews and the sidebar are disabled and show progress while they run.
+
+### Fixes
+
+- Rendering bugs in the checks section of the pull request overview, such as a doubled bottom border. https://github.com/microsoft/vscode-pull-request-github/issues/9216
+- The Metadata tab of the tabbed pull request overview is missing dividers. https://github.com/microsoft/vscode-pull-request-github/issues/9217
+
 ## 0.182.0
 
 ### Changes
