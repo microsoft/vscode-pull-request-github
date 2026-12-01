@@ -12,7 +12,6 @@
 	},
 	"enabledApiProposals": [
 		"activeComment",
-		"agentSessionsWorkspace",
 		"authIssuers",
 		"chatContextProvider",
 		"chatParticipantAdditions",
@@ -48,7 +47,7 @@
 	"publisher": "GitHub",
 	"engines": {
 		"node": ">=20",
-		"vscode": "^1.148.0"
+		"vscode": "^1.150.0"
 	},
 	"categories": [
 		"Other",
