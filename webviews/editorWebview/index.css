@@ -630,21 +630,33 @@ button.input-box {
 }
 
 #status-checks .merge-summary {
-	padding: 12px 16px;
+	position: relative;
+	/* The summary's icon is 8px wider than the requirements' icons, so 4px less padding centers it above them. */
+	padding: 12px 16px 12px 12px;
 	background: var(--vscode-panel-background);
 	border-bottom: 1px solid var(--vscode-editorHoverWidget-border);
 }
 
-#status-checks .merge-summary.ready {
-	box-shadow: inset 3px 0 0 var(--vscode-issues-open);
+/* The state is marked by a thin line along the edge, clear of the section's rounded corner. */
+#status-checks .merge-summary:is(.ready, .blocked, .draft)::before {
+	content: '';
+	position: absolute;
+	top: 8px;
+	bottom: 8px;
+	left: 0;
+	width: 1px;
 }
 
-#status-checks .merge-summary.blocked {
-	box-shadow: inset 3px 0 0 var(--vscode-errorForeground);
+#status-checks .merge-summary.ready::before {
+	background-color: var(--vscode-issues-open);
 }
 
-#status-checks .merge-summary.draft {
-	box-shadow: inset 3px 0 0 var(--vscode-pullRequests-draft);
+#status-checks .merge-summary.blocked::before {
+	background-color: var(--vscode-errorForeground);
+}
+
+#status-checks .merge-summary.draft::before {
+	background-color: var(--vscode-pullRequests-draft);
 }
 
 .passing-summary {
