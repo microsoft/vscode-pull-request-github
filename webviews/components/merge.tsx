@@ -14,10 +14,11 @@ import React, {
 import { AutoMerge, QueuedToMerge, StackAutoMerge } from './automergeSelect';
 import { ContextDropdown } from './contextDropdown';
 import { Dropdown } from './dropdown';
-import { checkIcon, chevronDownIcon, circleFilledIcon, closeIcon, gitMergeIcon, gitPullRequestDraftIcon, layersIcon, loadingIcon, outputIcon, skipIcon, syncIcon, warningIcon } from './icon';
+import { checkIcon, chevronDownIcon, circleFilledIcon, closeIcon, gitMergeIcon, gitPullRequestDraftIcon, layersIcon, loadingIcon, outputIcon, requestChangesIcon, skipIcon, syncIcon, warningIcon } from './icon';
 import { canUpdatePullRequestStack, isStackMembershipKnown, StackActions, StackSection, StackUpdateButton, useStackActions } from './pullRequestStack';
 import { Avatar } from './user';
 import { EventType, ReviewEvent } from '../../src/common/timelineEvent';
+import { groupBy } from '../../src/common/utils';
 import {
 	CheckState,
 	getStackMergeAllTarget,
@@ -151,7 +152,7 @@ const CheckCountSummary = ({ statuses }: { statuses: PullRequestCheckStatus[] })
 	);
 };
 
-const StatusChecks = ({ pr }: { pr: PullRequest }) => {
+const StatusChecks = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) => {
 	const { state, status } = pr;
 	const [showDetails, toggleDetails] = useReducer(
 		show => !show,
@@ -173,6 +174,31 @@ const StatusChecks = ({ pr }: { pr: PullRequest }) => {
 	if (state !== GithubItemStateEnum.Open || !status?.statuses.length) {
 		return null;
 	}
+	const toggle = (
+		<button
+			id="status-checks-display-button"
+			className="icon-button"
+			onClick={toggleDetails}
+			aria-expanded={showDetails}
+			aria-label={showDetails ? 'Hide status checks' : 'Show status checks'}
+			title={showDetails ? 'Hide status checks' : 'Show status checks'}
+		>
+			{chevronDownIcon}
+		</button>
+	);
+	const details = showDetails ? <StatusCheckDetails statuses={status.statuses} /> : null;
+	if (isSimple) {
+		return (
+			<div className="status-section">
+				<div className="status-item">
+					<StateIcon state={status.state} />
+					<p className="status-item-detail-text">{getSummaryLabel(status.statuses)}</p>
+					{toggle}
+				</div>
+				{details}
+			</div>
+		);
+	}
 	const { state: checksState, heading } = getChecksStatus(status.statuses);
 	return (
 		<StatusRow
@@ -180,25 +206,14 @@ const StatusChecks = ({ pr }: { pr: PullRequest }) => {
 			heading={heading}
 			// The list of checks shows each check's state, so the counts are only shown while it is hidden.
 			detail={showDetails ? undefined : <CheckCountSummary statuses={status.statuses} />}
-			trailing={
-				<button
-					id="status-checks-display-button"
-					className="icon-button"
-					onClick={toggleDetails}
-					aria-expanded={showDetails}
-					aria-label={showDetails ? 'Hide status checks' : 'Show status checks'}
-					title={showDetails ? 'Hide status checks' : 'Show status checks'}
-				>
-					{chevronDownIcon}
-				</button>
-			}
+			trailing={toggle}
 		>
-			{showDetails ? <StatusCheckDetails statuses={status.statuses} /> : null}
+			{details}
 		</StatusRow>
 	);
 };
 
-const WorkflowsAwaitingApproval = ({ pr }: { pr: PullRequest }) => {
+const WorkflowsAwaitingApproval = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) => {
 	const { approveWorkflowRuns } = useContext(PullRequestContext);
 	const [isBusy, run] = useBusyAction();
 	const workflowRunIds = pr.status?.workflowRunIdsAwaitingApproval;
@@ -208,12 +223,30 @@ const WorkflowsAwaitingApproval = ({ pr }: { pr: PullRequest }) => {
 
 	const approve = () => run(() => approveWorkflowRuns(workflowRunIds));
 	const isPlural = workflowRunIds.length > 1;
+	const heading = `${pluralize(workflowRunIds.length, 'workflow')} awaiting approval`;
+	const approveButton = pr.hasWritePermission
+		? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button>
+		: undefined;
+	if (isSimple) {
+		return (
+			<div className="status-section">
+				<div className="status-item">
+					<span className="workflow-approval-icon">{warningIcon}</span>
+					<div>
+						<p className="workflow-approval-heading">{heading}</p>
+						<p className="workflow-approval-description">{isPlural ? 'These workflows require' : 'This workflow requires'} approval from a maintainer.</p>
+					</div>
+					{approveButton ? <div className="button-container">{approveButton}</div> : null}
+				</div>
+			</div>
+		);
+	}
 	return (
 		<StatusRow
 			state="warning"
-			heading={`${pluralize(workflowRunIds.length, 'workflow')} awaiting approval`}
+			heading={heading}
 			detail={isPlural ? 'A maintainer must approve them before they run.' : 'A maintainer must approve it before it runs.'}
-			action={pr.hasWritePermission ? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button> : undefined}
+			action={approveButton}
 		/>
 	);
 };
@@ -240,10 +273,20 @@ function getReviewStatus(requirement: PullRequestReviewRequirement): { state: St
 	};
 }
 
-const RequiredReviewers = ({ pr }: { pr: PullRequest }) => {
+const RequiredReviewers = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) => {
 	const { state, reviewRequirement } = pr;
 	if (!reviewRequirement || state !== GithubItemStateEnum.Open) {
 		return null;
+	}
+	if (isSimple) {
+		return (
+			<div className="status-section">
+				<div className="status-item">
+					<RequiredReviewStateIcon state={reviewRequirement.state} />
+					<p className="status-item-detail-text">{getRequiredReviewSummary(reviewRequirement)}</p>
+				</div>
+			</div>
+		);
 	}
 	return <StatusRow {...getReviewStatus(reviewRequirement)} />;
 };
@@ -293,7 +336,7 @@ interface BranchStatusInfo {
 	offerStackUpdate: boolean;
 }
 
-function getBranchStatus(pr: PullRequest, isSimple: boolean): BranchStatusInfo {
+function getBranchStatus(pr: PullRequest): BranchStatusInfo {
 	const base = <BaseBranch pr={pr} />;
 	const canUpdateStack = canUpdatePullRequestStack(pr);
 	// Stacked branches are updated by rebasing the whole stack, so they never get merge commits.
@@ -317,28 +360,25 @@ function getBranchStatus(pr: PullRequest, isSimple: boolean): BranchStatusInfo {
 		};
 	}
 
-	// The editor offers to update the branch whatever its status is. The sidebar only offers it to resolve conflicts.
-	const offerStackUpdate = canUpdateStack && !isSimple;
-	const offerMergeCommit = canMergeCommit && !isSimple;
 	switch (pr.mergeable) {
 		case PullRequestMergeability.Behind:
 			return {
 				state: 'warning',
 				heading: 'Branch is out of date',
 				detail: <>This branch doesn't have the latest commits from {base}.</>,
-				mergeCommitAction: offerMergeCommit ? 'Update with Merge Commit' : undefined,
-				offerStackUpdate,
+				mergeCommitAction: canMergeCommit ? 'Update with Merge Commit' : undefined,
+				offerStackUpdate: canUpdateStack,
 			};
 		case PullRequestMergeability.NotMergeable:
 			return {
 				state: 'failure',
 				heading: 'Branch protection rules not met',
-				detail: <>The rules for {base} must be met before merging.{offerMergeCommit ? <> This branch is also behind {base}.</> : null}</>,
-				mergeCommitAction: offerMergeCommit ? 'Update with Merge Commit' : undefined,
-				offerStackUpdate,
+				detail: <>The rules for {base} must be met before merging.{canMergeCommit ? <> This branch is also behind {base}.</> : null}</>,
+				mergeCommitAction: canMergeCommit ? 'Update with Merge Commit' : undefined,
+				offerStackUpdate: canUpdateStack,
 			};
 		case PullRequestMergeability.Mergeable:
-			if (offerMergeCommit) {
+			if (canMergeCommit) {
 				return {
 					state: 'info',
 					heading: <>Branch is behind {base}</>,
@@ -347,20 +387,20 @@ function getBranchStatus(pr: PullRequest, isSimple: boolean): BranchStatusInfo {
 					offerStackUpdate: false,
 				};
 			}
-			if (offerStackUpdate) {
+			if (canUpdateStack) {
 				return {
 					state: 'info',
 					heading: <>No conflicts with {base}</>,
 					detail: 'Some pull requests in this stack are behind their bases.',
-					offerStackUpdate,
+					offerStackUpdate: true,
 				};
 			}
 			return { state: 'success', heading: <>No conflicts with {base}</>, offerStackUpdate: false };
 	}
-	return { state: 'pending', heading: 'Checking for conflicts...', offerStackUpdate };
+	return { state: 'pending', heading: 'Checking for conflicts...', offerStackUpdate: canUpdateStack };
 }
 
-const BranchStatus = ({ pr, isSimple, stackActions }: { pr: PullRequest; isSimple: boolean; stackActions: StackActions }) => {
+const BranchStatus = ({ pr, stackActions }: { pr: PullRequest; stackActions: StackActions }) => {
 	const { updateBranch } = useContext(PullRequestContext);
 	const [busy, run] = useBusyAction();
 	if (pr.state !== GithubItemStateEnum.Open) {
@@ -368,7 +408,7 @@ const BranchStatus = ({ pr, isSimple, stackActions }: { pr: PullRequest; isSimpl
 	}
 
 	const update = () => run(updateBranch);
-	const { state, heading, detail, mergeCommitAction, offerStackUpdate } = getBranchStatus(pr, isSimple);
+	const { state, heading, detail, mergeCommitAction, offerStackUpdate } = getBranchStatus(pr);
 	const progress = pr.mergeable === PullRequestMergeability.Conflict ? 'Resolving Conflicts...' : 'Updating...';
 	const action = offerStackUpdate
 		? <StackUpdateButton pr={pr} actions={stackActions} />
@@ -376,6 +416,52 @@ const BranchStatus = ({ pr, isSimple, stackActions }: { pr: PullRequest; isSimpl
 			? <button className="secondary" onClick={update} disabled={busy}>{busy ? progress : mergeCommitAction}</button>
 			: undefined;
 	return <StatusRow state={state} heading={heading} detail={detail} action={action} />;
+};
+
+/**
+ * The sidebar's status of the branch, with the actions that merge the pull request below it in the same item of the section.
+ * Unlike the editor, the sidebar only offers to update the branch to resolve conflicts.
+ */
+const SimpleMergeStatusAndActions = ({ pr, stackActions }: { pr: PullRequest; stackActions: StackActions }) => {
+	const { updateBranch } = useContext(PullRequestContext);
+	const [busy, run] = useBusyAction();
+	if (pr.state !== GithubItemStateEnum.Open) {
+		return null;
+	}
+
+	const stackHasConflicts = hasConflictingStackEntry(pr.stack);
+	let summary = 'Checking if this branch can be merged...';
+	if (pr.mergeable === PullRequestMergeability.Conflict) {
+		summary = 'This branch has conflicts that must be resolved.';
+	} else if (stackHasConflicts) {
+		// This branch's own status would contradict the stack's conflicts, which block merging it.
+		summary = 'A pull request in this stack has conflicts that must be resolved.';
+	} else if (pr.mergeable === PullRequestMergeability.Mergeable) {
+		summary = 'This branch has no conflicts with the base branch.';
+	} else if (pr.mergeable === PullRequestMergeability.NotMergeable) {
+		summary = 'Branch protection policy must be fulfilled before merging.';
+	} else if (pr.mergeable === PullRequestMergeability.Behind) {
+		summary = 'This branch is out-of-date with the base branch.';
+	}
+
+	let button: React.ReactNode = null;
+	if (canUpdatePullRequestStack(pr) && (pr.mergeable === PullRequestMergeability.Conflict || stackHasConflicts)) {
+		button = <StackUpdateButton pr={pr} actions={stackActions} />;
+	} else if (pr.mergeable === PullRequestMergeability.Conflict && pr.canUpdateBranch && !pr.stack && isStackMembershipKnown(pr) && !pr.stackLoadError) {
+		button = <button className="secondary" onClick={() => run(updateBranch)} disabled={busy}>{busy ? 'Resolving Conflicts...' : 'Resolve Conflicts'}</button>;
+	}
+	return (
+		<div>
+			<div className="status-section">
+				<div className="status-item">
+					<p>{summary}</p>
+					{button ? <div className="button-container">{button}</div> : null}
+				</div>
+			</div>
+			{stackActions.updateError ? <div className="stack-action-error" role="alert">{stackActions.updateError}</div> : null}
+			<PrActions pr={pr} isSimple={true} />
+		</div>
+	);
 };
 
 type MergeSummaryKind = 'ready' | 'blocked' | 'draft' | 'checking';
@@ -527,7 +613,7 @@ export const StatusChecksSection = ({ pr: initialPullRequest, isSimple }: { pr: 
 	const isOpen = pr.state === GithubItemStateEnum.Open;
 	const statuses = pr.status?.statuses ?? [];
 	const checks = countChecks(statuses);
-	const branchStatus = getBranchStatus(pr, isSimple);
+	const branchStatus = getBranchStatus(pr);
 	// Once the pull request can be merged, the requirements that it meets are summarized on one line.
 	const passing = {
 		review: pr.reviewRequirement ? getReviewStatus(pr.reviewRequirement).state === 'success' : false,
@@ -539,33 +625,36 @@ export const StatusChecksSection = ({ pr: initialPullRequest, isSimple }: { pr: 
 		passing.checks ? `${pluralize(checks.success, 'check')} passed${checks.neutral ? `, ${checks.neutral} skipped` : ''}` : undefined,
 		passing.branch ? branchStatus.heading : undefined,
 	].filter(label => label !== undefined);
-	const collapsePassing = isOpen && getMergeReadiness(pr) === 'ready' && passingLabels.length > 1;
+	// The sidebar keeps its plain list of statuses, without the summaries.
+	const collapsePassing = !isSimple && isOpen && getMergeReadiness(pr) === 'ready' && passingLabels.length > 1;
 	const show = (requirement: keyof typeof passing) => !collapsePassing || !passing[requirement];
 
 	return (
 		<div id="status-checks">
 			<PRStatusMessage pr={pr} isSimple={isSimple} />
-			<MergeSummary pr={pr} />
+			{!isSimple ? <MergeSummary pr={pr} /> : null}
 			{collapsePassing ? (
 				<PassingRequirements labels={passingLabels} expanded={showPassing} toggle={() => setShowPassing(expanded => !expanded)}>
-					{passing.review ? <RequiredReviewers pr={pr} /> : null}
-					{passing.checks ? <StatusChecks pr={pr} /> : null}
-					{passing.branch ? <BranchStatus pr={pr} isSimple={isSimple} stackActions={stackActions} /> : null}
+					{passing.review ? <RequiredReviewers pr={pr} isSimple={isSimple} /> : null}
+					{passing.checks ? <StatusChecks pr={pr} isSimple={isSimple} /> : null}
+					{passing.branch ? <BranchStatus pr={pr} stackActions={stackActions} /> : null}
 				</PassingRequirements>
 			) : null}
-			{show('review') ? <RequiredReviewers pr={pr} /> : null}
-			<WorkflowsAwaitingApproval pr={pr} />
-			{show('checks') ? <StatusChecks pr={pr} /> : null}
+			{show('review') ? <RequiredReviewers pr={pr} isSimple={isSimple} /> : null}
+			<WorkflowsAwaitingApproval pr={pr} isSimple={isSimple} />
+			{show('checks') ? <StatusChecks pr={pr} isSimple={isSimple} /> : null}
 			<InlineReviewers pr={pr} isSimple={isSimple} />
 			{!isSimple ? <StackSection pr={pr} actions={stackActions} /> : null}
-			{/* Below the stack, since updating the stack is offered with the branch's status. */}
-			{show('branch') ? <BranchStatus pr={pr} isSimple={isSimple} stackActions={stackActions} /> : null}
-			{isOpen && stackActions.updateError ? <div className="stack-action-error" role="alert">{stackActions.updateError}</div> : null}
-			{isOpen ? (
-				<div className="merge-footer">
-					<PrActions pr={pr} isSimple={isSimple} />
-				</div>
-			) : null}
+			{isSimple ? <SimpleMergeStatusAndActions pr={pr} stackActions={stackActions} /> : <>
+				{/* Below the stack, since updating the stack is offered with the branch's status. */}
+				{show('branch') ? <BranchStatus pr={pr} stackActions={stackActions} /> : null}
+				{isOpen && stackActions.updateError ? <div className="stack-action-error" role="alert">{stackActions.updateError}</div> : null}
+				{isOpen ? (
+					<div className="merge-footer">
+						<PrActions pr={pr} isSimple={isSimple} />
+					</div>
+				) : null}
+			</>}
 			{isSimple && !isOpen ? (
 				<div className="branch-status-container">
 					<form>
@@ -580,7 +669,7 @@ export const StatusChecksSection = ({ pr: initialPullRequest, isSimple }: { pr: 
 
 export default StatusChecksSection;
 
-export const ReadyForReview = ({ isCopilotOnMyBehalf, mergeMethod }: { isCopilotOnMyBehalf?: boolean; mergeMethod: MergeMethod }) => {
+export const ReadyForReview = ({ isSimple, isCopilotOnMyBehalf, mergeMethod }: { isSimple: boolean; isCopilotOnMyBehalf?: boolean; mergeMethod: MergeMethod }) => {
 	const { readyForReview, readyForReviewAndMerge, updatePR, pr } = useContext(PullRequestContext);
 	const [isBusy, run] = useBusyAction();
 
@@ -614,9 +703,15 @@ export const ReadyForReview = ({ isCopilotOnMyBehalf, mergeMethod }: { isCopilot
 		return actions;
 	}, [isCopilotOnMyBehalf, markReadyForReview, markReadyAndMerge]);
 
-	// The merge summary explains that drafts can't be merged, so this only offers to mark it ready.
+	// In the editor, the merge summary explains that drafts can't be merged, so this only offers to mark it ready.
 	return (
 		<div className="ready-for-review-container">
+			{isSimple ? (
+				<div className='ready-for-review-text-wrapper'>
+					<div className="ready-for-review-heading">This pull request is still a work in progress.</div>
+					<div className="ready-for-review-meta">Draft pull requests cannot be merged.</div>
+				</div>
+			) : null}
 			<div className='button-container'>
 				<ContextDropdown
 					optionsContext={() => {
@@ -738,7 +833,7 @@ export const PrActions = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean
 			return null;
 		}
 
-		return <ReadyForReview isCopilotOnMyBehalf={isCopilotOnMyBehalf && !pr.stack} mergeMethod={defaultMergeMethod} />;
+		return <ReadyForReview isSimple={isSimple} isCopilotOnMyBehalf={isCopilotOnMyBehalf && !pr.stack} mergeMethod={defaultMergeMethod} />;
 	}
 
 	if (pr.stackMergeStatus === 'pending') {
@@ -1146,4 +1241,68 @@ function StateIcon({ state }: { state: CheckState }) {
 			return closeIcon;
 	}
 	return circleFilledIcon;
+}
+
+function getSummaryLabel(statuses: PullRequestCheckStatus[]) {
+	const statusTypes = groupBy(statuses, (status: PullRequestCheckStatus) => {
+		switch (status.state) {
+			case CheckState.Success:
+			case CheckState.Failure:
+			case CheckState.Neutral:
+				return status.state;
+			default:
+				return CheckState.Pending;
+		}
+	});
+	const statusPhrases: string[] = [];
+	for (const statusType of Object.keys(statusTypes)) {
+		const numOfType = statusTypes[statusType].length;
+		let statusAdjective = '';
+		switch (statusType) {
+			case CheckState.Success:
+				statusAdjective = 'successful';
+				break;
+			case CheckState.Failure:
+				statusAdjective = 'failed';
+				break;
+			case CheckState.Neutral:
+				statusAdjective = 'skipped';
+				break;
+			default:
+				statusAdjective = 'pending';
+		}
+
+		const status =
+			numOfType > 1 ? `${numOfType} ${statusAdjective} checks` : `${numOfType} ${statusAdjective} check`;
+
+		statusPhrases.push(status);
+	}
+
+	return statusPhrases.join(' and ');
+}
+
+function RequiredReviewStateIcon({ state }: { state: CheckState }) {
+	switch (state) {
+		case CheckState.Pending:
+			return requestChangesIcon;
+		case CheckState.Failure:
+			return closeIcon;
+	}
+
+	return checkIcon;
+}
+
+function getRequiredReviewSummary(requirement: PullRequestReviewRequirement) {
+	const approvalCount = requirement.approvals.length;
+	const requestedChangesCount = requirement.requestedChanges.length;
+	const requiredCount = requirement.count;
+
+	switch (requirement.state) {
+		case CheckState.Failure:
+			return `At least ${requiredCount} approving review${requiredCount > 1 ? 's' : ''} is required by reviewers with write access.`;
+		case CheckState.Pending:
+			return `${requestedChangesCount} review${requestedChangesCount > 1 ? 's' : ''} requesting changes by reviewers with write access.`;
+	}
+
+	return `${approvalCount} approving review${approvalCount > 1 ? 's' : ''} by reviewers with write access.`;
 }

@@ -66,11 +66,11 @@ describe('Merge status and actions', function () {
 			</PullRequestContext.Provider>,
 		);
 
-		assert.deepStrictEqual(headings(view.container), ['Checking for conflicts...']);
+		assert(view.queryByText('Checking if this branch can be merged...'));
 
 		await clock.tickAsync(3000);
 
-		assert.deepStrictEqual(headings(view.container), ['No conflicts with main']);
+		assert(view.queryByText('This branch has no conflicts with the base branch.'));
 		assert.strictEqual(checkMergeability.calledOnce, true);
 
 		await clock.tickAsync(3000);
@@ -118,6 +118,45 @@ describe('Merge status and actions', function () {
 		fireEvent.click(view.getByText('Merge Pull Request'));
 
 		assert.strictEqual(view.container.querySelector<HTMLInputElement>('input[name="title"]')?.value, 'Merge pull request #1234 from contributor/repo:feature');
+	});
+});
+
+describe('Sidebar merge status', function () {
+	afterEach(function () {
+		cleanup();
+	});
+
+	it('lists the statuses without the editor\'s merge summary', function () {
+		const pr = new PullRequestBuilder()
+			.reviewRequirement({ count: 1, state: CheckState.Success, approvals: ['reviewer'], requestedChanges: [] })
+			.status(checks => checks.state(CheckState.Success).statuses([check('build', CheckState.Success, true), check('test', CheckState.Success, false)]))
+			.build();
+
+		const view = render(
+			<PullRequestContext.Provider value={new PRContext(pr)}>
+				<StatusChecksSection pr={pr} isSimple={true} />
+			</PullRequestContext.Provider>,
+		);
+
+		assert.deepStrictEqual(Array.from(view.container.querySelectorAll('.status-item p'), status => status.textContent), [
+			'1 approving review by reviewers with write access.',
+			'2 successful checks',
+			'This branch has no conflicts with the base branch.',
+		]);
+		assert.strictEqual(view.container.querySelector('.merge-summary, .passing-requirements, .status-heading'), null);
+	});
+
+	it('explains that drafts can\'t be merged', function () {
+		const pr = new PullRequestBuilder().isDraft(true).build();
+
+		const view = render(
+			<PullRequestContext.Provider value={new PRContext(pr)}>
+				<StatusChecksSection pr={pr} isSimple={true} />
+			</PullRequestContext.Provider>,
+		);
+
+		assert(view.getByText('This pull request is still a work in progress.').closest('.ready-for-review-container')?.textContent?.includes('Ready for Review'));
+		assert.strictEqual(view.container.querySelector('.merge-summary'), null);
 	});
 });
 
