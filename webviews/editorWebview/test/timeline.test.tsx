@@ -254,7 +254,7 @@ describe('Timeline', function () {
 
 		// Review threads render their comments as nested `.review-comment` elements; keep only the review cards.
 		function reviewCards(container: Element): Element[] {
-			return Array.from(container.querySelectorAll('#main .review-comment')).filter(card => !card.parentElement!.closest('.review-comment'));
+			return Array.from(container.querySelectorAll('#main .review-comment')).filter(card => !card.parentElement?.closest('.review-comment'));
 		}
 
 		// jsdom neither expands the `border-radius` shorthand into per-corner longhands nor resolves `inherit`.
