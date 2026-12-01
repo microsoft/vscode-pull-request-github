@@ -269,8 +269,8 @@ describe('Timeline', function () {
 		}
 
 		function isRounded(radius: string) {
-			// A corner radius may be one or two lengths (horizontal and vertical); all must be non-zero.
-			const lengths = radius.trim().split(/\s+/).map(parseFloat);
+			// A corner radius may be one or two lengths (horizontal and vertical, optionally slash-separated); all must be non-zero.
+			const lengths = radius.split(/[\s/]+/).filter(Boolean).map(parseFloat);
 			return lengths.length > 0 && lengths.every(length => length > 0);
 		}
 

@@ -441,7 +441,7 @@ body .comment-container.review {
 	position: relative;
 }
 
-body .comment-container>.review-comment-container {
+body .comment-container.review-comment>.review-comment-container {
 	border-radius: inherit;
 }
 
@@ -471,7 +471,7 @@ body .comment-container .review-comment-header {
 	border-bottom-right-radius: 0px;
 }
 
-body .comment-container .review-comment-header.empty-review {
+body .comment-container.review-comment .review-comment-header.empty-review {
 	border-bottom-left-radius: inherit;
 	border-bottom-right-radius: inherit;
 }
@@ -845,7 +845,7 @@ body .diff .diffPath {
 	background-color: var(--vscode-panel-background);
 }
 
-body .comment-container>.review-comment-container>form:last-child {
+body .comment-container.review-comment>.review-comment-container>form:last-child {
 	border-bottom-left-radius: inherit;
 	border-bottom-right-radius: inherit;
 }
@@ -2252,7 +2252,7 @@ code {
 	border-top-right-radius: 6px;
 }
 
-body .comment-container .review-comment-body>.diff-container>.resolved-container:only-child {
+body .comment-container.review-comment .review-comment-body>.diff-container>.resolved-container:only-child {
 	border-bottom-left-radius: inherit;
 	border-bottom-right-radius: inherit;
 }
