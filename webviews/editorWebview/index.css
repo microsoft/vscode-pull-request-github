@@ -467,7 +467,7 @@ body .comment-container .review-comment-header {
 	border-bottom-right-radius: 0px;
 }
 
-.review-comment-header:has(~ .action-bar:last-child) {
+.review-comment-header.empty-review {
 	border-bottom-left-radius: 6px;
 	border-bottom-right-radius: 6px;
 }
