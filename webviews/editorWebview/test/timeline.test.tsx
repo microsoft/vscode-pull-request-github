@@ -227,12 +227,16 @@ describe('Timeline', function () {
 
 	describe('review group corners', function () {
 		let stylesheet: HTMLStyleElement;
+		let dateSandbox: SinonSandbox;
 		const review: ReviewEvent = {
 			id: 1, event: EventType.Reviewed, comments: [], submittedAt: start, body: '', htmlUrl: '',
 			user: alice, authorAssociation: 'MEMBER', state: 'APPROVED',
 		};
 
 		beforeEach(function () {
+			// Only `Date` is faked: live announcements are limited to reviews submitted in the last minute.
+			dateSandbox = createSandbox();
+			dateSandbox.useFakeTimers({ now: new Date(anHourLater), toFake: ['Date'] });
 			stylesheet = document.createElement('style');
 			stylesheet.textContent = readFileSync(path.resolve('webviews', 'editorWebview', 'index.css'), 'utf8');
 			document.head.appendChild(stylesheet);
@@ -240,6 +244,7 @@ describe('Timeline', function () {
 
 		afterEach(function () {
 			stylesheet.remove();
+			dateSandbox.restore();
 		});
 
 		// jsdom neither expands the `border-radius` shorthand into per-corner longhands nor resolves `inherit`.
@@ -260,11 +265,10 @@ describe('Timeline', function () {
 		}
 
 		it('rounds empty review headers, including when a live announcement is present', function () {
-			const now = Date.now();
 			const view = renderTimeline([
-				{ ...review, submittedAt: new Date(now - 120_000).toISOString() },
-				{ ...review, id: 2, submittedAt: new Date(now).toISOString() },
-				{ ...review, id: 3, bodyHTML: '<p>Looks good</p>' },
+				{ ...review, submittedAt: start },
+				{ ...review, id: 2, submittedAt: anHourLater },
+				{ ...review, id: 3, submittedAt: oneMinuteLater, bodyHTML: '<p>Looks good</p>' },
 			]);
 			const cards = view.container.querySelectorAll('#main > .review-comment');
 			assert.strictEqual(cards.length, 3);
@@ -299,9 +303,9 @@ describe('Timeline', function () {
 				}],
 			};
 			const view = renderTimeline([
-				{ ...review, state: 'PENDING' },
-				reviewWithThread,
-				{ ...reviewWithThread, id: 3, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
+				{ ...review, submittedAt: start, state: 'PENDING' },
+				{ ...reviewWithThread, submittedAt: oneMinuteLater },
+				{ ...reviewWithThread, id: 3, submittedAt: anHourLater, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
 			]);
 			const cards = view.container.querySelectorAll('#main > .review-comment');
 			const form = cards[0].querySelector('form')!;
