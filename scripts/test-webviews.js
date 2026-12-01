@@ -18,6 +18,9 @@ async function main() {
 
 	const configs = await require('../webpack.config')({ esbuild: true }, { mode: 'development' });
 	const config = configs.find(config => config.name === 'webviews');
+	if (!config) {
+		throw new Error('Could not find the "webviews" webpack configuration.');
+	}
 	config.context = root;
 	config.entry = [path.join(root, 'src', 'test', 'webviews', 'setup.ts'), ...tests];
 	config.target = 'node';
