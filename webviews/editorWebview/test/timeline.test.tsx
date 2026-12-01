@@ -266,6 +266,7 @@ describe('Timeline', function () {
 			assert(cards[1].querySelector('[role="alert"]'));
 
 			for (const theme of ['vscode-light', 'vscode-dark', 'vscode-high-contrast']) {
+				const hadTheme = document.body.classList.contains(theme);
 				document.body.classList.add(theme);
 				try {
 					for (const card of [cards[0], cards[1]]) {
@@ -275,7 +276,9 @@ describe('Timeline', function () {
 					assert.strictEqual(headerWithBody.borderBottomLeftRadius, '0px');
 					assert.strictEqual(headerWithBody.borderBottomRightRadius, '0px');
 				} finally {
-					document.body.classList.remove(theme);
+					if (!hadTheme) {
+						document.body.classList.remove(theme);
+					}
 				}
 			}
 		});
