@@ -275,11 +275,16 @@ describe('Timeline', function () {
 				{ ...review, submittedAt: start },
 				{ ...review, id: 2, submittedAt: anHourLater },
 				{ ...review, id: 3, submittedAt: oneMinuteLater, bodyHTML: '<p>Looks good</p>' },
+				// `CommentBody` still renders a body box for whitespace-only content.
+				{ ...review, id: 4, submittedAt: oneMinuteLater, body: '   ' },
 			]);
-			const cards = view.container.querySelectorAll('#main > .review-comment');
-			assert.strictEqual(cards.length, 3);
-			assert.strictEqual(cards[0].querySelector('[role="alert"]'), null);
-			assert(cards[1].querySelector('[role="alert"]'));
+			const cards = Array.from(view.container.querySelectorAll('#main > .review-comment'));
+			assert.strictEqual(cards.length, 4);
+			const emptyCards = cards.filter(card => !card.querySelector('.comment-body'));
+			const cardsWithBody = cards.filter(card => card.querySelector('.comment-body'));
+			assert.strictEqual(emptyCards.length, 2);
+			assert.strictEqual(cardsWithBody.length, 2);
+			assert.strictEqual(emptyCards.filter(card => card.querySelector('[role="alert"]')).length, 1);
 
 			const themes = ['vscode-light', 'vscode-dark', 'vscode-high-contrast'];
 			const originalBodyClassName = document.body.className;
@@ -287,12 +292,14 @@ describe('Timeline', function () {
 				document.body.classList.remove(...themes);
 				document.body.classList.add(theme);
 				try {
-					for (const card of [cards[0], cards[1]]) {
+					for (const card of emptyCards) {
 						assertBottomCornersMatch(card.querySelector('.review-comment-header')!, card);
 					}
-					const headerWithBody = window.getComputedStyle(cards[2].querySelector('.review-comment-header')!);
-					assert.strictEqual(headerWithBody.borderBottomLeftRadius, '0px');
-					assert.strictEqual(headerWithBody.borderBottomRightRadius, '0px');
+					for (const card of cardsWithBody) {
+						const header = window.getComputedStyle(card.querySelector('.review-comment-header')!);
+						assert.strictEqual(header.borderBottomLeftRadius, '0px');
+						assert.strictEqual(header.borderBottomRightRadius, '0px');
+					}
 				} finally {
 					document.body.className = originalBodyClassName;
 				}
@@ -313,15 +320,19 @@ describe('Timeline', function () {
 				{ ...reviewWithThread, submittedAt: oneMinuteLater },
 				{ ...reviewWithThread, id: 3, submittedAt: anHourLater, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
 			]);
-			const cards = view.container.querySelectorAll('#main > .review-comment');
-			const form = cards[0].querySelector('form')!;
-			assertBottomCornersMatch(form, cards[0]);
+			const cards = Array.from(view.container.querySelectorAll('#main > .review-comment'));
+			const pendingForms = cards.map(card => card.querySelector(':scope > .review-comment-container > form')).filter(form => form);
+			assert.strictEqual(pendingForms.length, 1);
+			assertBottomCornersMatch(pendingForms[0]!, pendingForms[0]!.closest('.review-comment')!);
 
-			const thread = cards[1].querySelector('.diff-container')!;
-			const threadHeader = thread.querySelector('.resolved-container')!;
-			assertBottomCornersMatch(threadHeader, thread);
-			assert(view.getByText('Please change this'));
-			const expandedThread = cards[2].querySelector('.diff-container')!;
+			const threads = Array.from(view.container.querySelectorAll('#main .diff-container'));
+			const collapsedThreads = threads.filter(thread => !thread.textContent!.includes('Please change this'));
+			const expandedThreads = threads.filter(thread => thread.textContent!.includes('Please change this'));
+			assert.strictEqual(collapsedThreads.length, 1);
+			assert.strictEqual(expandedThreads.length, 1);
+			const thread = collapsedThreads[0];
+			assertBottomCornersMatch(thread.querySelector('.resolved-container')!, thread);
+			const expandedThread = expandedThreads[0];
 			const expandedHeader = window.getComputedStyle(expandedThread.querySelector('.resolved-container')!);
 			const expandedRadius = window.getComputedStyle(expandedThread).borderRadius;
 			assert.notStrictEqual(expandedHeader.borderBottomLeftRadius, expandedRadius);
