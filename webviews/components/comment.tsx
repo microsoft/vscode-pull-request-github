@@ -252,7 +252,7 @@ function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collaps
 	const asNotPullRequest = comment as Partial<IComment | ReviewEvent | CommentEvent>;
 	const htmlUrl = asNotPullRequest.htmlUrl ?? (comment as PullRequest).url;
 	const isDraft = (isIComment(comment) && comment.isDraft) ?? (isReviewEvent(comment) && (comment.state?.toLocaleUpperCase() === 'PENDING'));
-	const isEmptyReview = isReviewEvent(comment) && comment.comments.length === 0 && !comment.body;
+	const isEmptyReview = isReviewEvent(comment) && comment.comments.length === 0 && !comment.body && !comment.bodyHTML;
 	const author = asNotPullRequest.user ?? (comment as PullRequest).author;
 	const createdAt = (comment as IComment | CommentEvent | PullRequest).createdAt ?? (comment as ReviewEvent).submittedAt;
 

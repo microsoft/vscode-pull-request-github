@@ -258,7 +258,7 @@ describe('Timeline', function () {
 			const view = renderTimeline([
 				{ ...review, submittedAt: new Date(now - 120_000).toISOString() },
 				{ ...review, id: 2, submittedAt: new Date(now).toISOString() },
-				{ ...review, id: 3, body: 'Looks good', bodyHTML: '<p>Looks good</p>' },
+				{ ...review, id: 3, bodyHTML: '<p>Looks good</p>' },
 			]);
 			const cards = view.container.querySelectorAll('#main > .review-comment');
 			assert.strictEqual(cards.length, 3);
