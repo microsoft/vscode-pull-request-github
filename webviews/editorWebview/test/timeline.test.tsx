@@ -242,15 +242,15 @@ describe('Timeline', function () {
 			stylesheet.remove();
 		});
 
+		// jsdom doesn't expand the `border-radius` shorthand into per-corner longhands.
+		function bottomRadii(style: CSSStyleDeclaration) {
+			return [style.borderBottomLeftRadius || style.borderRadius, style.borderBottomRightRadius || style.borderRadius];
+		}
+
 		function assertBottomCornersMatch(element: Element, container: Element) {
-			const inner = window.getComputedStyle(element);
-			const outer = window.getComputedStyle(container);
-			const radius = outer.borderRadius;
-			assert(radius);
-			assert.deepStrictEqual(
-				[inner.borderBottomLeftRadius, inner.borderBottomRightRadius],
-				[outer.borderBottomLeftRadius || radius, outer.borderBottomRightRadius || radius],
-			);
+			const outer = bottomRadii(window.getComputedStyle(container));
+			assert(outer.every(radius => radius && radius !== '0px'), `container should have rounded bottom corners, got ${outer}`);
+			assert.deepStrictEqual(bottomRadii(window.getComputedStyle(element)), outer);
 		}
 
 		it('rounds empty review headers, including when a live announcement is present', function () {
@@ -265,8 +265,10 @@ describe('Timeline', function () {
 			assert.strictEqual(cards[0].querySelector('[role="alert"]'), null);
 			assert(cards[1].querySelector('[role="alert"]'));
 
-			for (const theme of ['vscode-light', 'vscode-dark', 'vscode-high-contrast']) {
-				const hadTheme = document.body.classList.contains(theme);
+			const themes = ['vscode-light', 'vscode-dark', 'vscode-high-contrast'];
+			const originalBodyClassName = document.body.className;
+			for (const theme of themes) {
+				document.body.classList.remove(...themes);
 				document.body.classList.add(theme);
 				try {
 					for (const card of [cards[0], cards[1]]) {
@@ -276,9 +278,7 @@ describe('Timeline', function () {
 					assert.strictEqual(headerWithBody.borderBottomLeftRadius, '0px');
 					assert.strictEqual(headerWithBody.borderBottomRightRadius, '0px');
 				} finally {
-					if (!hadTheme) {
-						document.body.classList.remove(theme);
-					}
+					document.body.className = originalBodyClassName;
 				}
 			}
 		});
