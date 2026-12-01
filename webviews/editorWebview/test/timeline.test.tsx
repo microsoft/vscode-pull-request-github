@@ -227,18 +227,23 @@ describe('Timeline', function () {
 
 	describe('review group corners', function () {
 		let stylesheet: HTMLStyleElement;
+		let stylesheetText: string;
 		let dateSandbox: SinonSandbox;
 		const review: ReviewEvent = {
 			id: 1, event: EventType.Reviewed, comments: [], submittedAt: start, body: '', htmlUrl: '',
 			user: alice, authorAssociation: 'MEMBER', state: 'APPROVED',
 		};
 
+		before(function () {
+			stylesheetText = readFileSync(path.resolve('webviews', 'editorWebview', 'index.css'), 'utf8');
+		});
+
 		beforeEach(function () {
 			// Only `Date` is faked: live announcements are limited to reviews submitted in the last minute.
 			dateSandbox = createSandbox();
 			dateSandbox.useFakeTimers({ now: new Date(anHourLater), toFake: ['Date'] });
 			stylesheet = document.createElement('style');
-			stylesheet.textContent = readFileSync(path.resolve('webviews', 'editorWebview', 'index.css'), 'utf8');
+			stylesheet.textContent = stylesheetText;
 			document.head.appendChild(stylesheet);
 		});
 
@@ -246,6 +251,11 @@ describe('Timeline', function () {
 			stylesheet.remove();
 			dateSandbox.restore();
 		});
+
+		// Review threads render their comments as nested `.review-comment` elements; keep only the review cards.
+		function reviewCards(container: Element): Element[] {
+			return Array.from(container.querySelectorAll('#main .review-comment')).filter(card => !card.parentElement!.closest('.review-comment'));
+		}
 
 		// jsdom neither expands the `border-radius` shorthand into per-corner longhands nor resolves `inherit`.
 		function computedRadius(element: Element, corner: 'borderBottomLeftRadius' | 'borderBottomRightRadius'): string {
@@ -278,7 +288,7 @@ describe('Timeline', function () {
 				// `CommentBody` still renders a body box for whitespace-only content.
 				{ ...review, id: 4, submittedAt: oneMinuteLater, body: '   ' },
 			]);
-			const cards = Array.from(view.container.querySelectorAll('#main > .review-comment'));
+			const cards = reviewCards(view.container);
 			assert.strictEqual(cards.length, 4);
 			const emptyCards = cards.filter(card => !card.querySelector('.comment-body'));
 			const cardsWithBody = cards.filter(card => card.querySelector('.comment-body'));
@@ -320,7 +330,8 @@ describe('Timeline', function () {
 				{ ...reviewWithThread, submittedAt: oneMinuteLater },
 				{ ...reviewWithThread, id: 3, submittedAt: anHourLater, comments: [{ ...reviewWithThread.comments[0], isResolved: false }] },
 			]);
-			const cards = Array.from(view.container.querySelectorAll('#main > .review-comment'));
+			const cards = reviewCards(view.container);
+			assert.strictEqual(cards.length, 3);
 			const pendingForms = cards.map(card => card.querySelector(':scope > .review-comment-container > form')).filter(form => form);
 			assert.strictEqual(pendingForms.length, 1);
 			assertBottomCornersMatch(pendingForms[0]!, pendingForms[0]!.closest('.review-comment')!);
