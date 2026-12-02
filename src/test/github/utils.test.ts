@@ -276,7 +276,7 @@ describe('utils', () => {
 					afterCommit: { oid: 'after', commitUrl: 'https://github.com/octocat/repo/commit/after' },
 				} satisfies GraphQL.HeadRefForcePushedEvent,
 				{ __typename: 'HeadRefRestoredEvent', id: 'restored', actor, createdAt, pullRequest: { headRefName: 'feature' } } satisfies GraphQL.HeadRefRestoredEvent,
-				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, previousReviewState: 'APPROVED', review: { databaseId: 1, author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
+				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, previousReviewState: 'APPROVED', review: { id: 'review-1', author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
 				{ __typename: 'AutoSquashEnabledEvent', id: 'auto-squash', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeEnabledEvent', id: 'auto-merge', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeDisabledEvent', id: 'auto-merge-disabled', actor, createdAt, reason: 'Base branch was changed' } satisfies GraphQL.AutoMergeDisabledEvent,
@@ -318,30 +318,43 @@ describe('utils', () => {
 		});
 
 		it('records the state that dismissed reviews had before their dismissal', async () => {
-			const review = (databaseId: number) => ({
-				__typename: 'PullRequestReview', id: `review-${databaseId}`, databaseId, authorAssociation: 'MEMBER', url: '', author: actor,
+			const review = (id: string, databaseId: number | null) => ({
+				__typename: 'PullRequestReview', id, databaseId, authorAssociation: 'MEMBER', url: '', author: actor,
 				state: 'DISMISSED', body: '', submittedAt: createdAt, updatedAt: createdAt, createdAt, reactionGroups: [],
 			} satisfies GraphQL.Review);
-			const dismissal = (databaseId: number, previousReviewState: GraphQL.Review['state']) => ({
-				__typename: 'ReviewDismissedEvent', id: `dismissal-${databaseId}`, actor, createdAt, dismissalMessage: null, previousReviewState,
-				review: { databaseId, author: actor },
+			const dismissal = (id: string, previousReviewState: GraphQL.ReviewDismissedEvent['previousReviewState']) => ({
+				__typename: 'ReviewDismissedEvent', id: `dismissal-${id}`, actor, createdAt, dismissalMessage: null, previousReviewState,
+				review: { id, author: actor },
 			} satisfies GraphQL.ReviewDismissedEvent);
+			const restReview: ReviewEvent = Object.freeze({
+				id: 1, event: EventType.Reviewed, comments: [], submittedAt: createdAt, body: '', htmlUrl: '',
+				user: { id: actor.id, login: actor.login, url: actor.url, accountType: AccountType.User }, authorAssociation: 'MEMBER', state: 'DISMISSED',
+			});
 
 			// Some queries, like the activity timeline, select reviews without their dismissals.
 			const events = await parseCombinedTimelineEvents([
-				review(1),
-				review(2),
-				review(3),
-				dismissal(1, 'APPROVED'),
-				dismissal(2, 'CHANGES_REQUESTED'),
-			], [], githubRepository);
+				review('review-1', 1),
+				review('review-2', null),
+				review('review-3', null),
+				review('review-4', 4),
+				review('review-5', 5),
+				dismissal('review-1', 'APPROVED'),
+				dismissal('review-2', 'APPROVED'),
+				dismissal('review-3', 'CHANGES_REQUESTED'),
+				dismissal('review-5', 'PENDING'),
+			], [restReview], githubRepository);
 
 			const reviews = events.filter((event): event is ReviewEvent => event.event === EventType.Reviewed);
 			assert.deepStrictEqual(reviews.map(r => [r.id, r.state, r.stateBeforeDismissal]), [
 				[1, 'DISMISSED', 'APPROVED'],
-				[2, 'DISMISSED', 'CHANGES_REQUESTED'],
-				[3, 'DISMISSED', undefined],
+				[null, 'DISMISSED', 'APPROVED'],
+				[null, 'DISMISSED', 'CHANGES_REQUESTED'],
+				[4, 'DISMISSED', undefined],
+				[5, 'DISMISSED', undefined],
+				[1, 'DISMISSED', undefined],
 			]);
+			assert.strictEqual(restReview.stateBeforeDismissal, undefined);
+			assert.strictEqual(events[events.length - 1], restReview);
 		});
 
 		it('skips timeline items whose type the query does not select', async () => {

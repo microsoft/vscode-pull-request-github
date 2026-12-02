@@ -1111,7 +1111,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const reviewComments = reviewThreads.reduce((previous, current) => (previous as IComment[]).concat(current.comments), []);
 
 		const reviewEventsById = reviewEvents.reduce((index, evt) => {
-			index[evt.id] = evt;
+			if (evt.id !== null) {
+				index[evt.id] = evt;
+			}
 			evt.comments = [];
 			return index;
 		}, {} as { [key: number]: ReviewEvent });
