@@ -57,7 +57,7 @@ import { Remote } from '../common/remote';
 import { OVERRIDE_DEFAULT_BRANCH, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import * as Common from '../common/timelineEvent';
 import { DataUri, toOpenIssueWebviewUri, toOpenPullRequestWebviewUri } from '../common/uri';
-import { escapeRegExp, gitHubLabelColor, isObject, processDiffLinks as processDiffLinksCore, processPermalinks as processPermalinksCore, stringReplaceAsync, uniqBy } from '../common/utils';
+import { compareIgnoreCase, escapeRegExp, gitHubLabelColor, isObject, processDiffLinks as processDiffLinksCore, processPermalinks as processPermalinksCore, stringReplaceAsync, uniqBy } from '../common/utils';
 
 export const ISSUE_EXPRESSION = /(([A-Za-z0-9_.\-]+)\/([A-Za-z0-9_.\-]+))?(#|GH-)([1-9][0-9]*)($|\b)/;
 export const ISSUE_OR_URL_EXPRESSION = /(https?:\/\/github\.com\/(([^\s]+)\/([^\s]+))\/([^\s]+\/)?(issues|pull)\/([0-9]+)(#issuecomment\-([0-9]+))?)|(([A-Za-z0-9_.\-]+)\/([A-Za-z0-9_.\-]+))?(#|GH-)([1-9][0-9]*)($|\b)/;
@@ -645,9 +645,9 @@ export function parseGraphQLComment(comment: GraphQL.ReviewComment, isResolved: 
 		pullRequestReviewId: comment.pullRequestReview && comment.pullRequestReview.databaseId,
 		diffHunk: comment.diffHunk,
 		position: comment.position,
-		commitId: comment.commit.oid,
+		commitId: comment.commit?.oid,
 		originalPosition: comment.originalPosition,
-		originalCommitId: comment.originalCommit && comment.originalCommit.oid,
+		originalCommitId: comment.originalCommit?.oid,
 		user: comment.author ? parseAccount(comment.author, githubRepository) : undefined,
 		createdAt: comment.createdAt,
 		htmlUrl: comment.url,
@@ -1031,6 +1031,24 @@ export function parseStackSummary(summary: GraphQL.PullRequestStackSummary): Pul
 	};
 }
 
+/**
+ * The base and head branch labels shown in the pull request overview. The owner is only shown when
+ * the base and head owners differ, and the repository name only when the workspace has multiple repositories.
+ */
+export function getPullRequestBranchLabels(
+	repositoryName: string,
+	base: { owner: string; ref: string },
+	head: { owner: string; ref: string } | undefined,
+	showRepositoryName: boolean,
+): { base: string; head: string } {
+	const showOwner = !!head && compareIgnoreCase(base.owner, head.owner) !== 0;
+	const label = ({ owner, ref }: { owner: string; ref: string }): string => {
+		const prefix = [showOwner ? owner : undefined, showRepositoryName ? repositoryName : undefined].filter(part => !!part).join('/');
+		return prefix ? `${prefix}:${ref}` : ref;
+	};
+	return { base: label(base), head: head ? label(head) : '' };
+}
+
 function parseCommitMeta(titleSource: GraphQL.DefaultCommitTitle | undefined, descriptionSource: GraphQL.DefaultCommitMessage | undefined, pullRequest: PullRequest): { title: string, description: string } | undefined {
 	if (titleSource === undefined || descriptionSource === undefined) {
 		return undefined;
@@ -1347,6 +1365,7 @@ export async function parseCombinedTimelineEvents(
 		restEventTime = restEvents.length > restEventIndex ? eventTime(restEvents[restEventIndex])?.getTime() : undefined;
 	};
 	incrementRestEvent();
+	const statesBeforeDismissal = new Map<number, Common.ReviewStateValue>();
 	const addTimelineEvent = (event: Common.TimelineEvent) => {
 		if (!restEventTime) {
 			normalizedEvents.push(event);
@@ -1631,6 +1650,9 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.ReviewDismissed:
 				const dismissedEv = event as GraphQL.ReviewDismissedEvent;
+				if (dismissedEv.review) {
+					statesBeforeDismissal.set(dismissedEv.review.databaseId, dismissedEv.previousReviewState);
+				}
 
 				addTimelineEvent({
 					id: dismissedEv.id,
@@ -1673,6 +1695,12 @@ export async function parseCombinedTimelineEvents(
 	while (restEventTime) {
 		normalizedEvents.push(restEvents[restEventIndex]);
 		incrementRestEvent();
+	}
+
+	for (const event of normalizedEvents) {
+		if (event.event === Common.EventType.Reviewed && event.state === 'DISMISSED' && statesBeforeDismissal.has(event.id)) {
+			event.stateBeforeDismissal = statesBeforeDismissal.get(event.id);
+		}
 	}
 	return normalizedEvents;
 }

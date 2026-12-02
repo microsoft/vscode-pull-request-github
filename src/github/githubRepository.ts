@@ -75,6 +75,7 @@ import {
 	convertRESTPullRequestToRawPullRequest,
 	getAvatarWithEnterpriseFallback,
 	getOverrideBranch,
+	getPullRequestBranchLabels,
 	GraphQLAccount,
 	isInCodespaces,
 	isStacksUnsupportedError,
@@ -1051,7 +1052,7 @@ export class GitHubRepository extends Disposable {
 			throw new Error('GitHub returned an invalid pull request stack list.');
 		}
 		if (data.length === 0) {
-			return { parentPullRequestNumber: parent.number, size: 1, url: parent.html_url };
+			return { parentPullRequestNumber: parent.number, size: 1, url: parent.html_url, base: parent.base.ref };
 		}
 		const stack: unknown = data[0];
 		if (!isObject(stack) || typeof stack.number !== 'number' || !Array.isArray(stack.pull_requests)
@@ -1065,7 +1066,8 @@ export class GitHubRepository extends Disposable {
 		if (top.number !== parent.number) {
 			return;
 		}
-		return { parentPullRequestNumber: parent.number, stackNumber: stack.number, size: stack.pull_requests.length, url: parent.html_url };
+		const base = isObject(stack.base) && typeof stack.base.ref === 'string' ? stack.base.ref : undefined;
+		return { parentPullRequestNumber: parent.number, stackNumber: stack.number, size: stack.pull_requests.length, url: parent.html_url, base };
 	}
 
 	async addPullRequestToStack(candidate: StackCandidate, number: number): Promise<number[]> {
@@ -1813,7 +1815,7 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
-	async getPullRequestPreview(number: number): Promise<PullRequestPreview> {
+	async getPullRequestPreview(number: number, showRepositoryName: boolean = false): Promise<PullRequestPreview> {
 		if (!Number.isSafeInteger(number) || number <= 0) {
 			throw new Error(`Invalid pull request number: ${number}`);
 		}
@@ -1837,8 +1839,12 @@ export class GitHubRepository extends Disposable {
 		return {
 			...preview,
 			author: parseAccount(author, this),
-			base: `${baseRepository.owner.login}/${remote.repositoryName}:${baseRefName}`,
-			head: headRepository ? `${headRepository.owner.login}/${remote.repositoryName}:${headRefName}` : '',
+			...getPullRequestBranchLabels(
+				remote.repositoryName,
+				{ owner: baseRepository.owner.login, ref: baseRefName },
+				headRepository ? { owner: headRepository.owner.login, ref: headRefName } : undefined,
+				showRepositoryName,
+			),
 		};
 	}
 
@@ -2297,6 +2303,17 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
+	async approveWorkflowRun(workflowRunId: number): Promise<void> {
+		Logger.debug(`Approve workflow run - enter`, this.id);
+		const { octokit, remote } = await this.ensure();
+		await octokit.call(octokit.api.actions.approveWorkflowRun, {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			run_id: workflowRunId,
+		});
+		Logger.debug(`Approve workflow run - done`, this.id);
+	}
+
 	async getOrgTeamsCount(): Promise<number> {
 		Logger.debug(`Fetch Teams Count - enter`, this.id);
 		if (!this._credentialStore.isAuthenticatedWithAdditionalScopes(this.remote.authProviderId)) {
@@ -2568,6 +2585,13 @@ export class GitHubRepository extends Disposable {
 			checks.statuses = checks.statuses.concat(awaitingApprovalStatuses);
 			checks.state = this.computeOverallCheckState(checks.statuses);
 		}
+		const workflowRunIdsAwaitingApproval = (checkSuites ?? [])
+			.filter(isWorkflowRunAwaitingApproval)
+			.map(suite => suite.workflowRun?.databaseId)
+			.filter((id): id is number => typeof id === 'number');
+		if (workflowRunIdsAwaitingApproval.length) {
+			checks.workflowRunIdsAwaitingApproval = workflowRunIdsAwaitingApproval;
+		}
 
 		let reviewRequirement: PullRequestReviewRequirement | null = null;
 		const rule = result.data.repository.pullRequest.baseRef?.refUpdateRule;
@@ -2743,7 +2767,8 @@ export class GitHubRepository extends Disposable {
 		for (const suite of checkSuites) {
 			// A suite that is waiting or has only been requested and hasn't concluded is
 			// awaiting approval before it can run.
-			if (suite.conclusion !== null || (suite.status !== 'WAITING' && suite.status !== 'REQUESTED')) {
+			const isWaiting = suite.conclusion === null && (suite.status === 'WAITING' || suite.status === 'REQUESTED');
+			if (!isWaiting && !isWorkflowRunAwaitingApproval(suite)) {
 				continue;
 			}
 
@@ -2855,6 +2880,14 @@ export class GitHubRepository extends Disposable {
 }
 
 const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+/**
+ * GitHub Actions concludes the suite of a workflow run that needs a maintainer's approval
+ * (e.g. for a pull request from a first-time contributor) as `ACTION_REQUIRED`.
+ */
+function isWorkflowRunAwaitingApproval(suite: CheckSuiteForRollup): boolean {
+	return !!suite.workflowRun && suite.conclusion === 'ACTION_REQUIRED';
+}
 
 /**
  * Escape characters that would break a markdown link's text segment (`[text](url)`).
