@@ -1352,6 +1352,10 @@ function autoMergeMethod(typename: string): MergeMethod | undefined {
 	}
 }
 
+function isReviewStateBeforeDismissal(state: Common.ReviewStateValue): state is Common.ReviewStateBeforeDismissal {
+	return state === 'APPROVED' || state === 'CHANGES_REQUESTED' || state === 'COMMENTED';
+}
+
 export async function parseCombinedTimelineEvents(
 	events: (GraphQL.TimelineItem | null)[],
 	restEvents: Common.TimelineEvent[],
@@ -1360,9 +1364,9 @@ export async function parseCombinedTimelineEvents(
 	const normalizedEvents: Common.TimelineEvent[] = [];
 	const statesBeforeDismissal = new Map<string, Common.ReviewStateBeforeDismissal>();
 	for (const event of events) {
-		if (event?.id && event.__typename === 'ReviewDismissedEvent') {
+		if (event?.__typename === 'ReviewDismissedEvent') {
 			const { review, previousReviewState } = event as GraphQL.ReviewDismissedEvent;
-			if (review && (previousReviewState === 'APPROVED' || previousReviewState === 'CHANGES_REQUESTED' || previousReviewState === 'COMMENTED')) {
+			if (review && isReviewStateBeforeDismissal(previousReviewState)) {
 				statesBeforeDismissal.set(review.id, previousReviewState);
 			}
 		}

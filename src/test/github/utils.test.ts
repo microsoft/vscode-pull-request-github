@@ -338,10 +338,12 @@ describe('utils', () => {
 				review('review-3', null),
 				review('review-4', 4),
 				review('review-5', 5),
+				review('review-6', 6),
 				dismissal('review-1', 'APPROVED'),
 				dismissal('review-2', 'APPROVED'),
 				dismissal('review-3', 'CHANGES_REQUESTED'),
 				dismissal('review-5', 'PENDING'),
+				{ ...dismissal('review-6', 'COMMENTED'), id: '' },
 			], [restReview], githubRepository);
 
 			const reviews = events.filter((event): event is ReviewEvent => event.event === EventType.Reviewed);
@@ -351,6 +353,7 @@ describe('utils', () => {
 				[null, 'DISMISSED', 'CHANGES_REQUESTED'],
 				[4, 'DISMISSED', undefined],
 				[5, 'DISMISSED', undefined],
+				[6, 'DISMISSED', 'COMMENTED'],
 				[1, 'DISMISSED', undefined],
 			]);
 			assert.strictEqual(restReview.stateBeforeDismissal, undefined);
@@ -359,6 +362,8 @@ describe('utils', () => {
 
 		it('skips timeline items whose type the query does not select', async () => {
 			const events = await parseCombinedTimelineEvents([
+				null,
+				{ __typename: 'ReviewDismissedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'LabeledEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'MilestonedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'HeadRefForcePushedEvent' } satisfies GraphQL.UnselectedTimelineItem,
