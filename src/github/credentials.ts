@@ -129,6 +129,13 @@ export interface CredentialStoreSessionsChangeEvent extends vscode.Authenticatio
 	serverChanged: boolean;
 }
 
+// Thrown by `vscode.authentication.getSession` when the enterprise provider is not registered. Some hosts
+// contribute the provider but only register it once an enterprise URI is configured, which surfaces as the timeout.
+const ENTERPRISE_PROVIDER_UNAVAILABLE_MESSAGES = [
+	`No authentication provider '${AuthProvider.githubEnterprise}' is currently registered.`,
+	`Timed out waiting for authentication provider '${AuthProvider.githubEnterprise}' to register.`,
+];
+
 export class CredentialStore extends Disposable {
 	private static readonly ID = 'Authentication';
 	private _githubAPI: GitHub | undefined;
@@ -693,7 +700,7 @@ export class CredentialStore extends Disposable {
 			return { session, isNew: !!session, scopes: requireScopes ? scopes : SCOPES_OLD };
 		} catch (error) {
 			if (authProviderId === AuthProvider.githubEnterprise && error instanceof Error
-				&& error.message === `No authentication provider '${AuthProvider.githubEnterprise}' is currently registered.`) {
+				&& ENTERPRISE_PROVIDER_UNAVAILABLE_MESSAGES.includes(error.message)) {
 				Logger.appendLine('GitHub Enterprise authentication is unavailable. Set up GitHub Enterprise to sign in.', CredentialStore.ID);
 				return { session: undefined, isNew: false, scopes };
 			}
