@@ -1365,6 +1365,7 @@ export async function parseCombinedTimelineEvents(
 		restEventTime = restEvents.length > restEventIndex ? eventTime(restEvents[restEventIndex])?.getTime() : undefined;
 	};
 	incrementRestEvent();
+	const statesBeforeDismissal = new Map<number, Common.ReviewStateValue>();
 	const addTimelineEvent = (event: Common.TimelineEvent) => {
 		if (!restEventTime) {
 			normalizedEvents.push(event);
@@ -1649,6 +1650,9 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.ReviewDismissed:
 				const dismissedEv = event as GraphQL.ReviewDismissedEvent;
+				if (dismissedEv.review) {
+					statesBeforeDismissal.set(dismissedEv.review.databaseId, dismissedEv.previousReviewState);
+				}
 
 				addTimelineEvent({
 					id: dismissedEv.id,
@@ -1691,6 +1695,12 @@ export async function parseCombinedTimelineEvents(
 	while (restEventTime) {
 		normalizedEvents.push(restEvents[restEventIndex]);
 		incrementRestEvent();
+	}
+
+	for (const event of normalizedEvents) {
+		if (event.event === Common.EventType.Reviewed && event.state === 'DISMISSED' && statesBeforeDismissal.has(event.id)) {
+			event.stateBeforeDismissal = statesBeforeDismissal.get(event.id);
+		}
 	}
 	return normalizedEvents;
 }
