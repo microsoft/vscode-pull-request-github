@@ -72,7 +72,7 @@ export interface ReviewResolveInfo {
 	isResolved: boolean;
 }
 
-export type ReviewStateValue = 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'REQUESTED';
+export type ReviewStateValue = 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'REQUESTED' | 'DISMISSED';
 
 export interface ReviewEvent {
 	id: number;
@@ -92,6 +92,8 @@ export interface ReviewEvent {
 	user: IAccount;
 	authorAssociation: string;
 	state?: ReviewStateValue;
+	/** Only known for a dismissed review whose dismissal is in the timeline. */
+	stateBeforeDismissal?: ReviewStateValue;
 	reactions?: Reaction[];
 }
 
