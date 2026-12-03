@@ -33,34 +33,24 @@ export interface INotificationPriority {
 
 export class NotificationsProvider extends Disposable {
 	private static readonly ID = 'NotificationsProvider';
-	private _authProvider: AuthProvider | undefined;
 
 	constructor(
 		private readonly _credentialStore: CredentialStore,
 		private readonly _repositoriesManager: RepositoriesManager
 	) {
 		super();
-		const setAuthProvider = () => {
-			if (_credentialStore.isAuthenticated(AuthProvider.githubEnterprise)) {
-				this._authProvider = AuthProvider.githubEnterprise;
-			} else if (_credentialStore.isAuthenticated(AuthProvider.github)) {
-				this._authProvider = AuthProvider.github;
-			} else {
-				this._authProvider = undefined;
-			}
-		};
-		setAuthProvider();
-		this._register(
-			_credentialStore.onDidChangeSessions(_ => {
-				setAuthProvider();
-			})
-		);
 	}
 
 	private _getGitHub(): GitHub | undefined {
-		return (this._authProvider !== undefined) ?
-			this._credentialStore.getHub(this._authProvider) :
-			undefined;
+		const enterprise = this._credentialStore.getHub(AuthProvider.githubEnterprise);
+		const github = this._credentialStore.getHub(AuthProvider.github);
+		// An enterprise session can exist without any enterprise repositories in the workspace,
+		// so only prefer it when a workspace repository is hosted on that enterprise server.
+		if (enterprise && this._repositoriesManager.folderManagers.some(folderManager =>
+			folderManager.gitHubRepositories.some(repo => repo.remote.isEnterprise && repo.remote.matchesServerUri(enterprise.serverUri)))) {
+			return enterprise;
+		}
+		return github ?? enterprise;
 	}
 
 	public async markAsRead(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
