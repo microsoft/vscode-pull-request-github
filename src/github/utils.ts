@@ -1352,12 +1352,26 @@ function autoMergeMethod(typename: string): MergeMethod | undefined {
 	}
 }
 
+function isReviewStateBeforeDismissal(state: Common.ReviewStateValue): state is Common.ReviewStateBeforeDismissal {
+	return state === 'APPROVED' || state === 'CHANGES_REQUESTED' || state === 'COMMENTED';
+}
+
 export async function parseCombinedTimelineEvents(
 	events: (GraphQL.TimelineItem | null)[],
 	restEvents: Common.TimelineEvent[],
 	githubRepository: GitHubRepository,
 ): Promise<Common.TimelineEvent[]> {
 	const normalizedEvents: Common.TimelineEvent[] = [];
+	const statesBeforeDismissal = new Map<string, Common.ReviewStateBeforeDismissal>();
+	for (const event of events) {
+		if (event?.__typename === 'ReviewDismissedEvent') {
+			const { review, previousReviewState } = event as GraphQL.ReviewDismissedEvent;
+			if (review && isReviewStateBeforeDismissal(previousReviewState)) {
+				statesBeforeDismissal.set(review.id, previousReviewState);
+			}
+		}
+	}
+
 	let restEventIndex = -1;
 	let restEventTime: number | undefined;
 	const incrementRestEvent = () => {
@@ -1365,7 +1379,6 @@ export async function parseCombinedTimelineEvents(
 		restEventTime = restEvents.length > restEventIndex ? eventTime(restEvents[restEventIndex])?.getTime() : undefined;
 	};
 	incrementRestEvent();
-	const statesBeforeDismissal = new Map<number, Common.ReviewStateValue>();
 	const addTimelineEvent = (event: Common.TimelineEvent) => {
 		if (!restEventTime) {
 			normalizedEvents.push(event);
@@ -1408,6 +1421,7 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.Reviewed:
 				const reviewEvent = event as GraphQL.Review;
+				const stateBeforeDismissal = reviewEvent.state === 'DISMISSED' ? statesBeforeDismissal.get(reviewEvent.id) : undefined;
 				addTimelineEvent({
 					event: type,
 					comments: [],
@@ -1418,6 +1432,7 @@ export async function parseCombinedTimelineEvents(
 					user: parseAccount(reviewEvent.author, githubRepository),
 					authorAssociation: reviewEvent.authorAssociation,
 					state: reviewEvent.state,
+					...(stateBeforeDismissal !== undefined ? { stateBeforeDismissal } : {}),
 					id: reviewEvent.databaseId,
 					reactions: parseGraphQLReaction(reviewEvent.reactionGroups),
 				});
@@ -1650,9 +1665,6 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.ReviewDismissed:
 				const dismissedEv = event as GraphQL.ReviewDismissedEvent;
-				if (dismissedEv.review) {
-					statesBeforeDismissal.set(dismissedEv.review.databaseId, dismissedEv.previousReviewState);
-				}
 
 				addTimelineEvent({
 					id: dismissedEv.id,
@@ -1697,11 +1709,6 @@ export async function parseCombinedTimelineEvents(
 		incrementRestEvent();
 	}
 
-	for (const event of normalizedEvents) {
-		if (event.event === Common.EventType.Reviewed && event.state === 'DISMISSED' && statesBeforeDismissal.has(event.id)) {
-			event.stateBeforeDismissal = statesBeforeDismissal.get(event.id);
-		}
-	}
 	return normalizedEvents;
 }
 
