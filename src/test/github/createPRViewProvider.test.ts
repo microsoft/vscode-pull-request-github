@@ -130,6 +130,47 @@ describe('Create pull request stack', function () {
 		sinon.restore();
 	});
 
+	it('applies projects selected in the create pull request picker', async function () {
+		const project = { id: 'project', title: 'Roadmap' };
+		sinon.stub(githubRepository, 'canGetProjectsNow').resolves(true);
+		sinon.stub(folderManager, 'getAllProjects').resolves([project]);
+		const getOrgProjects = sinon.stub(folderManager, 'getOrgProjects').resolves({});
+		const quickPick = vscode.window.createQuickPick();
+		const accept = new vscode.EventEmitter<void>();
+		context.subscriptions.push(quickPick, accept);
+		sinon.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		sinon.stub(quickPick, 'show');
+		sinon.stub(quickPick, 'onDidAccept').value(accept.event);
+		const postMessage = sinon.stub(provider, '_postMessage').resolves();
+
+		const result = provider.addProjects();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.selectedItems = quickPick.items;
+		accept.fire();
+		await result;
+
+		assert(getOrgProjects.calledOnceWithExactly(true));
+		assert(postMessage.calledOnceWithExactly({ command: 'set-projects', params: { projects: [project] } }));
+	});
+
+	it('finishes without changing projects when the create pull request picker is canceled', async function () {
+		sinon.stub(githubRepository, 'canGetProjectsNow').resolves(false);
+		sinon.stub(folderManager, 'getAllProjects').resolves([{ id: 'project', title: 'Roadmap' }]);
+		const getOrgProjects = sinon.stub(folderManager, 'getOrgProjects').resolves({});
+		const quickPick = vscode.window.createQuickPick();
+		context.subscriptions.push(quickPick);
+		sinon.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		const postMessage = sinon.stub(provider, '_postMessage').resolves();
+
+		const result = provider.addProjects();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.hide();
+		await result;
+
+		sinon.assert.notCalled(getOrgProjects);
+		sinon.assert.notCalled(postMessage);
+	});
+
 	describe('pull request template variables', function () {
 		beforeEach(function () {
 			const configuration: vscode.WorkspaceConfiguration = {

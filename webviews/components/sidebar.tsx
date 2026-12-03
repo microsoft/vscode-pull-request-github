@@ -98,7 +98,8 @@ export default function Sidebar({ reviewers, labels, closingIssues = [], hasWrit
 	const shouldShowCopilotButton = canAssignCopilot && assignees.every(assignee => !COPILOT_LOGINS.includes(assignee.login));
 	const shouldShowCopilotReviewButton = canRequestCopilotReview && reviewers.every(reviewer => !isITeam(reviewer.reviewer) && !COPILOT_LOGINS.includes(reviewer.reviewer.login));
 
-	const updateProjects = async () => {
+	const updateProjects = async (event?: React.MouseEvent) => {
+		event?.stopPropagation();
 		const newProjects = await changeProjects();
 		updatePR({ ...newProjects });
 	};
@@ -260,23 +261,21 @@ export default function Sidebar({ reviewers, labels, closingIssues = [], hasWrit
 				)}
 			</Section>
 
-			{!pr!.isEnterprise && (
-				<Section
-					id="project"
-					title="Project"
-					hasWritePermission={hasWritePermission}
-					onHeaderClick={updateProjects}
-				>
-					{!projects ?
-						<a onClick={updateProjects}>Sign in with more permissions to see projects</a>
-						: (projects.length > 0)
-							? projects.map(project => (
-								<Project key={project.project.title} {...project} canDelete={hasWritePermission} />
-							)) :
-							<div className="section-placeholder">None yet</div>
-					}
-				</Section>
-			)}
+			<Section
+				id="project"
+				title="Project"
+				hasWritePermission={hasWritePermission}
+				onHeaderClick={updateProjects}
+			>
+				{!projects ?
+					<a onClick={updateProjects}>Sign in with more permissions to see projects</a>
+					: (projects.length > 0)
+						? projects.map(project => (
+							<Project key={project.project.title} {...project} canDelete={hasWritePermission} />
+						)) :
+						<div className="section-placeholder">None yet</div>
+				}
+			</Section>
 
 			<Section
 				id="milestone"

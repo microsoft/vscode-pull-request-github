@@ -63,6 +63,43 @@ describe('Overview', function () {
 		assert.strictEqual(sidebar.nextElementSibling, out.container.querySelector('#main'));
 	});
 
+	[false, true].forEach(isIssue => {
+		it(`shows and edits projects on an Enterprise ${isIssue ? 'issue' : 'pull request'}`, async function () {
+			const project = { id: 'item-1', project: { id: 'project-1', title: 'Enterprise roadmap' } };
+			const pr = new PullRequestBuilder().isEnterprise(true).isIssue(isIssue).projectItems([project]).build();
+			const context = new PRContext(pr);
+			const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [project] });
+			const removeProject = sinon.stub(context, 'removeProject').resolves();
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+
+			assert(out.container.querySelector('#project')?.textContent?.includes(project.project.title));
+			fireEvent.click(out.getByTitle('Add Project'));
+			await wait(() => assert(changeProjects.calledOnce));
+			fireEvent.click(out.getByTitle('Remove from project'));
+			await wait(() => assert(removeProject.calledOnce));
+			assert.strictEqual(removeProject.firstCall.args[0].id, project.id);
+			assert.deepStrictEqual(removeProject.firstCall.args[0].project, project.project);
+		});
+	});
+
+	it('offers additional project permissions for Enterprise', async function () {
+		const pr = new PullRequestBuilder().isEnterprise(true).projectItems(undefined).build();
+		const context = new PRContext(pr);
+		const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [] });
+		const out = render(
+			<PullRequestContext.Provider value={context}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+
+		fireEvent.click(out.getByText('Sign in with more permissions to see projects'));
+		await wait(() => assert(changeProjects.calledOnce));
+	});
+
 	it('opens PR number links on GitHub', function () {
 		const pr = new PullRequestBuilder().build();
 		const context = new PRContext(pr);

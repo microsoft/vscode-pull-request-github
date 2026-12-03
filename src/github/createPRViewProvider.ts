@@ -496,16 +496,18 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		if (!githubRepo) {
 			return;
 		}
-		await new Promise<void>((resolve) => {
-			getProjectFromQuickPick(this._folderRepositoryManager, githubRepo, this.projects, async (projects) => {
+		try {
+			const projects = await getProjectFromQuickPick(this._folderRepositoryManager, githubRepo, this.projects);
+			if (projects) {
 				this.projects = projects;
 				this._postMessage({
 					command: 'set-projects',
 					params: { projects: this.projects }
 				});
-				resolve();
-			});
-		});
+			}
+		} catch (error) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to add project: {0}', formatError(error)));
+		}
 	}
 
 	private labels: DisplayLabel[] = [];
