@@ -1019,8 +1019,18 @@ export class FolderRepositoryManager extends Disposable {
 
 	async getAllProjects(githubRepository: GitHubRepository, clearOrgCache?: boolean): Promise<IProject[]> {
 		const isInOrganization = !!(await githubRepository.getMetadata()).organization;
-		const [repoProjects, orgProjects] = (await Promise.all([githubRepository.getProjects(), (isInOrganization ? this.getOrgProjects(clearOrgCache) : undefined)]));
-		return [...(repoProjects ?? []), ...(orgProjects ? orgProjects[githubRepository.remote.remoteName] : [])];
+		const projectsAvailable = await githubRepository.canGetProjectsNow();
+		const repoProjectsPromise = githubRepository.getProjects();
+		const orgProjectsPromise = !isInOrganization ? undefined
+			: (projectsAvailable
+				? this.getOrgProjects(clearOrgCache)
+				: repoProjectsPromise.then(async () => (
+					(await githubRepository.canGetProjectsNow())
+						? this.getOrgProjects(true)
+						: undefined
+				)));
+		const [repoProjects, orgProjects] = await Promise.all([repoProjectsPromise, orgProjectsPromise]);
+		return [...(repoProjects ?? []), ...(orgProjects?.[githubRepository.remote.remoteName] ?? [])];
 	}
 
 	async getOrgTeamsCount(repository: GitHubRepository): Promise<number> {

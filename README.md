@@ -40,6 +40,8 @@ There are several settings that can be used to configure the extension.
 
 VS Code 1.141 or later is required. If you use Insiders, keep it updated to the latest build.
 
+GitHub Enterprise Server 3.15 or later is required. Upgrade to a version currently supported by GitHub.
+
 Configure GHE.com and GitHub Enterprise Server instances using the built-in GitHub Authentication setting:
 
 ```json
