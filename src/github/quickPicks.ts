@@ -18,7 +18,7 @@ import { COPILOT_REVIEWER, COPILOT_REVIEWER_ACCOUNT, COPILOT_SWE_AGENT } from '.
 import { emojify, ensureEmojis } from '../common/emoji';
 import Logger from '../common/logger';
 import { DataUri } from '../common/uri';
-import { formatError } from '../common/utils';
+import { asPromise, formatError } from '../common/utils';
 import { RECENTLY_USED_BRANCHES, RecentlyUsedBranchesState } from '../extensionState';
 
 export async function chooseItem<T>(
@@ -260,41 +260,47 @@ function isProjectQuickPickItem(x: vscode.QuickPickItem | ProjectQuickPickItem):
 	return !!(x as ProjectQuickPickItem).id && !!(x as ProjectQuickPickItem).project;
 }
 
-export async function getProjectFromQuickPick(folderRepoManager: FolderRepositoryManager, githubRepository: GitHubRepository, currentProjects: IProject[] | undefined, callback: (projects: IProject[]) => Promise<void>): Promise<void> {
-	try {
-		let selectedItems: vscode.QuickPickItem[] = [];
-		async function getProjectOptions(): Promise<(ProjectQuickPickItem | vscode.QuickPickItem)[]> {
-			const projects = await folderRepoManager.getAllProjects(githubRepository);
-			if (!projects || !projects.length) {
-				return [
-					{
-						label: vscode.l10n.t('No projects created for this repository.'),
-					},
-				];
-			}
-
-			const projectItems: (ProjectQuickPickItem | vscode.QuickPickItem)[] = projects.map(result => {
-				const item = {
-					iconPath: new vscode.ThemeIcon('github-project'),
-					label: result.title,
-					id: result.id,
-					project: result
-				};
-				if (currentProjects && currentProjects.find(project => project.id === result.id)) {
-					selectedItems.push(item);
-				}
-				return item;
-			});
-			return projectItems;
+export async function getProjectFromQuickPick(folderRepoManager: FolderRepositoryManager, githubRepository: GitHubRepository, currentProjects: IProject[] | undefined): Promise<IProject[] | undefined> {
+	const selectedItems: vscode.QuickPickItem[] = [];
+	async function getProjectOptions(): Promise<(ProjectQuickPickItem | vscode.QuickPickItem)[]> {
+		const projects = await folderRepoManager.getAllProjects(githubRepository);
+		if (!projects || !projects.length) {
+			return [
+				{
+					label: vscode.l10n.t('No projects created for this repository.'),
+				},
+			];
 		}
 
-		const quickPick = vscode.window.createQuickPick();
+		return projects.map(result => {
+			const item = {
+				iconPath: new vscode.ThemeIcon('github-project'),
+				label: result.title,
+				id: result.id,
+				project: result
+			};
+			if (currentProjects?.find(project => project.id === result.id)) {
+				selectedItems.push(item);
+			}
+			return item;
+		});
+	}
+
+	const quickPick = vscode.window.createQuickPick();
+	try {
 		quickPick.busy = true;
 		quickPick.canSelectMany = true;
 		quickPick.title = vscode.l10n.t('Set projects');
 		quickPick.ignoreFocusOut = true;
+		const hidePromise = asPromise(quickPick.onDidHide).then(() => undefined);
 		quickPick.show();
-		quickPick.items = await getProjectOptions();
+		const projectOptionsPromise = getProjectOptions();
+		const items = await Promise.race([projectOptionsPromise, hidePromise]);
+		if (!items) {
+			void projectOptionsPromise.catch(error => Logger.warn(`Loading projects after picker closed failed: ${formatError(error)}`, 'QuickPicks'));
+			return undefined;
+		}
+		quickPick.items = items;
 		quickPick.ignoreFocusOut = false;
 		if (quickPick.items.length === 1) {
 			quickPick.canSelectMany = false;
@@ -303,16 +309,15 @@ export async function getProjectFromQuickPick(folderRepoManager: FolderRepositor
 		quickPick.busy = false;
 
 		// Kick off a cache refresh
-		folderRepoManager.getOrgProjects(true);
-		quickPick.onDidAccept(async () => {
-			quickPick.hide();
-			const projectsToAdd = quickPick.selectedItems.map(item => isProjectQuickPickItem(item) ? item.project : undefined).filter(project => project !== undefined) as IProject[];
-			if (projectsToAdd) {
-				await callback(projectsToAdd);
-			}
-		});
-	} catch (e) {
-		vscode.window.showErrorMessage(`Failed to add project: ${formatError(e)}`);
+		void Promise.resolve()
+			.then(() => githubRepository.canGetProjectsNow())
+			.then(canGetProjects => canGetProjects ? folderRepoManager.getOrgProjects(true) : undefined)
+			.catch(error => Logger.warn(`Refreshing organization projects failed: ${formatError(error)}`, 'QuickPicks'));
+		const acceptPromise = asPromise(quickPick.onDidAccept).then(() =>
+			quickPick.selectedItems.filter(isProjectQuickPickItem).map(item => item.project));
+		return await Promise.race([acceptPromise, hidePromise]);
+	} finally {
+		quickPick.dispose();
 	}
 }
 

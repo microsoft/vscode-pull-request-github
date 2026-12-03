@@ -18,6 +18,7 @@ import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import * as PersistentState from '../common/persistentState';
 import { ITelemetry } from '../common/telemetry';
+import { formatError, isObject } from '../common/utils';
 import { EXTENSION_ID } from '../constants';
 import { agent } from '../env/node/net';
 
@@ -142,6 +143,7 @@ export class CredentialStore extends Disposable {
 	private _handlingAuthError: Map<AuthProvider, Promise<AuthResult>> = new Map();
 	private _lastAuthErrorHandledAt: Map<AuthProvider, number> = new Map();
 	private _currentUserRequests: WeakMap<GitHub, Promise<void>> = new WeakMap();
+	private _warnedEnterpriseServers = new Set<string>();
 	private _hasOfferedAccountPreferences: boolean = false;
 	// Cooldown long enough to absorb retries from in-flight requests that were
 	// issued with the now-invalid token, but short enough that a token that
@@ -638,17 +640,17 @@ export class CredentialStore extends Disposable {
 
 	public async getIsEmu(authProviderId: AuthProvider): Promise<boolean> {
 		const github = this.getHub(authProviderId);
-		await this.ensureCurrentUser(github);
+		await this.ensureCurrentUser(github, authProviderId);
 		return !!github?.isEmu;
 	}
 
 	public async getCurrentUser(authProviderId: AuthProvider): Promise<IAccount> {
 		const github = this.getHub(authProviderId);
-		await this.ensureCurrentUser(github);
+		await this.ensureCurrentUser(github, authProviderId);
 		return github?.currentUser!;
 	}
 
-	private ensureCurrentUser(github: GitHub | undefined): Promise<void> {
+	private ensureCurrentUser(github: GitHub | undefined, authProviderId: AuthProvider): Promise<void> {
 		if (!github || (github.currentUser && github.isEmu !== undefined)) {
 			return Promise.resolve();
 		}
@@ -658,7 +660,7 @@ export class CredentialStore extends Disposable {
 			return existingRequest;
 		}
 
-		const request = this.setCurrentUser(github);
+		const request = this.setCurrentUser(github, authProviderId);
 		this._currentUserRequests.set(github, request);
 		const clearRequest = () => {
 			if (this._currentUserRequests.get(github) === request) {
@@ -669,11 +671,53 @@ export class CredentialStore extends Disposable {
 		return request;
 	}
 
-	private async setCurrentUser(github: GitHub): Promise<void> {
+	private warnUnsupportedEnterpriseVersion(serverUri: vscode.Uri, version: string): void {
+		const match = /^(?:enterprise-server@)?(?<major>\d+)\.(?<minor>\d+)(?:\.\d+)?(?:[-+][\w.-]+)?$/i.exec(version);
+		if (!match?.groups) {
+			Logger.warn(`Unable to parse GitHub Enterprise version: ${version}`, CredentialStore.ID);
+			return;
+		}
+
+		const major = Number(match.groups.major);
+		const minor = Number(match.groups.minor);
+		const server = serverUri.toString();
+		if ((major > 3 || (major === 3 && minor >= 15)) || this._warnedEnterpriseServers.has(server)) {
+			return;
+		}
+
+		this._warnedEnterpriseServers.add(server);
+		void vscode.window.showWarningMessage(vscode.l10n.t(
+			'GitHub Enterprise Server {0} at {1} is not supported by GitHub Pull Requests. Upgrade to a currently supported version (3.15 or later).',
+			version.replace(/^enterprise-server@/i, ''),
+			server,
+		));
+	}
+
+	private async checkEnterpriseVersionFromMeta(github: GitHub): Promise<void> {
+		try {
+			const result = await github.octokit.call(github.octokit.api.meta.get, {});
+			const data: unknown = result.data;
+			if (isObject(data) && typeof data.installed_version === 'string') {
+				this.warnUnsupportedEnterpriseVersion(github.serverUri, data.installed_version);
+			}
+		} catch (error) {
+			Logger.warn(`Unable to determine GitHub Enterprise version: ${formatError(error)}`, CredentialStore.ID);
+		}
+	}
+
+	private async setCurrentUser(github: GitHub, authProviderId: AuthProvider): Promise<void> {
 		Logger.debug('Getting current user', CredentialStore.ID);
 		try {
 			const result = await github.octokit.call(github.octokit.api.users.getAuthenticated, {});
 			Logger.debug(`Got current user ${result.data.login}`, CredentialStore.ID);
+			const enterpriseVersion = result.headers?.['x-github-enterprise-version'];
+			if (isEnterprise(authProviderId)) {
+				if (typeof enterpriseVersion === 'string') {
+					this.warnUnsupportedEnterpriseVersion(github.serverUri, enterpriseVersion);
+				} else if (!isGheHost(github.serverUri)) {
+					void this.checkEnterpriseVersionFromMeta(github);
+				}
+			}
 			github.currentUser = convertRESTUserToAccount(result.data);
 			github.isEmu = result.data.plan?.name === 'emu_user';
 		} catch (e) {
@@ -707,8 +751,7 @@ export class CredentialStore extends Disposable {
 		const serverUri = getSessionGitHubUri(authProviderId, session);
 		let baseUrl = 'https://api.github.com';
 		const enterpriseServerUri = isEnterprise(authProviderId) ? serverUri : undefined;
-		const hostname = new URL(serverUri.toString()).hostname.toLowerCase();
-		const isGhe = hostname === 'ghe.com' || hostname.endsWith('.ghe.com');
+		const isGhe = isGheHost(serverUri);
 		Logger.appendLine(`Creating hub for ${isEnterprise(authProviderId) ? 'enterprise' : '.com'}`, CredentialStore.ID);
 		if (enterpriseServerUri) {
 			Logger.appendLine(`Enterprise server authority ${enterpriseServerUri.authority}`, CredentialStore.ID);
@@ -759,7 +802,7 @@ export class CredentialStore extends Disposable {
 			octokit: new LoggingOctokit(octokit, rateLogger),
 			graphql: new LoggingApolloClient(graphql, rateLogger),
 		};
-		void this.ensureCurrentUser(github).catch(() => undefined);
+		void this.ensureCurrentUser(github, authProviderId).catch(() => undefined);
 		return github;
 	}
 }
@@ -778,6 +821,11 @@ const link = (url: string, token: string) =>
 			fetch: fetch as (((input: URL | string, init?: RequestInit) => Promise<Response>) | undefined),
 		}),
 	);
+
+function isGheHost(serverUri: vscode.Uri): boolean {
+	const hostname = new URL(serverUri.toString()).hostname.toLowerCase();
+	return hostname === 'ghe.com' || hostname.endsWith('.ghe.com');
+}
 
 function getGitHubSuffix(authProviderId: AuthProvider) {
 	return !isEnterprise(authProviderId) ? '' : ' Enterprise';

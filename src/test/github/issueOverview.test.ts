@@ -8,8 +8,10 @@ import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 import * as vscode from 'vscode';
 import { GitApiImpl } from '../../api/api1';
 import { GitHubServerType } from '../../common/authentication';
+import Logger from '../../common/logger';
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
+import { IRequestMessage } from '../../common/webview';
 import { EXTENSION_ID } from '../../constants';
 import { CredentialStore } from '../../github/credentials';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
@@ -52,6 +54,18 @@ class TestIssueOverviewPanel extends IssueOverviewPanel {
 
 	public override _postMessage(message: { command: string; isCurrentlyCheckedOut?: boolean }): Promise<void> {
 		return super._postMessage(message);
+	}
+
+	public override _onDidReceiveMessage(message: IRequestMessage<unknown>) {
+		return super._onDidReceiveMessage(message);
+	}
+
+	public override _replyMessage(message: IRequestMessage<unknown>, response: unknown): Promise<void> {
+		return super._replyMessage(message, response);
+	}
+
+	public override _throwError(message: IRequestMessage<unknown> | undefined, error: string): Promise<void> {
+		return super._throwError(message, error);
 	}
 }
 
@@ -145,6 +159,112 @@ describe('IssueOverview remote-only manager upgrades', function () {
 		localManager.activeIssue = undefined;
 
 		sandbox.assert.notCalled(postMessage);
+	});
+
+	it('selects existing projects after upgrading permissions', async function () {
+		const repo = issue.githubRepository;
+		const project = { id: 'project', title: 'Roadmap' };
+		const refreshed = new IssueModel(new MockTelemetry(), repo, issue.remote, {
+			...issue.item,
+			projectItems: [{ id: 'item', project }],
+		});
+		context.subscriptions.push(refreshed);
+		const available = sandbox.stub(repo, 'canGetProjectsNow').resolves(true);
+		available.onFirstCall().resolves(false);
+		sandbox.stub(repo, 'ensureAdditionalScopes').resolves(repo);
+		const resolve = sandbox.stub(panel, 'resolveModel').resolves(refreshed);
+		sandbox.stub(temporaryManager, 'getAllProjects').resolves([project]);
+		sandbox.stub(temporaryManager, 'getOrgProjects').resolves({});
+		const quickPick = vscode.window.createQuickPick();
+		context.subscriptions.push(quickPick);
+		sandbox.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		const reply = sandbox.stub(panel, '_replyMessage').resolves();
+		const message = { req: '1', command: 'pr.change-projects', args: undefined };
+
+		const result = panel._onDidReceiveMessage(message);
+		await new Promise<void>(resolve => setImmediate(resolve));
+
+		sandbox.assert.calledOnce(resolve);
+		assert.deepStrictEqual(quickPick.selectedItems.map(item => item.label), [project.title]);
+		quickPick.hide();
+		await result;
+		assert(reply.calledOnceWithExactly(message, { projectItems: refreshed.item.projectItems }));
+	});
+
+	it('replies without opening the picker when the permissions upgrade is canceled', async function () {
+		const repo = issue.githubRepository;
+		sandbox.stub(repo, 'canGetProjectsNow').resolves(false);
+		sandbox.stub(repo, 'ensureAdditionalScopes').resolves(repo);
+		const reply = sandbox.stub(panel, '_replyMessage').resolves();
+		const picker = sandbox.stub(vscode.window, 'createQuickPick');
+		const message = { req: '1', command: 'pr.change-projects', args: undefined };
+
+		await panel._onDidReceiveMessage(message);
+
+		assert(reply.calledOnceWithExactly(message, { projectItems: issue.item.projectItems }));
+		sandbox.assert.notCalled(picker);
+	});
+
+	it('replies if the project picker is canceled while projects are loading', async function () {
+		sandbox.stub(issue.githubRepository, 'canGetProjectsNow').resolves(true);
+		let rejectProjects: (error: Error) => void;
+		sandbox.stub(temporaryManager, 'getAllProjects').returns(new Promise((_resolve, reject) => rejectProjects = reject));
+		const warning = sandbox.stub(Logger, 'warn');
+		const quickPick = vscode.window.createQuickPick();
+		context.subscriptions.push(quickPick);
+		sandbox.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		const reply = sandbox.stub(panel, '_replyMessage').resolves();
+		const message = { req: '1', command: 'pr.change-projects', args: undefined };
+
+		const result = panel._onDidReceiveMessage(message);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.hide();
+		await result;
+		rejectProjects!(new Error('Late loading error'));
+		await new Promise<void>(resolve => setImmediate(resolve));
+
+		assert(reply.calledOnceWithExactly(message, { projectItems: issue.item.projectItems }));
+		assert.ok(warning.calledWithMatch(/Late loading error/));
+	});
+
+	it('updates projects when the picker is accepted', async function () {
+		const project = { id: 'project', title: 'Roadmap' };
+		const projectItems = [{ id: 'item', project }];
+		sandbox.stub(issue.githubRepository, 'canGetProjectsNow').resolves(true);
+		sandbox.stub(temporaryManager, 'getAllProjects').resolves([project]);
+		sandbox.stub(temporaryManager, 'getOrgProjects').resolves({});
+		const update = sandbox.stub(issue, 'updateProjects').resolves(projectItems);
+		const quickPick = vscode.window.createQuickPick();
+		const accept = new vscode.EventEmitter<void>();
+		context.subscriptions.push(quickPick, accept);
+		sandbox.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		sandbox.stub(quickPick, 'show');
+		sandbox.stub(quickPick, 'onDidAccept').value(accept.event);
+		const reply = sandbox.stub(panel, '_replyMessage').resolves();
+		const message = { req: '1', command: 'pr.change-projects', args: undefined };
+
+		const result = panel._onDidReceiveMessage(message);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.selectedItems = quickPick.items;
+		accept.fire();
+		await result;
+
+		assert(update.calledOnceWithExactly([project]));
+		assert(reply.calledOnceWithExactly(message, { projectItems }));
+	});
+
+	it('reports a project picker loading failure to the webview', async function () {
+		sandbox.stub(issue.githubRepository, 'canGetProjectsNow').resolves(true);
+		sandbox.stub(temporaryManager, 'getAllProjects').rejects(new Error('Projects unavailable'));
+		const showError = sandbox.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+		const reply = sandbox.stub(panel, '_throwError').resolves();
+		const message = { req: '1', command: 'pr.change-projects', args: undefined };
+
+		await panel._onDidReceiveMessage(message);
+
+		sandbox.assert.calledOnce(showError);
+		assert.strictEqual(reply.firstCall.args[0], message);
+		assert.match(reply.firstCall.args[1], /Projects unavailable/);
 	});
 
 	it('retains its local manager without looking it up again', function () {
