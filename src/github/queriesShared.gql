@@ -387,7 +387,7 @@ fragment ReviewDismissedEvent on ReviewDismissedEvent {
 	dismissalMessage
 	previousReviewState
 	review {
-		databaseId
+		id
 		author {
 			...Node
 			...Actor
