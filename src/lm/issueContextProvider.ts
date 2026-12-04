@@ -4,7 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
+import { getFolderManagersInScope, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
 import { CommentEvent, EventType } from '../common/timelineEvent';
+import { CredentialStore } from '../github/credentials';
+import { FolderRepositoryManagerResolver } from '../github/folderRepositoryManagerResolver';
 import { IssueModel } from '../github/issueModel';
 import { IssueOverviewPanel } from '../github/issueOverview';
 import { issueMarkdown } from '../github/markdownUtils';
@@ -13,7 +16,9 @@ import { getIssueNumberLabel } from '../github/utils';
 import { IssueQueryResult, StateManager } from '../issues/stateManager';
 
 export interface IssueChatContextItem extends vscode.ChatContextItem {
-	issue: IssueModel;
+	issue?: IssueModel;
+	/** An issue found by search, which is fetched when it is attached. */
+	reference?: IssueOrPullRequestReference;
 }
 
 export namespace IssueChatContextItem {
@@ -25,6 +30,8 @@ export namespace IssueChatContextItem {
 export class IssueContextProvider implements vscode.ChatAttachContextProvider<IssueChatContextItem>, vscode.ChatTabContextProvider<IssueChatContextItem> {
 	constructor(private readonly _stateManager: StateManager,
 		private readonly _reposManager: RepositoriesManager,
+		private readonly _folderRepositoryManagerResolver: FolderRepositoryManagerResolver,
+		private readonly _credentialStore: CredentialStore,
 		private readonly _context: vscode.ExtensionContext
 	) { }
 
@@ -44,6 +51,19 @@ export class IssueContextProvider implements vscode.ChatAttachContextProvider<Is
 	}
 
 	private async _resolveChatContext(context: IssueChatContextItem, _token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
+		if (!context.issue && context.reference) {
+			const { owner, repo, number } = context.reference;
+			context.issue = await this._folderRepositoryManagerResolver.getManagerForRepository(owner, repo).resolveIssue(owner, repo, number);
+			if (!context.issue) {
+				// An attachment without a value isn't sent, so none is added. VS Code doesn't show why.
+				const message = vscode.l10n.t('Could not load issue {0}/{1}#{2}.', owner, repo, number);
+				void vscode.window.showErrorMessage(message);
+				throw new Error(message);
+			}
+		}
+		if (!context.issue) {
+			return context;
+		}
 		context.value = await this._resolvedIssueValue(context.issue);
 		context.modelDescription = 'All the information about the GitHub issue the user is viewing, including comments.';
 		context.tooltip = await issueMarkdown(context.issue, this._context, this._reposManager);
@@ -51,10 +71,19 @@ export class IssueContextProvider implements vscode.ChatAttachContextProvider<Is
 	}
 
 	async provideAttachChatContext(_token: vscode.CancellationToken): Promise<IssueChatContextItem[]> {
+		const folderManagers = getFolderManagersInScope(this._reposManager);
+		if (folderManagers.length === 0) {
+			if (!hasNoWorkspaceFolder()) {
+				return [];
+			}
+			const references = await searchInvolvingCurrentUser(this._credentialStore, 'issue');
+			return references.map(reference => this._referenceToUnresolvedContext(reference));
+		}
+
 		const contextItems: IssueChatContextItem[] = [];
 		const seenIssues: Set<string> = new Set();
-		for (const folderManager of this._reposManager.folderManagers) {
-			const issueData = this._stateManager.getIssueCollection(folderManager?.repository.rootUri);
+		for (const folderManager of folderManagers) {
+			const issueData = this._stateManager.getIssueCollection(folderManager.repository.rootUri);
 
 			for (const issueQuery of issueData) {
 				const issuesOrMilestones: IssueQueryResult = await issueQuery[1];
@@ -84,6 +113,22 @@ export class IssueContextProvider implements vscode.ChatAttachContextProvider<Is
 			modelDescription: 'The GitHub issue the user is viewing.',
 			tooltip: new vscode.MarkdownString(`#${issue.number} ${issue.title}`),
 			issue,
+			command: {
+				command: 'issue.openDescription',
+				title: vscode.l10n.t('Open Issue')
+			}
+		};
+	}
+
+	private _referenceToUnresolvedContext(reference: IssueOrPullRequestReference): IssueChatContextItem {
+		// Issues from search can be from any repository, so the repository is part of the label.
+		const label = `${reference.owner}/${reference.repo}#${reference.number} ${reference.title}`;
+		return {
+			iconPath: new vscode.ThemeIcon('issues'),
+			label,
+			modelDescription: 'The GitHub issue the user is viewing.',
+			tooltip: new vscode.MarkdownString().appendText(label),
+			reference,
 			command: {
 				command: 'issue.openDescription',
 				title: vscode.l10n.t('Open Issue')

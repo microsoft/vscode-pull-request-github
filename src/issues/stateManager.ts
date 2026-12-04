@@ -90,6 +90,7 @@ export class StateManager {
 	public readonly onDidChangeCurrentIssue: vscode.Event<void> = this._onDidChangeCurrentIssue.event;
 	private initializePromise: Promise<void> | undefined;
 	private statusBarItem?: vscode.StatusBarItem;
+	private readonly _foldersRefreshingWhenRepositoriesAdded = new WeakSet<FolderRepositoryManager>();
 
 	getIssueCollection(uri: vscode.Uri): Map<string, Promise<IssueQueryResult>> {
 		let collection = this._singleRepoStates.get(uri.path)?.issueCollection;
@@ -266,16 +267,15 @@ export class StateManager {
 			}),
 		);
 
-		for (const folderManager of this.manager.folderManagers) {
-			this.context.subscriptions.push(folderManager.onDidChangeRepositories(async (e) => {
-				if (e.added) {
-					const state = this.getOrCreateSingleRepoState(folderManager.repository.rootUri);
+		// Repositories can also be opened after initialization, such as when the agents window shows the folder of another session.
+		this.context.subscriptions.push(this.manager.onDidChangeFolderRepositories(e => {
+			if (e.added) {
+				this.refreshWhenRepositoriesAdded(e.added);
+			}
+		}));
 
-					if (state && ((state.issueCollection.size === 0) || (await Promise.all(state.issueCollection.values())).some(collection => collection.issues === undefined))) {
-						this.refresh(folderManager);
-					}
-				}
-			}));
+		for (const folderManager of this.manager.folderManagers) {
+			this.refreshWhenRepositoriesAdded(folderManager);
 
 			const singleRepoState: SingleRepoState | undefined = this.getOrCreateSingleRepoState(
 				folderManager.repository.rootUri,
@@ -293,6 +293,23 @@ export class StateManager {
 				await this.setCurrentIssueFromBranch(singleRepoState, branch, true);
 			}
 		}
+	}
+
+	/** Refreshes the issues of a folder once its GitHub repositories are added, if they were queried before. */
+	private refreshWhenRepositoriesAdded(folderManager: FolderRepositoryManager) {
+		if (this._foldersRefreshingWhenRepositoriesAdded.has(folderManager)) {
+			return;
+		}
+		this._foldersRefreshingWhenRepositoriesAdded.add(folderManager);
+		this.context.subscriptions.push(folderManager.onDidChangeRepositories(async (e) => {
+			if (e.added) {
+				const state = this.getOrCreateSingleRepoState(folderManager.repository.rootUri);
+
+				if (state && ((state.issueCollection.size === 0) || (await Promise.all(state.issueCollection.values())).some(collection => collection.issues === undefined))) {
+					this.refresh(folderManager);
+				}
+			}
+		}));
 	}
 
 	private cleanIssueState() {
