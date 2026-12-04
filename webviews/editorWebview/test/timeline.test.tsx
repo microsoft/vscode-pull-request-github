@@ -192,7 +192,8 @@ describe('Timeline', function () {
 			});
 			assert(commentHeader);
 			assert.deepStrictEqual(commentHeader, reviewHeader);
-			assert.strictEqual(window.getComputedStyle(view.container.querySelector('.markdown-body h3')!).fontSize, '1.25em');
+			const { fontSize, marginTop, marginBottom } = window.getComputedStyle(view.container.querySelector('.markdown-body h3')!);
+			assert.deepStrictEqual({ fontSize, marginTop, marginBottom }, { fontSize: '1.25em', marginTop: '0px', marginBottom: '0px' });
 		} finally {
 			styles.forEach(style => style.remove());
 		}
