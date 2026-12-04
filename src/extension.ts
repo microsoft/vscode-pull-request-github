@@ -16,11 +16,10 @@ import { isSubmodule } from './common/gitUtils';
 import Logger from './common/logger';
 import * as PersistentState from './common/persistentState';
 import { parseRepositoryRemotes } from './common/remote';
-import { AUTO_REPO_DETECTION, AutoRepoDetectionVariants, BRANCH_PUBLISH, EXPERIMENTAL_CHAT, FILE_LIST_LAYOUT, GIT, IGNORE_SUBMODULES, OPEN_DIFF_ON_CLICK, PR_SETTINGS_NAMESPACE, SHOW_INLINE_OPEN_FILE_ACTION } from './common/settingKeys';
+import { BRANCH_PUBLISH, EXPERIMENTAL_CHAT, FILE_LIST_LAYOUT, GIT, IGNORE_SUBMODULES, OPEN_DIFF_ON_CLICK, PR_SETTINGS_NAMESPACE, SHOW_INLINE_OPEN_FILE_ACTION } from './common/settingKeys';
 import { initBasedOnSettingChange } from './common/settingsUtils';
 import { TemporaryState } from './common/temporaryState';
 import { Schemes } from './common/uri';
-import { isDescendant } from './common/utils';
 import { EXTENSION_ID, FOCUS_REVIEW_MODE } from './constants';
 import { createExperimentationService, ExperimentationTelemetry } from './experimentationService';
 import { CopilotRemoteAgentManager } from './github/copilotRemoteAgent';
@@ -31,6 +30,7 @@ import { IssueOverviewPanel } from './github/issueOverview';
 import { OverviewRestorer } from './github/overviewRestorer';
 import { PullRequestOverviewPanel } from './github/pullRequestOverview';
 import { RepositoriesManager } from './github/repositoriesManager';
+import { detectRepositories } from './github/repositoryDetection';
 import { registerBuiltinGitProvider, registerLiveShareGitProvider } from './gitProviders/api';
 import { GitHubContactServiceProvider } from './gitProviders/GitHubContactServiceProvider';
 import { GitLensIntegration } from './integrations/gitlens/gitlensImpl';
@@ -198,61 +198,39 @@ async function init(
 		reviewsManager.reviewManagers.forEach(reviewManager => reviewManager.updateState(true));
 	});
 
-	git.onDidOpenRepository(repo => {
-		function addRepo() {
-			// Make sure we don't already have a folder manager for this repo.
-			const existing = reposManager.folderManagers.find(manager => manager.repository.rootUri.toString() === repo.rootUri.toString());
-			if (existing) {
-				Logger.appendLine(`Repo ${repo.rootUri} has already been setup.`, ACTIVATION);
-				return;
-			}
-
-			// Check if submodules should be ignored
-			const ignoreSubmodules = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(IGNORE_SUBMODULES, false);
-			if (ignoreSubmodules && isSubmodule(repo, git)) {
-				Logger.appendLine(`Repo ${repo.rootUri} is a submodule and will be ignored due to ${IGNORE_SUBMODULES} setting.`, ACTIVATION);
-				return;
-			}
-
-			const newFolderManager = new FolderRepositoryManager(reposManager.folderManagers.length, context, repo, telemetry, git, credentialStore, createPrHelper, themeWatcher);
-			reposManager.insertFolderManager(newFolderManager);
-			const newReviewManager = new ReviewManager(
-				reviewManagerIndex++,
-				context,
-				newFolderManager.repository,
-				newFolderManager,
-				telemetry,
-				changesTree,
-				tree,
-				showPRController,
-				activePrViewCoordinator,
-				createPrHelper,
-				git
-			);
-			reviewsManager.addReviewManager(newReviewManager);
+	const addRepository = (repo: Repository) => {
+		// Make sure we don't already have a folder manager for this repo.
+		const existing = reposManager.folderManagers.find(manager => manager.repository.rootUri.toString() === repo.rootUri.toString());
+		if (existing) {
+			Logger.appendLine(`Repo ${repo.rootUri} has already been setup.`, ACTIVATION);
+			return;
 		}
 
-		const detectionMode = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<AutoRepoDetectionVariants>(AUTO_REPO_DETECTION, 'workspace');
-		const shouldFilterByWorkspace = detectionMode === 'workspace';
-
-		if (shouldFilterByWorkspace) {
-			Logger.debug(`Checking if repo ${repo.rootUri.fsPath} is in a workspace folder.`, ACTIVATION);
-			Logger.debug(`Workspace folders: ${workspaceFolders?.map(folder => folder.uri.fsPath).join(', ')}`, ACTIVATION);
-			if (workspaceFolders && !workspaceFolders.some(folder => isDescendant(folder.uri.fsPath, repo.rootUri.fsPath, true) || isDescendant(repo.rootUri.fsPath, folder.uri.fsPath, true))) {
-				Logger.appendLine(`Repo ${repo.rootUri} is not in a workspace folder, ignoring.`, ACTIVATION);
-				return;
-			}
-		} else {
-			Logger.debug(`Auto-detection is enabled for all Git repositories.`, ACTIVATION);
+		// Check if submodules should be ignored
+		const ignoreSubmodules = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(IGNORE_SUBMODULES, false);
+		if (ignoreSubmodules && isSubmodule(repo, git)) {
+			Logger.appendLine(`Repo ${repo.rootUri} is a submodule and will be ignored due to ${IGNORE_SUBMODULES} setting.`, ACTIVATION);
+			return;
 		}
 
-		addRepo();
-		const disposable = repo.state.onDidChange(() => {
-			Logger.appendLine(`Repo state for ${repo.rootUri} changed.`, ACTIVATION);
-			addRepo();
-			disposable.dispose();
-		});
-	});
+		const newFolderManager = new FolderRepositoryManager(reposManager.folderManagers.length, context, repo, telemetry, git, credentialStore, createPrHelper, themeWatcher);
+		reposManager.insertFolderManager(newFolderManager);
+		const newReviewManager = new ReviewManager(
+			reviewManagerIndex++,
+			context,
+			newFolderManager.repository,
+			newFolderManager,
+			telemetry,
+			changesTree,
+			tree,
+			showPRController,
+			activePrViewCoordinator,
+			createPrHelper,
+			git
+		);
+		reviewsManager.addReviewManager(newReviewManager);
+	};
+	context.subscriptions.push(detectRepositories(git, reposManager, addRepository));
 
 	git.onDidCloseRepository(repo => {
 		reposManager.removeRepo(repo);
@@ -297,11 +275,11 @@ async function init(
 		notificationsManager.refresh();
 	}));
 
-	const pullRequestContextProvider = new PullRequestContextProvider(prsTreeModel, reposManager, context);
+	const pullRequestContextProvider = new PullRequestContextProvider(prsTreeModel, reposManager, folderRepositoryManagerResolver, credentialStore, context);
 	context.subscriptions.push(pullRequestContextProvider);
 	context.subscriptions.push(vscode.chat.registerChatAttachContextProvider('githubpr', pullRequestContextProvider));
 	context.subscriptions.push(vscode.chat.registerChatTabContextProvider({ uri: { scheme: 'webview-panel', pattern: '**/webview-PullRequestOverview**' } }, 'githubpr', pullRequestContextProvider));
-	const issueContextProvider = new IssueContextProvider(issueStateManager, reposManager, context);
+	const issueContextProvider = new IssueContextProvider(issueStateManager, reposManager, folderRepositoryManagerResolver, credentialStore, context);
 	context.subscriptions.push(vscode.chat.registerChatAttachContextProvider('githubissue', issueContextProvider));
 	context.subscriptions.push(vscode.chat.registerChatTabContextProvider({ uri: { scheme: 'webview-panel', pattern: '**/webview-IssueOverview**' } }, 'githubissue', issueContextProvider));
 
