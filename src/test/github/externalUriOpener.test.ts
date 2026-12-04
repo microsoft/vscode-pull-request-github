@@ -17,6 +17,12 @@ import { PullRequestOverviewPanel } from '../../github/pullRequestOverview';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockTelemetry } from '../mocks/mockTelemetry';
 
+type OpenerWithOpenExternalUri = vscode.ExternalUriOpener & Required<Pick<vscode.ExternalUriOpener, 'openExternalUri'>>;
+
+function assertHasOpenExternalUri(opener: vscode.ExternalUriOpener): asserts opener is OpenerWithOpenExternalUri {
+	assert.strictEqual(typeof opener.openExternalUri, 'function');
+}
+
 describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 	let sandbox: SinonSandbox;
 
@@ -34,10 +40,11 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 		const credentialStore = new CredentialStore(telemetry, context);
 		const repositoriesManager = new RepositoriesManager(credentialStore, telemetry);
 		const folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, repositoriesManager, telemetry);
-		let opener: vscode.ExternalUriOpener | undefined;
+		let opener: OpenerWithOpenExternalUri | undefined;
 		let registration: vscode.Disposable | undefined;
 		let cancellation: vscode.CancellationTokenSource | undefined;
 		sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+			assertHasOpenExternalUri(value);
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
@@ -91,10 +98,11 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 		const credentialStore = new CredentialStore(telemetry, context);
 		const repositoriesManager = new RepositoriesManager(credentialStore, telemetry);
 		const folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, repositoriesManager, telemetry);
-		let opener: vscode.ExternalUriOpener | undefined;
+		let opener: OpenerWithOpenExternalUri | undefined;
 		let registration: vscode.Disposable | undefined;
 		let cancellation: vscode.CancellationTokenSource | undefined;
 		sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+			assertHasOpenExternalUri(value);
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
@@ -134,7 +142,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 			const panel = kind === 'pullRequest' ? PullRequestOverviewPanel : IssueOverviewPanel;
 			const uri = vscode.Uri.parse(`https://github.com/aaa/bbb/${kind === 'pullRequest' ? 'pull' : 'issues'}/1000`);
 			let context: MockExtensionContext;
-			let opener: vscode.ExternalUriOpener;
+			let opener: OpenerWithOpenExternalUri;
 			let cancellation: vscode.CancellationTokenSource;
 			let resolveModel: (model: undefined) => void;
 			let rejectModel: (error: Error) => void;
@@ -152,6 +160,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 				cancellation = new vscode.CancellationTokenSource();
 				context.subscriptions.push(credentialStore, repositoriesManager, resolver, cancellation);
 				sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+					assertHasOpenExternalUri(value);
 					opener = value;
 					return new vscode.Disposable(() => undefined);
 				});
