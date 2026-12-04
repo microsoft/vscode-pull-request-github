@@ -123,7 +123,7 @@ export class IssueCompletionProvider implements vscode.CompletionItemProvider {
 					wordRange.start
 				);
 				const ownerRepo = document.getText(ownerRepoRange);
-				const ownerRepoMatch = ownerRepo.match(/([^\s]+)\/([^\s]+)/);
+				const ownerRepoMatch = ownerRepo.match(/([A-Za-z0-9_.\-]+)\/([A-Za-z0-9_.\-]+)$/);
 				if (ownerRepoMatch) {
 					filterOwnerAndRepo = {
 						owner: ownerRepoMatch[1],
