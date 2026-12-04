@@ -189,7 +189,7 @@ export class CreatePullRequestHelper extends Disposable {
 			this._createPRViewProvider?.dispose();
 			const model: BasePullRequestDataModel = {
 				baseOwner: pullRequestModel.remote.owner,
-				repositoryName: pullRequestModel.remote.repositoryName
+				baseRepositoryName: pullRequestModel.remote.repositoryName
 			};
 			this._createPRViewProvider = addDisposable(new RevertPullRequestViewProvider(
 				telemetry,

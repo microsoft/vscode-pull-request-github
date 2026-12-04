@@ -80,13 +80,6 @@ export class CreatePullRequestDataModel extends Disposable {
 		return this._baseOwner;
 	}
 
-	public set baseOwner(value: string) {
-		if (value !== this._baseOwner) {
-			this._baseOwner = value;
-			this.update({ baseOwner: this._baseOwner });
-		}
-	}
-
 	/**
 	 * The name of the base repository. This can be different from `repositoryName`
 	 * when the compare repository is a fork with a different name.
@@ -95,10 +88,26 @@ export class CreatePullRequestDataModel extends Disposable {
 		return this._baseRepositoryName;
 	}
 
-	public set baseRepositoryName(value: string) {
-		if (value !== this._baseRepositoryName) {
-			this._baseRepositoryName = value;
-			this.update({ baseRepositoryName: this._baseRepositoryName });
+	/**
+	 * Changes the base repository and branch with a single change event, so that listeners
+	 * never see the owner of one repository combined with the name of another.
+	 */
+	public setBase(owner: string, repositoryName: string, branch: string): void {
+		const change: CreateModelChangeEvent = {};
+		if (owner !== this._baseOwner) {
+			this._baseOwner = owner;
+			change.baseOwner = owner;
+		}
+		if (repositoryName !== this._baseRepositoryName) {
+			this._baseRepositoryName = repositoryName;
+			change.baseRepositoryName = repositoryName;
+		}
+		if (branch !== this._baseBranch) {
+			this._baseBranch = branch;
+			change.baseBranch = branch;
+		}
+		if (Object.keys(change).length) {
+			this.update(change);
 		}
 	}
 
@@ -307,7 +316,7 @@ export class CreatePullRequestDataModel extends Disposable {
 			const tryParse = parseIssueExpressionOutput(commit.match(ISSUE_OR_URL_EXPRESSION));
 			if (tryParse) {
 				const owner = tryParse.owner ?? this._baseOwner;
-				const name = tryParse.name ?? this.repositoryName;
+				const name = tryParse.name ?? this._baseRepositoryName;
 				issues.push(new Promise(resolve => {
 					this.folderRepositoryManager.resolveIssue(owner, name, tryParse.issueNumber).then(issue => {
 						if (issue) {
