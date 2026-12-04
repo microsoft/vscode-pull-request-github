@@ -362,7 +362,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			canAssignCopilot: assignableUsers.find(user => COPILOT_ACCOUNTS[user.login]) !== undefined,
 			canRequestCopilotReview: false,
 			reactions: issue.item.reactions,
-			isAuthor: !!currentUser && !!issue.author && issue.author.login === currentUser.login,
+			isAuthor: currentUser?.login !== undefined && issue.author?.login === currentUser.login,
 			isDescriptionCollapsed: this.isDescriptionCollapsed(),
 		};
 

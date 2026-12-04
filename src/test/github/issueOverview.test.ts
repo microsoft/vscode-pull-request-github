@@ -67,6 +67,10 @@ class TestIssueOverviewPanel extends IssueOverviewPanel {
 	public override _throwError(message: IRequestMessage<unknown> | undefined, error: string): Promise<void> {
 		return super._throwError(message, error);
 	}
+
+	public callGetInitializeContext(currentUser: Parameters<IssueOverviewPanel['getInitializeContext']>[0], issue: IssueModel) {
+		return super.getInitializeContext(currentUser, issue, [], { hasWritePermission: false, mergeMethodsAvailability: { merge: false, squash: false, rebase: false } } as any, false, []);
+	}
 }
 
 describe('IssueOverview remote-only manager upgrades', function () {
@@ -287,5 +291,10 @@ describe('IssueOverview remote-only manager upgrades', function () {
 
 		sandbox.assert.notCalled(lookup);
 		sandbox.assert.notCalled(postMessage);
+	});
+
+	it('initializes issue context with isAuthor=false when currentUser is undefined (#8187)', async function () {
+		const result = await panel.callGetInitializeContext(undefined, issue);
+		assert.strictEqual(result.isAuthor, false);
 	});
 });

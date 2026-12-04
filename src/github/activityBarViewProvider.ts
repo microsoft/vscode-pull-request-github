@@ -386,7 +386,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				repositoryDefaultBranch: defaultBranch,
 				doneCheckoutBranch,
 				isIssue: false,
-				isAuthor: !!currentUser && !!pullRequest.author && currentUser.login === pullRequest.author.login,
+				isAuthor: currentUser?.login !== undefined && currentUser.login === pullRequest.author?.login,
 				reviewers: this._existingReviewers,
 				continueOnGitHub,
 				isDarkTheme: vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark,
