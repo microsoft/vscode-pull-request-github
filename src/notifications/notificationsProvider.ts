@@ -31,6 +31,12 @@ export interface INotificationPriority {
 	readonly priorityReasoning: string | undefined;
 }
 
+export function isSameNotificationSource(first: GitHub | undefined, second: GitHub | undefined): boolean {
+	return first === second || (!!first && !!second
+		&& first.serverUri.toString() === second.serverUri.toString()
+		&& first.session?.account.id === second.session?.account.id);
+}
+
 export class NotificationsProvider extends Disposable {
 	private static readonly ID = 'NotificationsProvider';
 
@@ -41,7 +47,10 @@ export class NotificationsProvider extends Disposable {
 		super();
 	}
 
-	private _getGitHub(): GitHub | undefined {
+	/**
+	 * The account whose notifications are shown. Notifications are fetched from a single account at a time.
+	 */
+	public getSource(): GitHub | undefined {
 		const enterprise = this._credentialStore.getHub(AuthProvider.githubEnterprise);
 		const github = this._credentialStore.getHub(AuthProvider.github);
 		// An enterprise session can exist without any enterprise repositories in the workspace,
@@ -53,31 +62,19 @@ export class NotificationsProvider extends Disposable {
 		return github ?? enterprise;
 	}
 
-	public async markAsRead(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
-		}
-		await gitHub.octokit.call(gitHub.octokit.api.activity.markThreadAsRead, {
-			thread_id: Number(notificationIdentifier.threadId)
+	public async markAsRead(source: GitHub, threadId: string): Promise<void> {
+		await source.octokit.call(source.octokit.api.activity.markThreadAsRead, {
+			thread_id: Number(threadId)
 		});
 	}
 
-	public async markAsDone(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
-		}
-		await gitHub.octokit.call(gitHub.octokit.api.activity.markThreadAsDone, {
-			thread_id: Number(notificationIdentifier.threadId)
+	public async markAsDone(source: GitHub, threadId: string): Promise<void> {
+		await source.octokit.call(source.octokit.api.activity.markThreadAsDone, {
+			thread_id: Number(threadId)
 		});
 	}
 
-	public async getNotifications(before: string, page: number): Promise<INotifications | undefined> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
-		}
+	public async getNotifications(gitHub: GitHub, before: string, page: number): Promise<INotifications | undefined> {
 		if (this._repositoriesManager.folderManagers.length === 0) {
 			return undefined;
 		}
