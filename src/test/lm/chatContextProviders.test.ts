@@ -14,12 +14,11 @@ import { GitHubRemote } from '../../common/remote';
 import { CredentialStore, GitHub } from '../../github/credentials';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { FolderRepositoryManagerResolver } from '../../github/folderRepositoryManagerResolver';
-import { IssueModel } from '../../github/issueModel';
 import { LoggingApolloClient, LoggingOctokit, RateLogger } from '../../github/loggingOctokit';
 import { PullRequestModel } from '../../github/pullRequestModel';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import { convertRESTPullRequestToRawPullRequest } from '../../github/utils';
-import { StateManager } from '../../issues/stateManager';
+import { IssueItem, StateManager } from '../../issues/stateManager';
 import { IssueContextProvider } from '../../lm/issueContextProvider';
 import { PullRequestContextProvider } from '../../lm/pullRequestContextProvider';
 import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
@@ -57,13 +56,13 @@ describe('Chat context providers', function () {
 		sandbox.restore();
 	});
 
-	function githubRemote(owner: string, repo: string): GitHubRemote {
-		const url = `https://github.com/${owner}/${repo}`;
-		return new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+	function githubRemote(owner: string, repo: string, host = 'github.com'): GitHubRemote {
+		const url = `https://${host}/${owner}/${repo}`;
+		return new GitHubRemote('origin', url, new Protocol(url), host === 'github.com' ? GitHubServerType.GitHubDotCom : GitHubServerType.Enterprise);
 	}
 
-	function createPullRequest(owner: string, repo: string, number: number, title: string): PullRequestModel {
-		const remote = githubRemote(owner, repo);
+	function createPullRequest(owner: string, repo: string, number: number, title: string, host?: string): PullRequestModel {
+		const remote = githubRemote(owner, repo, host);
 		const githubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sandbox);
 		const item = convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(number).title(title).build(), githubRepository);
 		const pullRequest = new PullRequestModel(credentialStore, telemetry, githubRepository, remote, item);
@@ -71,13 +70,24 @@ describe('Chat context providers', function () {
 		return pullRequest;
 	}
 
-	function addFolderManager(path: string, owner: string, repo: string): FolderRepositoryManager {
+	function createIssue(owner: string, repo: string, number: number, title: string): IssueItem {
+		const remote = githubRemote(owner, repo);
+		const githubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sandbox);
+		const issue = new IssueItem(telemetry, githubRepository, remote, {
+			...convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(number).title(title).build(), githubRepository),
+			url: `https://github.com/${owner}/${repo}/issues/${number}`,
+		});
+		context.subscriptions.push(githubRepository, issue);
+		return issue;
+	}
+
+	function addFolderManager(path: string, owner: string, repo: string, host?: string): FolderRepositoryManager {
 		const repository = new MockRepository();
 		repository.rootUri = vscode.Uri.file(path);
 		const git = new GitApiImpl(reposManager);
 		const helper = new CreatePullRequestHelper();
 		const folderManager = new FolderRepositoryManager(reposManager.folderManagers.length, context, repository, telemetry, git, credentialStore, helper, new MockThemeWatcher());
-		const githubRepository = new MockGitHubRepository(githubRemote(owner, repo), credentialStore, telemetry, sandbox);
+		const githubRepository = new MockGitHubRepository(githubRemote(owner, repo, host), credentialStore, telemetry, sandbox);
 		sandbox.stub(folderManager, 'gitHubRepositories').get(() => [githubRepository]);
 		context.subscriptions.push(git, helper, folderManager, githubRepository);
 		reposManager.insertFolderManager(folderManager);
@@ -158,6 +168,40 @@ describe('Chat context providers', function () {
 			assert.deepStrictEqual(items.map(item => item.label), ['#1000 Loaded']);
 		});
 
+		it('offers pull requests with the same number from repositories with the same name on different servers', async function () {
+			const dotCom = addFolderManager('/dotcom', 'aaa', 'bbb');
+			const enterprise = addFolderManager('/enterprise', 'aaa', 'bbb', 'ghe.example.com');
+			const pullRequests = new Map([
+				[dotCom, createPullRequest('aaa', 'bbb', 1000, 'On GitHub.com')],
+				[enterprise, createPullRequest('aaa', 'bbb', 1000, 'On GitHub Enterprise', 'ghe.example.com')],
+			]);
+			const prsTreeModel = new PrsTreeModel(telemetry, reposManager, context);
+			sandbox.stub(prsTreeModel, 'getAllPullRequests').callsFake(async folderManager => ({ items: [pullRequests.get(folderManager)!], hasMorePages: false, hasUnsearchedRepositories: false, totalCount: 1 }));
+
+			const items = await createProvider(prsTreeModel).provideAttachChatContext(token);
+
+			assert.deepStrictEqual(items.map(item => item.label).sort(), ['#1000 On GitHub Enterprise', '#1000 On GitHub.com']);
+		});
+
+		it('fetches a pull request found on GitHub.com from GitHub.com, even with an open Enterprise repository of the same name', async function () {
+			// A folderless session in the agents window, with a repository still open from another session.
+			sandbox.stub(vscode.workspace, 'isAgentManaged').value(true);
+			sandbox.stub(vscode.workspace, 'workspaceFolders').value(undefined);
+			addFolderManager('/other-session', 'aaa', 'bbb', 'ghe.example.com');
+			stubSearch([{ number: 1000, title: 'Fix the thing', repository_url: 'https://api.github.com/repos/aaa/bbb' }]);
+			const pullRequest = createPullRequest('aaa', 'bbb', 1000, 'Fix the thing');
+			sandbox.stub(pullRequest, 'getReviewThreads').resolves([]);
+			sandbox.stub(pullRequest, 'getRawFileChangesInfo').resolves([]);
+			const resolvePullRequest = sandbox.stub(FolderRepositoryManager.prototype, 'resolvePullRequest').resolves(pullRequest);
+			const provider = createProvider();
+			const [item] = await provider.provideAttachChatContext(token);
+
+			await provider.resolveAttachChatContext(item, token);
+
+			sandbox.assert.calledOnce(resolvePullRequest);
+			assert.strictEqual(resolvePullRequest.firstCall.thisValue, resolver.getRemoteOnlyManager());
+		});
+
 		it('adds no attachment for a pull request that cannot be loaded, and tells the user', async function () {
 			sandbox.stub(vscode.workspace, 'workspaceFolders').value(undefined);
 			stubSearch([{ number: 1000, title: 'Fix the thing', repository_url: 'https://api.github.com/repos/aaa/bbb' }]);
@@ -173,20 +217,14 @@ describe('Chat context providers', function () {
 	});
 
 	describe('IssueContextProvider', function () {
-		function createProvider(): IssueContextProvider {
-			return new IssueContextProvider(new StateManager(new GitApiImpl(reposManager), reposManager, context), reposManager, resolver, credentialStore, context);
+		function createProvider(stateManager = new StateManager(new GitApiImpl(reposManager), reposManager, context)): IssueContextProvider {
+			return new IssueContextProvider(stateManager, reposManager, resolver, credentialStore, context);
 		}
 
 		it('offers the issues involving the user when no folder is open, and fetches the one attached', async function () {
 			sandbox.stub(vscode.workspace, 'workspaceFolders').value(undefined);
 			const search = stubSearch([{ number: 7, title: 'It is broken', repository_url: 'https://api.github.com/repos/aaa/bbb' }]);
-			const remote = githubRemote('aaa', 'bbb');
-			const githubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sandbox);
-			const issue = new IssueModel(telemetry, githubRepository, remote, {
-				...convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(7).title('It is broken').build(), githubRepository),
-				url: 'https://github.com/aaa/bbb/issues/7',
-			});
-			context.subscriptions.push(githubRepository, issue);
+			const issue = createIssue('aaa', 'bbb', 7, 'It is broken');
 			sandbox.stub(issue, 'getIssueTimelineEvents').resolves([]);
 			const resolveIssue = sandbox.stub(FolderRepositoryManager.prototype, 'resolveIssue').resolves(issue);
 			const provider = createProvider();
@@ -216,6 +254,21 @@ describe('Chat context providers', function () {
 			await assert.rejects(Promise.resolve(provider.resolveAttachChatContext(item, token)), /Could not load issue aaa\/bbb#7/);
 
 			sandbox.assert.calledOnce(showErrorMessage);
+		});
+
+		it('offers issues with the same number from different repositories', async function () {
+			const first = addFolderManager('/first', 'aaa', 'bbb');
+			const second = addFolderManager('/second', 'ccc', 'ddd');
+			const issues = new Map([
+				[first.repository.rootUri.path, createIssue('aaa', 'bbb', 7, 'First')],
+				[second.repository.rootUri.path, createIssue('ccc', 'ddd', 7, 'Second')],
+			]);
+			const stateManager = new StateManager(new GitApiImpl(reposManager), reposManager, context);
+			sandbox.stub(stateManager, 'getIssueCollection').callsFake(uri => new Map([['My Issues', Promise.resolve({ groupBy: [], issues: [issues.get(uri.path)!] })]]));
+
+			const items = await createProvider(stateManager).provideAttachChatContext(token);
+
+			assert.deepStrictEqual(items.map(item => item.label), ['#7 First', '#7 Second']);
 		});
 	});
 });

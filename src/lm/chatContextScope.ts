@@ -10,6 +10,7 @@ import { Protocol } from '../common/protocol';
 import { formatError, isDescendant } from '../common/utils';
 import { CredentialStore } from '../github/credentials';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
+import { IssueModel } from '../github/issueModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
 
 const ID = 'ChatContext';
@@ -48,7 +49,13 @@ export function hasNoWorkspaceFolder(): boolean {
 	return !vscode.workspace.workspaceFolders?.length;
 }
 
-/** Searches GitHub for the open issues or pull requests that involve the signed in user. */
+/** Identifies an issue or pull request, so that one listed by several folders or queries is offered once. */
+export function getIssueOrPullRequestKey(item: IssueModel): string {
+	// A repository on GitHub.com and one on GitHub Enterprise can have the same owner and name.
+	return `${item.remote.normalizedHost}/${item.remote.owner}/${item.remote.repositoryName}#${item.number}`.toLowerCase();
+}
+
+/** Searches GitHub.com for the open issues or pull requests that involve the signed in user. */
 export async function searchInvolvingCurrentUser(credentialStore: CredentialStore, type: 'issue' | 'pr'): Promise<IssueOrPullRequestReference[]> {
 	const hub = credentialStore.getHub(AuthProvider.github);
 	if (!hub) {

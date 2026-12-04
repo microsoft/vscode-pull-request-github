@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { getFolderManagersInScope, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
+import { getFolderManagersInScope, getIssueOrPullRequestKey, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
 import { CommentEvent, EventType } from '../common/timelineEvent';
 import { CredentialStore } from '../github/credentials';
 import { FolderRepositoryManagerResolver } from '../github/folderRepositoryManagerResolver';
@@ -12,7 +12,6 @@ import { IssueModel } from '../github/issueModel';
 import { IssueOverviewPanel } from '../github/issueOverview';
 import { issueMarkdown } from '../github/markdownUtils';
 import { RepositoriesManager } from '../github/repositoriesManager';
-import { getIssueNumberLabel } from '../github/utils';
 import { IssueQueryResult, StateManager } from '../issues/stateManager';
 
 export interface IssueChatContextItem extends vscode.ChatContextItem {
@@ -53,7 +52,9 @@ export class IssueContextProvider implements vscode.ChatAttachContextProvider<Is
 	private async _resolveChatContext(context: IssueChatContextItem, _token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
 		if (!context.issue && context.reference) {
 			const { owner, repo, number } = context.reference;
-			context.issue = await this._folderRepositoryManagerResolver.getManagerForRepository(owner, repo).resolveIssue(owner, repo, number);
+			// The reference is from a search of GitHub.com. The remote-only manager only has GitHub.com repositories,
+			// whereas an open repository with the same owner and name can be on GitHub Enterprise.
+			context.issue = await this._folderRepositoryManagerResolver.getRemoteOnlyManager().resolveIssue(owner, repo, number);
 			if (!context.issue) {
 				// An attachment without a value isn't sent, so none is added. VS Code doesn't show why.
 				const message = vscode.l10n.t('Could not load issue {0}/{1}#{2}.', owner, repo, number);
@@ -92,7 +93,7 @@ export class IssueContextProvider implements vscode.ChatAttachContextProvider<Is
 					continue;
 				}
 				for (const issue of (issuesOrMilestones.issues ?? [])) {
-					const issueKey = getIssueNumberLabel(issue as IssueModel);
+					const issueKey = getIssueOrPullRequestKey(issue);
 					// Only add the issue if we haven't seen it before (first query wins)
 					if (seenIssues.has(issueKey)) {
 						continue;

@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { getFolderManagersInScope, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
+import { getFolderManagersInScope, getIssueOrPullRequestKey, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { formatError } from '../common/utils';
@@ -59,7 +59,7 @@ export class PullRequestContextProvider extends Disposable implements vscode.Cha
 				return;
 			}
 			for (const pr of result.value.items) {
-				const key = `${pr.remote.owner}/${pr.remote.repositoryName}#${pr.number}`.toLowerCase();
+				const key = getIssueOrPullRequestKey(pr);
 				if (!seenPullRequests.has(key)) {
 					seenPullRequests.add(key);
 					contextItems.push(this._prToUnresolvedContext(pr));
@@ -87,7 +87,9 @@ export class PullRequestContextProvider extends Disposable implements vscode.Cha
 	private async _resolveChatContext(context: PRChatContextItem, _token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
 		if (!context.pr && context.reference) {
 			const { owner, repo, number } = context.reference;
-			context.pr = await this._folderRepositoryManagerResolver.getManagerForRepository(owner, repo).resolvePullRequest(owner, repo, number);
+			// The reference is from a search of GitHub.com. The remote-only manager only has GitHub.com repositories,
+			// whereas an open repository with the same owner and name can be on GitHub Enterprise.
+			context.pr = await this._folderRepositoryManagerResolver.getRemoteOnlyManager().resolvePullRequest(owner, repo, number);
 			if (!context.pr) {
 				// An attachment without a value isn't sent, so none is added. VS Code doesn't show why.
 				const message = vscode.l10n.t('Could not load pull request {0}/{1}#{2}.', owner, repo, number);
