@@ -2371,6 +2371,7 @@ ${contents}
 				origin.remote.owner,
 				args.compareBranch,
 				origin.remote.repositoryName,
+				defaults.repo,
 			);
 
 			try {
