@@ -208,19 +208,23 @@ export class RepositoriesManager extends Disposable {
 		}
 
 		const repoInfo = ((uri.scheme === Schemes.Repo) ? fromRepoUri(uri) : undefined);
-		const prInfo = ((uri.scheme === Schemes.Pr) ? fromPRUri(uri) : undefined);
 
 		// Prioritize longest path first to handle nested workspaces
 		const folderManagers = this._folderManagers
 			.slice()
 			.sort((a, b) => b.repository.rootUri.path.length - a.repository.rootUri.path.length);
 
+		// A PR URI names the repository it was opened from, which the file path cannot tell apart from a nested repository.
+		const repositoryRoot = (uri.scheme === Schemes.Pr) ? fromPRUri(uri)?.repositoryRoot : undefined;
+		const originManager = repositoryRoot ? folderManagers.find(manager => manager.repository.rootUri.toString() === repositoryRoot) : undefined;
+		if (originManager) {
+			return originManager;
+		}
+
 		for (const folderManager of folderManagers) {
 			const managerPath = folderManager.repository.rootUri.path;
 
 			if (repoInfo && folderManager.findExistingGitHubRepository({ owner: repoInfo.owner, repositoryName: repoInfo.repo })) {
-				return folderManager;
-			} else if (prInfo && folderManager.repository.state.remotes.find(remote => remote.name === prInfo.remoteName)) {
 				return folderManager;
 			} else {
 				const testUriRelativePath = uri.path.substring(
