@@ -21,6 +21,12 @@ function headings(container: HTMLElement): string[] {
 	return Array.from(container.querySelectorAll('.status-heading')).map(heading => heading.textContent ?? '');
 }
 
+/** The state that the icon of the requirement with the heading shows. */
+function rowState(container: HTMLElement, heading: string): string | undefined {
+	const row = Array.from(container.querySelectorAll('.status-item')).find(item => item.querySelector('.status-heading')?.textContent === heading);
+	return Array.from(row?.querySelector('.status-icon')?.classList ?? []).find(name => name !== 'status-icon');
+}
+
 function check(context: string, state: CheckState, isRequired: boolean): PullRequestCheckStatus {
 	return {
 		id: context,
@@ -288,6 +294,8 @@ describe('Merge section', function () {
 		);
 	}
 
+	const notMergeable = () => new PullRequestBuilder().mergeable(PullRequestMergeability.NotMergeable);
+
 	it('summarizes why merging is blocked before the requirements', function () {
 		const pr = new PullRequestBuilder()
 			.mergeable(PullRequestMergeability.Behind)
@@ -297,12 +305,63 @@ describe('Merge section', function () {
 
 		const view = renderSection(pr);
 
-		const summary = view.container.querySelector('#status-checks > .merge-summary.blocked');
+		const summary = view.container.querySelector('#status-checks > .merge-summary.checks-failed');
 		assert.strictEqual(summary, view.container.querySelector('#status-checks')?.firstElementChild);
+		assert(summary?.querySelector('.merge-summary-icon > .icon.close'), 'a failed check is shown with an X');
 		assert.strictEqual(summary?.querySelector('.merge-summary-title')?.textContent, 'Merging is blocked');
 		assert.strictEqual(summary?.querySelector('.merge-summary-detail')?.textContent, 'Review required · 1 required check failed · Branch out of date');
 		assert.deepStrictEqual(headings(view.container), ['Review required', 'Some checks failed', 'Branch is out of date']);
 		assert.strictEqual(view.container.querySelector('.passing-summary'), null, 'nothing is collapsed while merging is blocked');
+	});
+
+	it('shows merging that only waits for required checks or approvals as blocked, not failed', function () {
+		const warningPath = (() => {
+			const element = document.createElement('div');
+			element.innerHTML = require('../../../resources/icons/codicons/warning.svg');
+			return element.querySelector('path')?.getAttribute('d');
+		})();
+		const cases: [string, PullRequest, string, Record<string, string>][] = [
+			['a required check is pending', notMergeable()
+				.status(s => s.state(CheckState.Pending).statuses([check('test', CheckState.Pending, true), check('lint', CheckState.Success, false)]))
+				.build(), '1 required check pending', { 'Branch protection rules not met': 'warning' }],
+			['an approval is missing', notMergeable()
+				.reviewRequirement({ count: 1, state: CheckState.Failure, approvals: [], requestedChanges: [] })
+				.status(s => s.state(CheckState.Success).statuses([check('test', CheckState.Success, true)]))
+				.build(), 'Review required', { 'Review required': 'warning', 'Branch protection rules not met': 'warning' }],
+		];
+		for (const [description, pr, detail, rows] of cases) {
+			const view = renderSection(pr);
+
+			const summary = view.container.querySelector('#status-checks > .merge-summary.blocked');
+			assert.strictEqual(summary?.querySelector('.merge-summary-icon svg path')?.getAttribute('d'), warningPath, description);
+			assert.strictEqual(summary?.querySelector('.merge-summary-detail')?.textContent, detail, description);
+			for (const [heading, state] of Object.entries(rows)) {
+				assert.strictEqual(rowState(view.container, heading), state, `${description}: ${heading}`);
+			}
+			assert.strictEqual(view.container.querySelector('#status-checks .icon.close'), null, `${description}: nothing is shown as failed`);
+			view.unmount();
+		}
+	});
+
+	it('shows merging that is blocked by a failed required check or requested changes as failed', function () {
+		const cases: [string, PullRequest, string, Record<string, string>][] = [
+			['a required check failed', notMergeable()
+				.status(s => s.state(CheckState.Failure).statuses([check('test', CheckState.Pending, true), check('build', CheckState.Failure, true)]))
+				.build(), 'checks-failed', { 'Branch protection rules not met': 'failure' }],
+			['changes were requested', notMergeable()
+				.reviewRequirement({ count: 1, state: CheckState.Pending, approvals: [], requestedChanges: ['reviewer'] })
+				.status(s => s.state(CheckState.Pending).statuses([check('test', CheckState.Pending, true)]))
+				.build(), 'changes-requested', { 'Changes requested': 'failure', 'Branch protection rules not met': 'failure' }],
+		];
+		for (const [description, pr, kind, rows] of cases) {
+			const view = renderSection(pr);
+
+			assert(view.container.querySelector(`#status-checks > .merge-summary.${kind} .merge-summary-icon > .icon.close`), description);
+			for (const [heading, state] of Object.entries(rows)) {
+				assert.strictEqual(rowState(view.container, heading), state, `${description}: ${heading}`);
+			}
+			view.unmount();
+		}
 	});
 
 	it('centers the summary\'s icon above the icons of the requirements', function () {
