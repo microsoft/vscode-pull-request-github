@@ -108,6 +108,7 @@ const SessionAction = ({ label, run, hidden }: SessionActionProps & { hidden: bo
 const mergeReadinessBadges: Record<MergeReadiness, { icon: JSX.Element; label: string }> = {
 	'ready': { icon: checkIcon, label: 'Ready to merge' },
 	'checks-failed': { icon: closeIcon, label: 'Cannot be merged, checks failed' },
+	'changes-requested': { icon: closeIcon, label: 'Cannot be merged, changes requested' },
 	'blocked': { icon: warningIcon, label: 'Cannot be merged yet' },
 };
 

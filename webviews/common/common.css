@@ -481,8 +481,12 @@ body img.avatar {
 	fill: var(--vscode-issues-open);
 }
 
-.merge-summary.blocked .merge-summary-icon svg path {
+.merge-summary:is(.checks-failed, .changes-requested) .merge-summary-icon svg path {
 	fill: var(--vscode-errorForeground);
+}
+
+.merge-summary.blocked .merge-summary-icon svg path {
+	fill: var(--vscode-list-warningForeground);
 }
 
 .merge-summary.draft .merge-summary-icon svg path {

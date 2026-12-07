@@ -1860,6 +1860,11 @@ describe('Overview', function () {
 					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Ready to merge'],
 				['blocked with a failed check', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
 					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Cannot be merged, checks failed'],
+				['blocked by requested changes', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Pending, approvals: [], requestedChanges: ['reviewer'] }).build(),
+					'Cannot be merged, changes requested'],
+				['waiting for an approval', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Failure, approvals: [], requestedChanges: [] }).build(), 'Cannot be merged yet'],
 				['conflicting', tabbedPullRequest().mergeable(PullRequestMergeability.Conflict).build(), 'Cannot be merged yet'],
 				['draft that can otherwise be merged', tabbedPullRequest().isDraft(true).build(), undefined],
 				['draft in a stack that can otherwise be merged', tabbedPullRequest().isDraft(true).number(794).stack({
