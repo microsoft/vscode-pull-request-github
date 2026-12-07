@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 import { CreateParamsNew, CreatePullRequestNew, StackCandidate } from '../../../common/views';
 import { RemoteInfo } from '../../../common/types';
-import { GitApiImpl, RefType } from '../../api/api1';
+import { GitApiImpl, GitErrorCodes, RefType } from '../../api/api1';
 import { Branch } from '../../api/api';
 import { GitHubServerType } from '../../common/authentication';
 import { Protocol } from '../../common/protocol';
@@ -21,6 +21,7 @@ import { CreatePullRequestViewProvider } from '../../github/createPRViewProvider
 import { CredentialStore } from '../../github/credentials';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { ViewerPermission } from '../../github/githubRepository';
+import { PullRequestGitHelper } from '../../github/pullRequestGitHelper';
 import { PullRequestModel } from '../../github/pullRequestModel';
 import { IssueModel } from '../../github/issueModel';
 import { RepositoriesManager } from '../../github/repositoriesManager';
@@ -128,6 +129,47 @@ describe('Create pull request stack', function () {
 		credentials.dispose();
 		context.dispose();
 		sinon.restore();
+	});
+
+	it('applies projects selected in the create pull request picker', async function () {
+		const project = { id: 'project', title: 'Roadmap' };
+		sinon.stub(githubRepository, 'canGetProjectsNow').resolves(true);
+		sinon.stub(folderManager, 'getAllProjects').resolves([project]);
+		const getOrgProjects = sinon.stub(folderManager, 'getOrgProjects').resolves({});
+		const quickPick = vscode.window.createQuickPick();
+		const accept = new vscode.EventEmitter<void>();
+		context.subscriptions.push(quickPick, accept);
+		sinon.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		sinon.stub(quickPick, 'show');
+		sinon.stub(quickPick, 'onDidAccept').value(accept.event);
+		const postMessage = sinon.stub(provider, '_postMessage').resolves();
+
+		const result = provider.addProjects();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.selectedItems = quickPick.items;
+		accept.fire();
+		await result;
+
+		assert(getOrgProjects.calledOnceWithExactly(true));
+		assert(postMessage.calledOnceWithExactly({ command: 'set-projects', params: { projects: [project] } }));
+	});
+
+	it('finishes without changing projects when the create pull request picker is canceled', async function () {
+		sinon.stub(githubRepository, 'canGetProjectsNow').resolves(false);
+		sinon.stub(folderManager, 'getAllProjects').resolves([{ id: 'project', title: 'Roadmap' }]);
+		const getOrgProjects = sinon.stub(folderManager, 'getOrgProjects').resolves({});
+		const quickPick = vscode.window.createQuickPick();
+		context.subscriptions.push(quickPick);
+		sinon.stub(vscode.window, 'createQuickPick').returns(quickPick);
+		const postMessage = sinon.stub(provider, '_postMessage').resolves();
+
+		const result = provider.addProjects();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		quickPick.hide();
+		await result;
+
+		sinon.assert.notCalled(getOrgProjects);
+		sinon.assert.notCalled(postMessage);
 	});
 
 	describe('pull request template variables', function () {
@@ -266,6 +308,22 @@ describe('Create pull request stack', function () {
 		const link = vscode.Uri.parse(candidate.url);
 		assert.strictEqual(link.path, '/open-pull-request-webview');
 		assert.deepStrictEqual(fromOpenOrCheckoutPullRequestWebviewUri(link), { owner: 'github', repo: 'test', pullRequestNumber: 795 });
+	});
+
+	it('checks the merge queue of the branch that the stack merges into, rather than the base of the new pull request', async function () {
+		sinon.stub(folderManager, 'createGitHubRepositoryFromOwnerName').resolves(githubRepository);
+		sinon.stub(githubRepository, 'getStackCandidate').resolves({
+			parentPullRequestNumber: 795, stackNumber: 12, size: 3, url: 'https://github.com/github/test/pull/795', base: 'main',
+		});
+		const mergeQueue = sinon.stub(folderManager, 'mergeQueueMethodForBranch').callsFake(async branch => branch === 'main' ? 'squash' : undefined);
+
+		const candidate = await provider.getStackCandidateForTest(
+			{ owner: 'github', repositoryName: 'test' }, 'D3',
+			{ owner: 'github', repositoryName: 'test' }, 'D4',
+		);
+
+		assert.strictEqual(candidate?.baseHasMergeQueue, true);
+		assert(mergeQueue.calledWithExactly('main', 'github', 'test'));
 	});
 
 	it('updates compare owner before detecting stacks after switching to a fork with the same branch name', async function () {
@@ -454,42 +512,129 @@ describe('Create pull request stack', function () {
 		cancellation.dispose();
 	});
 
-	it('disables auto-merge on the stack parent after confirming, before adding the new pull request', async function () {
+	for (const choice of ['Disable Auto-Merge', 'Enable Auto-Merge for Stack']) {
+		it(`disables auto-merge on the stack parent before adding the new pull request when choosing to ${choice}`, async function () {
+			const cancellation = new vscode.CancellationTokenSource();
+			sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) => task({ report: () => undefined }, cancellation.token));
+			const candidate: StackCandidate = { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' };
+			sinon.stub(githubRepository, 'getStackCandidate').resolves(candidate);
+			sinon.stub(folderManager, 'createGitHubRepositoryFromOwnerName').resolves(githubRepository);
+			const parent = stubStackParent(true);
+			parent.item.autoMergeMethod = 'squash';
+			const disable = sinon.stub(parent, 'disableAutoMerge').resolves();
+			const confirm = sinon.stub(vscode.window, 'showWarningMessage').resolves(choice as never);
+			sinon.stub(model, 'filesHaveChanges').resolves(false);
+			repository.expectFetch('origin', 'D4');
+			const createdPR = new PullRequestModel(credentials, new MockTelemetry(), githubRepository, githubRepository.remote,
+				convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(796).build(), githubRepository));
+			const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+			const addToStack = sinon.stub(githubRepository, 'addPullRequestToStack').resolves([795, 796]);
+			const enable = sinon.stub(createdPR, 'enableAutoMerge').resolves();
+			sinon.stub(provider, 'postCreate').resolves();
+			const throwError = sinon.stub(provider, '_throwError').resolves();
+			const done = asPromise(provider.onDone);
+
+			await provider.createForTest({
+				command: 'pr.create', req: '4',
+				args: {
+					title: 'Second change', body: '', owner: 'github', repo: 'test', base: 'D3',
+					compareOwner: 'github', compareRepo: 'test', compareBranch: 'D4',
+					draft: false, autoMerge: false, labels: [], projects: [], assignees: [], reviewers: [],
+					addToStack: true, stackParentPullRequest: 795,
+				},
+			});
+			assert.strictEqual(await done, createdPR, throwError.firstCall?.args[1] ?? 'Pull request creation did not complete.');
+			assert(confirm.calledOnce);
+			assert.match(confirm.firstCall.args[1].detail ?? '', /^Auto-merge is enabled for #795\. Enable auto-merge \(squash\) for the entire stack/);
+			sinon.assert.callOrder(confirm, create, disable, addToStack);
+			if (choice === 'Disable Auto-Merge') {
+				assert(enable.notCalled);
+			} else {
+				assert(enable.calledOnceWithExactly('squash', true));
+				sinon.assert.callOrder(addToStack, enable);
+			}
+			cancellation.dispose();
+		});
+	}
+
+	it('enables the chosen auto-merge for the entire stack once the new pull request is in it', async function () {
 		const cancellation = new vscode.CancellationTokenSource();
 		sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) => task({ report: () => undefined }, cancellation.token));
 		const candidate: StackCandidate = { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' };
 		sinon.stub(githubRepository, 'getStackCandidate').resolves(candidate);
 		sinon.stub(folderManager, 'createGitHubRepositoryFromOwnerName').resolves(githubRepository);
-		const parent = stubStackParent(true);
-		const disable = sinon.stub(parent, 'disableAutoMerge').resolves();
-		const confirm = sinon.stub(vscode.window, 'showWarningMessage').resolves('Disable Auto-Merge' as never);
+		const disableParent = sinon.stub(stubStackParent(true), 'disableAutoMerge').resolves();
+		const confirm = sinon.stub(vscode.window, 'showWarningMessage');
 		sinon.stub(model, 'filesHaveChanges').resolves(false);
 		repository.expectFetch('origin', 'D4');
 		const createdPR = new PullRequestModel(credentials, new MockTelemetry(), githubRepository, githubRepository.remote,
 			convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(796).build(), githubRepository));
-		const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+		sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
 		const addToStack = sinon.stub(githubRepository, 'addPullRequestToStack').resolves([795, 796]);
-		sinon.stub(provider, 'postCreate').resolves();
+		const enable = sinon.stub(createdPR, 'enableAutoMerge').resolves();
+		const setDetails = sinon.stub(provider, 'postCreate').resolves();
 		const throwError = sinon.stub(provider, '_throwError').resolves();
+		const changed = sinon.spy();
+		githubRepository.onDidChangeStack(changed);
 		const done = asPromise(provider.onDone);
 
 		await provider.createForTest({
-			command: 'pr.create', req: '4',
+			command: 'pr.create', req: '6',
 			args: {
 				title: 'Second change', body: '', owner: 'github', repo: 'test', base: 'D3',
 				compareOwner: 'github', compareRepo: 'test', compareBranch: 'D4',
-				draft: false, autoMerge: false, labels: [], projects: [], assignees: [], reviewers: [],
+				draft: false, autoMerge: true, autoMergeMethod: 'squash', labels: [], projects: [], assignees: [], reviewers: [],
 				addToStack: true, stackParentPullRequest: 795,
 			},
 		});
 		assert.strictEqual(await done, createdPR, throwError.firstCall?.args[1] ?? 'Pull request creation did not complete.');
-		assert(confirm.calledOnce);
-		assert.match(confirm.firstCall.args[1].detail ?? '', /so it will be disabled for #795\.$/);
-		sinon.assert.callOrder(confirm, create, disable, addToStack);
+		assert(confirm.notCalled, 'auto-merge for the new pull request covers the parent');
+		assert.strictEqual(setDetails.firstCall.args[0].args.autoMerge, false, 'auto-merge is not enabled for the pull request alone');
+		assert(enable.calledOnceWithExactly('squash', true));
+		sinon.assert.callOrder(disableParent, addToStack, enable);
+		assert(changed.calledOnceWithExactly([795, 796]), 'the overviews already in the stack know the parent');
 		cancellation.dispose();
 	});
 
-	it('does not create a pull request when disabling auto-merge on the stack parent is declined', async function () {
+	it('enables auto-merge again on the stack parent, and reports that the chosen auto-merge was not enabled, when the new pull request cannot be stacked', async function () {
+		const cancellation = new vscode.CancellationTokenSource();
+		sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) => task({ report: () => undefined }, cancellation.token));
+		sinon.stub(githubRepository, 'getStackCandidate').resolves({ parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' });
+		sinon.stub(folderManager, 'createGitHubRepositoryFromOwnerName').resolves(githubRepository);
+		const parent = stubStackParent(true);
+		parent.item.autoMergeMethod = 'rebase';
+		sinon.stub(parent, 'disableAutoMerge').resolves();
+		const restoreParent = sinon.stub(parent, 'enableAutoMerge').resolves();
+		sinon.stub(model, 'filesHaveChanges').resolves(false);
+		repository.expectFetch('origin', 'D4');
+		const createdPR = new PullRequestModel(credentials, new MockTelemetry(), githubRepository, githubRepository.remote,
+			convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(796).build(), githubRepository));
+		sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+		sinon.stub(githubRepository, 'addPullRequestToStack').rejects(new Error('Stack is locked'));
+		const enable = sinon.stub(createdPR, 'enableAutoMerge').resolves();
+		sinon.stub(provider, 'postCreate').resolves();
+		const showError = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+		const done = asPromise(provider.onDone);
+
+		await provider.createForTest({
+			command: 'pr.create', req: '7',
+			args: {
+				title: 'Second change', body: '', owner: 'github', repo: 'test', base: 'D3',
+				compareOwner: 'github', compareRepo: 'test', compareBranch: 'D4',
+				draft: false, autoMerge: true, autoMergeMethod: 'squash', labels: [], projects: [], assignees: [], reviewers: [],
+				addToStack: true, stackParentPullRequest: 795,
+			},
+		});
+		assert.strictEqual(await done, createdPR);
+		assert(restoreParent.calledOnceWithExactly('rebase'));
+		assert(enable.notCalled);
+		assert(showError.calledOnce);
+		assert.strictEqual(showError.firstCall.args[0],
+			'Pull request #796 was created but could not be added to its stack, so auto-merge was not enabled for it: Stack is locked');
+		cancellation.dispose();
+	});
+
+	it('does not create a pull request when the auto-merge choice for the stack parent is cancelled', async function () {
 		const cancellation = new vscode.CancellationTokenSource();
 		sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) => task({ report: () => undefined }, cancellation.token));
 		sinon.stub(githubRepository, 'getStackCandidate').resolves({ parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' });
@@ -556,6 +701,311 @@ describe('Create pull request stack', function () {
 	});
 });
 
+describe('Create pull request with unpushed commits', function () {
+	let sinon: SinonSandbox;
+	let context: MockExtensionContext;
+	let telemetry: MockTelemetry;
+	let credentials: CredentialStore;
+	let folderManager: FolderRepositoryManager;
+	let repository: MockRepository;
+	let origin: MockGitHubRepository;
+	let createdRepositories: MockGitHubRepository[];
+	let gitHubRepositories: MockGitHubRepository[];
+	let provider: TestCreatePullRequestViewProvider;
+	let model: CreatePullRequestDataModel;
+	let cancellation: vscode.CancellationTokenSource;
+	let postMessage: SinonStub;
+	let throwError: SinonStub;
+	let finishWithoutPullRequest: () => void;
+
+	function createRepository(remoteName: string, owner: string, url = `https://github.com/${owner}/test`, serverType = GitHubServerType.GitHubDotCom): MockGitHubRepository {
+		const remote = new GitHubRemote(remoteName, url, new Protocol(url), serverType);
+		const githubRepository = new MockGitHubRepository(remote, credentials, telemetry, sinon);
+		createdRepositories.push(githubRepository);
+		return githubRepository;
+	}
+
+	/** Like forking: `origin` points to the fork, and the original remote, which the branch then tracks, is renamed to `upstream`. */
+	async function forkOrigin(fork: MockGitHubRepository, upstream: MockGitHubRepository): Promise<string> {
+		gitHubRepositories = [fork, upstream];
+		await repository.removeRemote('origin');
+		await repository.addRemote('upstream', upstream.remote.url);
+		await repository.addRemote('origin', fork.remote.url);
+		await repository.setBranchUpstream('D4', 'refs/remotes/upstream/D4');
+		return 'origin';
+	}
+
+	function createMessage(req: string): { command: string; args: CreatePullRequestNew; req: string } {
+		return {
+			command: 'pr.create', req,
+			args: {
+				title: 'Fix typo', body: '', owner: 'github', repo: 'test', base: 'main',
+				compareOwner: 'github', compareRepo: 'test', compareBranch: 'D4',
+				draft: false, autoMerge: false, labels: [], projects: [], assignees: [], reviewers: [],
+			},
+		};
+	}
+
+	function createPullRequestModel(githubRepository: MockGitHubRepository): PullRequestModel {
+		return new PullRequestModel(credentials, new MockTelemetry(), githubRepository, githubRepository.remote,
+			convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(796).build(), githubRepository));
+	}
+
+	/** Creates the pull request from the view, and resolves with whether it was created. */
+	async function createFromView(req: string): Promise<boolean> {
+		const created = asPromise(provider.onDone).then(() => true);
+		const notCreated = new Promise<boolean>(resolve => { finishWithoutPullRequest = () => resolve(false); });
+		await provider.createForTest(createMessage(req));
+		return Promise.race([created, notCreated]);
+	}
+
+	beforeEach(async function () {
+		sinon = createSandbox();
+		MockCommandRegistry.install(sinon);
+		context = new MockExtensionContext();
+		telemetry = new MockTelemetry();
+		credentials = new CredentialStore(telemetry, context);
+		repository = new MockRepository();
+		const manager = new RepositoriesManager(credentials, telemetry);
+		folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(manager), credentials, new CreatePullRequestHelper(), new MockThemeWatcher());
+		createdRepositories = [];
+		origin = createRepository('origin', 'github');
+		await repository.addRemote('origin', origin.remote.url);
+		gitHubRepositories = [origin];
+		sinon.stub(folderManager, 'gitHubRepositories').get(() => gitHubRepositories);
+		sinon.stub(folderManager, 'findRepo').callsFake(predicate => gitHubRepositories.find(predicate));
+		sinon.stub(folderManager, 'getGitHubRemotes').callsFake(async () => gitHubRepositories.map(githubRepository => githubRepository.remote));
+		// Like the real method, returns the known repository for a remote, and otherwise adds one (created by the test).
+		sinon.stub(folderManager, 'createGitHubRepository').callsFake(async remote => {
+			const matches = (githubRepository: MockGitHubRepository) => (githubRepository.remote.remoteName === remote.remoteName)
+				&& (githubRepository.remote.owner === remote.owner) && (githubRepository.remote.repositoryName === remote.repositoryName);
+			const known = gitHubRepositories.find(matches);
+			if (known) {
+				return known;
+			}
+			const added = createdRepositories.find(matches);
+			if (!added) {
+				throw new Error(`Unexpected repository ${remote.owner}/${remote.repositoryName}`);
+			}
+			gitHubRepositories.push(added);
+			return added;
+		});
+		await repository.createBranch('D4', false, 'commit-sha');
+		await repository.setBranchUpstream('D4', 'refs/remotes/origin/D4');
+		// D4 has a commit that hasn't been pushed to the branch it tracks yet.
+		const getBranch = repository.getBranch.bind(repository);
+		sinon.stub(repository, 'getBranch').callsFake(async name => ({ ...(await getBranch(name)), ahead: 1, behind: 0 }));
+		sinon.stub(repository, 'status').resolves();
+		repository.expectFetch('origin', 'D4');
+		sinon.stub(origin, 'hasBranch').resolves('parent-sha');
+		// The view's lookups for existing and stacked pull requests don't finish during these tests, so the view only
+		// gets what creating the pull request sends to it directly.
+		sinon.stub(PullRequestGitHelper, 'getMatchingPullRequestMetadataForBranches').returns(new Promise(() => { }));
+		model = new CreatePullRequestDataModel(folderManager, 'github', 'main', 'github', 'D4', 'test');
+		provider = new TestCreatePullRequestViewProvider(telemetry, model, vscode.Uri.file(__dirname), folderManager, { owner: 'github', repo: 'test', base: 'main' });
+		cancellation = new vscode.CancellationTokenSource();
+		sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) => task({ report: () => undefined }, cancellation.token));
+		sinon.stub(model, 'filesHaveChanges').resolves(false);
+		sinon.stub(provider, 'postCreate').resolves();
+		postMessage = sinon.stub(provider, '_postMessage').resolves();
+		throwError = sinon.stub(provider, '_throwError').resolves();
+		// Creating the pull request replies to the view only when it finishes without a pull request.
+		sinon.stub(provider, '_replyMessage').callsFake(async () => finishWithoutPullRequest());
+	});
+
+	afterEach(function () {
+		provider.dispose();
+		model.dispose();
+		folderManager.dispose();
+		createdRepositories.forEach(githubRepository => githubRepository.dispose());
+		cancellation.dispose();
+		credentials.dispose();
+		context.dispose();
+		sinon.restore();
+	});
+
+	it('pushes the commits to the tracked remote when the user can push to it', async function () {
+		sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Write);
+		const prompt = sinon.stub(vscode.window, 'showInformationMessage').resolves('Push Commits' as never);
+		const doFork = sinon.stub(folderManager, 'doFork');
+		repository.expectPush('origin', 'D4', true);
+		const push = sinon.spy(repository, 'push');
+		const createdPR = createPullRequestModel(origin);
+		const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+
+		assert(await createFromView('1'), throwError.firstCall?.args[1] ?? 'The pull request was not created.');
+		assert(prompt.calledOnce);
+		assert(doFork.notCalled);
+		assert(push.calledOnceWithExactly('origin', 'D4', true));
+		assert(create.calledOnce);
+		assert.strictEqual(create.firstCall.args[0].head, 'github:D4');
+		sinon.assert.callOrder(push, create);
+	});
+
+	it('offers to fork and creates the pull request from the fork when the user cannot push to the tracked remote', async function () {
+		sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+		const prompt = sinon.stub(vscode.window, 'showInformationMessage');
+		prompt.onFirstCall().resolves('Push Commits' as never);
+		prompt.onSecondCall().resolves('Fork' as never);
+		const fork = createRepository('origin', 'contributor');
+		const upstream = createRepository('upstream', 'github');
+		const doFork = sinon.stub(folderManager, 'doFork').callsFake(() => forkOrigin(fork, upstream));
+		repository.expectPush('origin', 'D4', true);
+		const push = sinon.spy(repository, 'push');
+		const createdPR = createPullRequestModel(upstream);
+		let viewSelectedForkBeforeCreate = false;
+		const create = sinon.stub(folderManager, 'createPullRequest').callsFake(async () => {
+			viewSelectedForkBeforeCreate = postMessage.calledWithMatch({ command: 'pr.initialize', params: { compareRemote: { owner: 'contributor', repositoryName: 'test' } } });
+			return createdPR;
+		});
+
+		assert(await createFromView('2'), throwError.firstCall?.args[1] ?? 'The pull request was not created.');
+		assert(prompt.calledTwice);
+		assert.match(prompt.secondCall.args[0], /^You don't have permission to push to github\/test\./);
+		assert(doFork.calledOnce);
+		assert.strictEqual(doFork.firstCall.args[0], origin);
+		assert(push.calledOnceWithExactly('origin', 'D4', true));
+		assert(create.calledOnce);
+		const params = create.firstCall.args[0];
+		assert.strictEqual(params.owner, 'github');
+		assert.strictEqual(params.repo, 'test');
+		assert.strictEqual(params.head, 'contributor:D4');
+		sinon.assert.callOrder(doFork, push, create);
+		// The view selects the fork before the pull request is created, so that a retry from it also uses the fork as the head.
+		assert.strictEqual(model.compareOwner, 'contributor');
+		assert(viewSelectedForkBeforeCreate);
+	});
+
+	it('pushes to the fork without forking again when retrying after the push to a new fork failed', async function () {
+		sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+		const prompt = sinon.stub(vscode.window, 'showInformationMessage');
+		prompt.onFirstCall().resolves('Push Commits' as never);
+		prompt.onSecondCall().resolves('Fork' as never);
+		prompt.onThirdCall().resolves('Push Commits' as never);
+		const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+		const fork = createRepository('origin', 'contributor');
+		const upstream = createRepository('upstream', 'github');
+		sinon.stub(fork, 'getRepositoryForkDetails').resolves({ isFork: true, parent: { owner: { login: 'github' }, name: 'test' } });
+		sinon.stub(fork, 'getViewerPermission').resolves(ViewerPermission.Write);
+		sinon.stub(upstream, 'getViewerPermission').resolves(ViewerPermission.Read);
+		const doFork = sinon.stub(folderManager, 'doFork').callsFake(() => forkOrigin(fork, upstream));
+		const push = sinon.stub(repository, 'push');
+		push.onFirstCall().rejects(Object.assign(new Error('Updates were rejected'), { gitErrorCode: GitErrorCodes.PushRejected }));
+		push.onSecondCall().resolves();
+		repository.expectFetch('upstream', 'D4');
+		const createdPR = createPullRequestModel(upstream);
+		const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+
+		assert.strictEqual(await createFromView('4'), false);
+		assert(doFork.calledOnce);
+		assert(warning.calledOnce);
+		assert(create.notCalled);
+
+		assert(await createFromView('5'), throwError.firstCall?.args[1] ?? 'The pull request was not created.');
+		assert.strictEqual(prompt.callCount, 3);
+		assert(doFork.calledOnce);
+		assert(push.calledTwice);
+		assert(push.alwaysCalledWithExactly('origin', 'D4', true));
+		assert(create.calledOnce);
+		assert.strictEqual(create.firstCall.args[0].head, 'contributor:D4');
+	});
+
+	for (const pushUrl of ['https://github.com/contributor/test', 'ssh://git@ssh.github.com:443/contributor/test.git']) {
+		it(`pushes the commits to the repository that the tracked remote's push URL points to: ${pushUrl}`, async function () {
+			// `origin` fetches from github/test, which the user can't push to, but pushes to their fork.
+			await repository.removeRemote('origin');
+			await repository.addRemote('origin', origin.remote.url, pushUrl);
+			sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+			const pushTarget = createRepository('origin', 'contributor');
+			sinon.stub(pushTarget, 'getViewerPermission').resolves(ViewerPermission.Write);
+			const prompt = sinon.stub(vscode.window, 'showInformationMessage').resolves('Push Commits' as never);
+			const doFork = sinon.stub(folderManager, 'doFork');
+			repository.expectPush('origin', 'D4', true);
+			const push = sinon.spy(repository, 'push');
+			const createdPR = createPullRequestModel(origin);
+			const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+
+			assert(await createFromView('6'), throwError.firstCall?.args[1] ?? 'The pull request was not created.');
+			assert(prompt.calledOnce);
+			assert(doFork.notCalled);
+			assert(push.calledOnceWithExactly('origin', 'D4', true));
+			assert(create.calledOnce);
+			assert.strictEqual(create.firstCall.args[0].head, 'contributor:D4');
+			assert.strictEqual(model.compareOwner, 'contributor');
+		});
+	}
+
+	// Repositories that are only known through the API use their name as the remote name.
+	for (const { description, remoteName, url, gitRemote, serverType } of [
+		{ description: 'is on another server', remoteName: 'fork', url: 'https://ghe.example.com/contributor/test', gitRemote: { url: 'https://ghe.example.com/contributor/test' }, serverType: GitHubServerType.Enterprise },
+		{ description: 'pushes to another repository', remoteName: 'fork', url: 'https://github.com/contributor/test', gitRemote: { url: 'https://github.com/contributor/test', pushUrl: 'https://github.com/github/test' }, serverType: GitHubServerType.GitHubDotCom },
+		{ description: 'has no Git remote', remoteName: 'test', url: 'https://github.com/contributor/test', gitRemote: undefined, serverType: GitHubServerType.GitHubDotCom },
+		{ description: 'has the remote name of an unrelated Git remote', remoteName: 'test', url: 'https://github.com/contributor/test', gitRemote: { url: 'https://github.com/other/project' }, serverType: GitHubServerType.GitHubDotCom },
+	]) {
+		it(`offers to fork instead of pushing to a writable fork that ${description}`, async function () {
+			sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+			const fork = createRepository(remoteName, 'contributor', url, serverType);
+			gitHubRepositories.push(fork);
+			if (gitRemote) {
+				await repository.addRemote(remoteName, gitRemote.url, gitRemote.pushUrl);
+			}
+			sinon.stub(fork, 'getRepositoryForkDetails').resolves({ isFork: true, parent: { owner: { login: 'github' }, name: 'test' } });
+			sinon.stub(fork, 'getViewerPermission').resolves(ViewerPermission.Write);
+			const prompt = sinon.stub(vscode.window, 'showInformationMessage');
+			prompt.onFirstCall().resolves('Push Commits' as never);
+			prompt.onSecondCall().resolves('Don\'t Fork' as never);
+			const push = sinon.spy(repository, 'push');
+			const create = sinon.stub(folderManager, 'createPullRequest');
+
+			assert.strictEqual(await createFromView('7'), false);
+			assert(prompt.calledTwice);
+			assert.match(prompt.secondCall.args[0], /^You don't have permission to push to github\/test\./);
+			assert(push.notCalled);
+			assert(create.notCalled);
+		});
+	}
+
+	it('pushes to an existing fork whose remote URL uses an alias from the Git config', async function () {
+		await repository.setConfig('url.https://github.com/.insteadof', 'gh:');
+		await repository.addRemote('fork', 'gh:contributor/test');
+		sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+		const fork = createRepository('fork', 'contributor');
+		gitHubRepositories.push(fork);
+		sinon.stub(fork, 'getRepositoryForkDetails').resolves({ isFork: true, parent: { owner: { login: 'github' }, name: 'test' } });
+		sinon.stub(fork, 'getViewerPermission').resolves(ViewerPermission.Write);
+		const prompt = sinon.stub(vscode.window, 'showInformationMessage').resolves('Push Commits' as never);
+		const doFork = sinon.stub(folderManager, 'doFork');
+		repository.expectPush('fork', 'D4', true);
+		const push = sinon.spy(repository, 'push');
+		const createdPR = createPullRequestModel(origin);
+		const create = sinon.stub(folderManager, 'createPullRequest').resolves(createdPR);
+
+		assert(await createFromView('8'), throwError.firstCall?.args[1] ?? 'The pull request was not created.');
+		assert(prompt.calledOnce);
+		assert(doFork.notCalled);
+		assert(push.calledOnceWithExactly('fork', 'D4', true));
+		assert(create.calledOnce);
+		assert.strictEqual(create.firstCall.args[0].head, 'contributor:D4');
+	});
+
+	it('does not create a pull request when forking is declined', async function () {
+		sinon.stub(origin, 'getViewerPermission').resolves(ViewerPermission.Read);
+		const prompt = sinon.stub(vscode.window, 'showInformationMessage');
+		prompt.onFirstCall().resolves('Push Commits' as never);
+		prompt.onSecondCall().resolves('Don\'t Fork' as never);
+		const doFork = sinon.stub(folderManager, 'doFork');
+		const push = sinon.spy(repository, 'push');
+		const create = sinon.stub(folderManager, 'createPullRequest');
+
+		assert.strictEqual(await createFromView('3'), false);
+		assert(prompt.calledTwice);
+		assert(doFork.notCalled);
+		assert(push.notCalled);
+		assert(create.notCalled);
+		assert(throwError.notCalled);
+	});
+});
+
 describe('Create pull request for a branch created from the remote HEAD', function () {
 	let sinon: SinonSandbox;
 	let context: MockExtensionContext;
@@ -579,6 +1029,7 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		const manager = new RepositoriesManager(credentials, telemetry);
 		folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(manager), credentials, new CreatePullRequestHelper(), new MockThemeWatcher());
 		const url = 'https://github.com/github/test';
+		await repository.addRemote('origin', url);
 		const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
 		githubRepository = new MockGitHubRepository(remote, credentials, telemetry, sinon);
 		sinon.stub(folderManager, 'gitHubRepositories').get(() => [githubRepository]);
@@ -594,6 +1045,10 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		sinon.stub(model, 'filesHaveChanges').resolves(false);
 		getBranch = sinon.stub(repository, 'getBranch').callThrough();
 		showInformationMessage = sinon.stub(vscode.window, 'showInformationMessage');
+		// Pushing commits publishes the branch, which checks the permission to push to the remote first.
+		sinon.stub(folderManager, 'createGitHubRepository').resolves(githubRepository);
+		sinon.stub(githubRepository, 'getViewerPermission').resolves(ViewerPermission.Write);
+		sinon.stub(repository, 'status').resolves();
 	});
 
 	afterEach(function () {
@@ -661,7 +1116,8 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		repository.expectFetch('origin', 'feature');
 		const log = sinon.stub(repository, 'log').resolves([{ hash: 'feature-sha', message: 'Unpushed change', parents: ['pushed-sha'] }]);
 		showInformationMessage.resolves('Push Commits');
-		repository.expectPush('origin', 'feature');
+		// Publishing the branch also makes it track `origin/feature` instead of `origin/main`.
+		repository.expectPush('origin', 'feature', true);
 		const push = sinon.spy(repository, 'push');
 
 		await createPullRequest();
@@ -669,7 +1125,7 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		assert(log.calledOnceWithExactly({ range: 'refs/remotes/origin/feature..refs/heads/feature' }));
 		assert(showInformationMessage.calledOnce);
 		assert.match(showInformationMessage.firstCall.args[0], /^You have 1 unpushed commit\(s\) on 'feature'\./);
-		assert(push.calledOnceWithExactly('origin', 'feature'));
+		assert(push.calledOnceWithExactly('origin', 'feature', true));
 	});
 
 	it('asks to push all the commits ahead of the upstream when the branch has not been pushed', async function () {
@@ -678,14 +1134,14 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		const fetch = sinon.stub(repository, 'fetch').callThrough();
 		fetch.withArgs('origin', 'feature').rejects(new Error('fatal: couldn\'t find remote ref feature'));
 		showInformationMessage.resolves('Push Commits');
-		repository.expectPush('origin', 'feature');
+		repository.expectPush('origin', 'feature', true);
 		const push = sinon.spy(repository, 'push');
 
 		await createPullRequest();
 
 		assert(showInformationMessage.calledOnce);
 		assert.match(showInformationMessage.firstCall.args[0], /^You have 2 unpushed commit\(s\) on 'feature'\./);
-		assert(push.calledOnceWithExactly('origin', 'feature'));
+		assert(push.calledOnceWithExactly('origin', 'feature', true));
 	});
 });
 

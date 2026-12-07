@@ -5,14 +5,14 @@
 
 import * as vscode from 'vscode';
 import { isNotificationTreeItem, NotificationTreeDataItem, NotificationTreeItem } from './notificationItem';
-import { NotificationsProvider } from './notificationsProvider';
+import { isSameNotificationSource, NotificationsProvider } from './notificationsProvider';
 import { commands, contexts } from '../common/executeCommands';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { ISSUES_SETTINGS_NAMESPACE, NOTIFICATION_SETTING, NotificationVariants, PR_SETTINGS_NAMESPACE, SHOW_ISSUE_NUMBER_IN_TREE, SHOW_PULL_REQUEST_NUMBER_IN_TREE } from '../common/settingKeys';
 import { EventType, TimelineEvent } from '../common/timelineEvent';
 import { toNotificationUri } from '../common/uri';
-import { CredentialStore } from '../github/credentials';
+import { CredentialStore, GitHub } from '../github/credentials';
 import { AccountType, NotificationSubjectType } from '../github/interface';
 import { IssueModel } from '../github/issueModel';
 import { issueMarkdown } from '../github/markdownUtils';
@@ -49,6 +49,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	private _dateTime: Date = new Date();
 	private _fetchNotifications: boolean = false;
 	private _notifications = new Map<string, NotificationTreeItem>();
+	// The account that the cached notifications, and their pagination, belong to.
+	private _source: GitHub | undefined;
 
 	private _pollingDuration: number = 60; // Default polling duration
 	private _pollingHandler: NodeJS.Timeout | null;
@@ -81,6 +83,13 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 		this._register(PullRequestOverviewPanel.onVisible(e => {
 			this.markPrNotificationsAsRead(e);
 		}));
+		const refreshIfSourceChanged = () => {
+			if (this._source && !isSameNotificationSource(this._source, this._notificationProvider.getSource())) {
+				this.refresh();
+			}
+		};
+		this._register(this._repositoriesManager.onDidChangeAnyGitHubRepository(refreshIfSourceChanged));
+		this._register(this._repositoriesManager.onDidChangeFolderRepositories(refreshIfSourceChanged));
 	}
 
 	//#region TreeDataProvider
@@ -227,12 +236,27 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	}
 
 	public async getNotifications(): Promise<INotificationTreeItems | undefined> {
-		const notificationsCache = this._notifications;
+		let notificationsCache = this._notifications;
 		let pollInterval = this._pollingDuration;
 		let lastModified = this._pollingLastModified;
 		if (this._fetchNotifications) {
+			const source = this._notificationProvider.getSource();
+			if (!source) {
+				return undefined;
+			}
+			if (!isSameNotificationSource(this._source, source)) {
+				// Cached notifications and pages belong to the previous account. Replacing the cache also
+				// invalidates fetches that are still in flight for the previous account.
+				const updates = this.clearNotifications();
+				if (updates.length > 0) {
+					this._onDidChangeNotifications.fire(updates);
+				}
+				notificationsCache = this._notifications;
+			}
+			this._source = source;
+
 			// Get raw notifications
-			const notificationsData = await this._notificationProvider.getNotifications(this._dateTime.toISOString(), this._pageCount);
+			const notificationsData = await this._notificationProvider.getNotifications(source, this._dateTime.toISOString(), this._pageCount);
 			if (!notificationsData) {
 				return undefined;
 			}
@@ -316,6 +340,7 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	private clearNotifications(): NotificationTreeItem[] {
 		const updates = Array.from(this._notifications.values());
 		this._pageCount = 1;
+		this._hasNextPage = false;
 		this._dateTime = new Date();
 		this._notifications = new Map();
 		this._updateContext();
@@ -324,6 +349,7 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 	public clear(): void {
 		const updates = this.clearNotifications();
+		this._source = undefined;
 		this._fetchNotifications = false;
 		this._onDidChangeNotifications.fire(updates);
 		this._onDidChangeTreeData.fire();
@@ -347,8 +373,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 	public async markAsRead(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
 		const notification = this._notifications.get(notificationIdentifier.notificationKey);
-		if (notification) {
-			await this._notificationProvider.markAsRead(notificationIdentifier);
+		if (notification && this._source) {
+			await this._notificationProvider.markAsRead(this._source, notificationIdentifier.threadId);
 
 			this._onDidChangeNotifications.fire([notification]);
 			this._notifications.delete(notificationIdentifier.notificationKey);
@@ -360,8 +386,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 	public async markAsDone(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
 		const notification = this._notifications.get(notificationIdentifier.notificationKey);
-		if (notification) {
-			await this._notificationProvider.markAsDone(notificationIdentifier);
+		if (notification && this._source) {
+			await this._notificationProvider.markAsDone(this._source, notificationIdentifier.threadId);
 
 			this._onDidChangeNotifications.fire([notification]);
 			this._notifications.delete(notificationIdentifier.notificationKey);
@@ -415,6 +441,10 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	}
 
 	public async markPullRequests(markAsDone: boolean = false): Promise<void> {
+		const source = this._source;
+		if (!source) {
+			return;
+		}
 		const filteredNotifications = Array.from(this._notifications.values()).filter(notification => notification.notification.subject.type === NotificationSubjectType.PullRequest);
 		const timelines = await Promise.all(filteredNotifications.map(notification => (notification.model as PullRequestModel).getActivityTimelineEvents()));
 
@@ -442,9 +472,9 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 			if (!nonUserLastEvent || (userLastEvent && (userLastEvent.getTime() > nonUserLastEvent.getTime()))) {
 				if (markAsDone) {
-					markPromises.push(this._notificationProvider.markAsDone({ threadId: notification.notification.id, notificationKey: notification.notification.key }));
+					markPromises.push(this._notificationProvider.markAsDone(source, notification.notification.id));
 				} else {
-					markPromises.push(this._notificationProvider.markAsRead({ threadId: notification.notification.id, notificationKey: notification.notification.key }));
+					markPromises.push(this._notificationProvider.markAsRead(source, notification.notification.id));
 				}
 				this._notifications.delete(notification.notification.key);
 			}
