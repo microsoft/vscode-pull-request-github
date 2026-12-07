@@ -52,7 +52,7 @@ const ISSUE_CLOSING_KEYWORDS = new RegExp('closes|closed|close|fixes|fixed|fix|r
 
 export interface BasePullRequestDataModel {
 	baseOwner: string;
-	repositoryName: string;
+	baseRepositoryName: string;
 }
 
 export abstract class BaseCreatePullRequestViewProvider<T extends BasePullRequestDataModel = BasePullRequestDataModel> extends WebviewViewBase implements vscode.WebviewViewProvider {
@@ -195,7 +195,7 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 
 	// Called once the detected base branch is known, before getTitleAndDescription runs.
 	// Subclasses can override to update model state that getTitleAndDescription depends on.
-	protected onBaseBranchDetected(_baseOwner: string, _baseBranch: string): void { }
+	protected onBaseBranchDetected(_baseRemote: RemoteInfo, _baseBranch: string): void { }
 
 	protected getTitleAndDescriptionProvider(name?: string) {
 		return this._folderRepositoryManager.getTitleAndDescriptionProvider(name);
@@ -223,7 +223,7 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		const defaultBaseBranch = detectedBaseMetadata?.branch ?? this._pullRequestDefaults.base;
 
 		// Notify subclasses so they can update model state before getTitleAndDescription runs.
-		this.onBaseBranchDetected(defaultBaseRemote.owner, defaultBaseBranch);
+		this.onBaseBranchDetected(defaultBaseRemote, defaultBaseBranch);
 
 		let defaultTitleAndDescription: { title: string; description: string };
 		let mergeConfiguration: RepoAccessAndMergeMethods | undefined;
@@ -413,11 +413,11 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 	}
 
 	private async getBaseRemote(): Promise<GitHubRemote> {
-		return (await this._folderRepositoryManager.getGitHubRemotes()).find(remote => compareIgnoreCase(remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(remote.repositoryName, this.model.repositoryName) === 0)!;
+		return (await this._folderRepositoryManager.getGitHubRemotes()).find(remote => compareIgnoreCase(remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(remote.repositoryName, this.model.baseRepositoryName) === 0)!;
 	}
 
 	private getBaseGitHubRepo(): GitHubRepository | undefined {
-		return this._folderRepositoryManager.gitHubRepositories.find(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0);
+		return this._folderRepositoryManager.gitHubRepositories.find(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.baseRepositoryName) === 0);
 	}
 
 	private milestone: IMilestone | undefined;
@@ -515,7 +515,7 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		let newLabels: DisplayLabel[] = [];
 
 		const labelsToAdd = await vscode.window.showQuickPick<vscode.QuickPickItem & { name: string }>(
-			getLabelOptions(this._folderRepositoryManager, this.labels, this.model.baseOwner, this.model.repositoryName).then(options => {
+			getLabelOptions(this._folderRepositoryManager, this.labels, this.model.baseOwner, this.model.baseRepositoryName).then(options => {
 				newLabels = options.newLabels;
 				return options.labelPicks;
 			}),
@@ -693,8 +693,8 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			const stackCandidateSequence = ++this._stackCandidateSequence;
 			let baseRemote: RemoteInfo | undefined;
 			let baseBranch: string | undefined;
-			if (e.baseOwner) {
-				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.baseOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0)?.remote;
+			if (e.baseOwner || e.baseRepositoryName) {
+				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.baseRepositoryName) === 0)?.remote;
 				baseRemote = gitHubRemote ? serializeRemoteInfo(gitHubRemote) : undefined;
 				baseBranch = this.model.baseBranch;
 			}
@@ -704,23 +704,28 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			let compareRemote: RemoteInfo | undefined;
 			let compareBranch: string | undefined;
 			if (e.compareOwner) {
-				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0)?.remote;
+				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.compareRepositoryName) === 0)?.remote;
 				compareRemote = gitHubRemote ? serializeRemoteInfo(gitHubRemote) : undefined;
 				compareBranch = this.model.compareBranch;
 			}
 			if (e.compareBranch) {
 				compareBranch = e.compareBranch;
 			}
+			const warning = await this.existingPRMessage();
+			// A later change posts its own update, so this one doesn't need its own stack lookup.
+			if (stackCandidateSequence !== this._stackCandidateSequence) {
+				return;
+			}
 			const params: Partial<CreateParamsNew> = {
 				baseRemote,
 				baseBranch,
 				compareRemote,
 				compareBranch,
-				warning: await this.existingPRMessage(),
+				warning,
 				stackCandidate: await this.getStackCandidateForView(
-					{ owner: this.model.baseOwner, repositoryName: this.model.repositoryName },
+					{ owner: this.model.baseOwner, repositoryName: this.model.baseRepositoryName },
 					this.model.baseBranch,
-					{ owner: this.model.compareOwner, repositoryName: this.model.repositoryName },
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName },
 					this.model.compareBranch
 				),
 			};
@@ -756,9 +761,9 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			return;
 		}
 		this._defaultCompareBranch = compareBranch.name;
-		const { baseOwner, baseBranch, compareOwner } = this.model;
+		const { baseOwner, baseRepositoryName, baseBranch, compareOwner } = this.model;
 		const isCurrentSelection = () =>
-			this.model.baseOwner === baseOwner && this.model.baseBranch === baseBranch
+			this.model.baseOwner === baseOwner && this.model.baseRepositoryName === baseRepositoryName && this.model.baseBranch === baseBranch
 			&& this.model.compareOwner === compareOwner && this.model.compareBranch === compareBranch.name;
 		try {
 			const titleAndDescription = await this.changeBranch(compareBranch.name, false);
@@ -768,9 +773,9 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			const [warning, stackCandidate] = await Promise.all([
 				this.existingPRMessage(),
 				this.getStackCandidateForView(
-					{ owner: baseOwner, repositoryName: this.model.repositoryName },
+					{ owner: baseOwner, repositoryName: baseRepositoryName },
 					baseBranch,
-					{ owner: compareOwner, repositoryName: this.model.repositoryName },
+					{ owner: compareOwner, repositoryName: this.model.compareRepositoryName },
 					compareBranch.name
 				),
 			]);
@@ -937,7 +942,7 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		const user = /\$\{user\}/.test(template) ? await this.lookupTemplateValue('user', () => this._folderRepositoryManager.getCurrentUser()) : undefined;
 		return variableSubstitution(template, issue, {
 			owner: this.model.baseOwner,
-			repo: this.model.repositoryName,
+			repo: this.model.baseRepositoryName,
 			base: baseBranch,
 		}, user?.login);
 	}
@@ -1087,7 +1092,7 @@ Don't forget to commit your template file to the repository so that it can be us
 
 	protected async detectBaseMetadata(defaultCompareBranch: Branch): Promise<BaseBranchMetadata | undefined> {
 		const owner = this.model.compareOwner;
-		const repositoryName = this.model.repositoryName;
+		const repositoryName = this.model.compareRepositoryName;
 		const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'repositoryDefault' | 'createdFromBranch' | 'auto'>(CREATE_BASE_BRANCH);
 		if (!defaultCompareBranch.name || settingValue === 'repositoryDefault') {
 			return undefined;
@@ -1116,9 +1121,8 @@ Don't forget to commit your template file to the repository so that it can be us
 		}
 	}
 
-	protected override onBaseBranchDetected(baseOwner: string, baseBranch: string): void {
-		this.model.baseOwner = baseOwner;
-		this.model.baseBranch = baseBranch;
+	protected override onBaseBranchDetected(baseRemote: RemoteInfo, baseBranch: string): void {
+		this.model.setBase(baseRemote.owner, baseRemote.repositoryName, baseBranch);
 	}
 
 	protected override async getCreateParams(): Promise<CreateParamsNew> {
@@ -1218,10 +1222,9 @@ Don't forget to commit your template file to the repository so that it can be us
 		if (isBase) {
 			const warning = await this.existingPRMessage();
 			commands.setContext(contexts.CREATE_PR_PERMISSIONS, viewerPermission);
-			const baseRemoteChanged = this.model.baseOwner !== result.remote.owner;
+			const baseRemoteChanged = this.model.baseOwner !== result.remote.owner || this.model.baseRepositoryName !== result.remote.repositoryName;
 			const baseBranchChanged = baseRemoteChanged || this.model.baseBranch !== result.branch;
-			this.model.baseOwner = result.remote.owner;
-			this.model.baseBranch = result.branch;
+			this.model.setBase(result.remote.owner, result.remote.repositoryName, result.branch);
 
 			// Save the selected base branch to recently used branches
 			this.saveRecentlyUsedBranch(result.remote.owner, result.remote.repositoryName, result.branch);
@@ -1230,7 +1233,7 @@ Don't forget to commit your template file to the repository so that it can be us
 			const [mergeConfiguration, titleAndDescription, mergeQueueMethodForBranch] = await Promise.all([
 				this.getMergeConfiguration(result.remote.owner, result.remote.repositoryName),
 				this.getTitleAndDescription(compareBranch, this.model.baseBranch),
-				this._folderRepositoryManager.mergeQueueMethodForBranch(this.model.baseBranch, this.model.baseOwner, this.model.repositoryName)]);
+				this._folderRepositoryManager.mergeQueueMethodForBranch(this.model.baseBranch, this.model.baseOwner, this.model.baseRepositoryName)]);
 			let autoMergeDefault = false;
 			if (mergeConfiguration?.viewerCanAutoMerge) {
 				const defaultCreateOption = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'lastUsed' | 'create' | 'createDraft' | 'createAutoMerge'>(DEFAULT_CREATE_OPTION, 'lastUsed');
@@ -1246,7 +1249,7 @@ Don't forget to commit your template file to the repository so that it can be us
 				allowAutoMerge: mergeConfiguration?.viewerCanAutoMerge ?? false,
 				baseHasMergeQueue: !!mergeQueueMethodForBranch,
 				stackCandidate: await this.getStackCandidateForView(result.remote, result.branch,
-					{ owner: this.model.compareOwner, repositoryName: this.model.repositoryName }, this.model.compareBranch),
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName }, this.model.compareBranch),
 				warning,
 				mergeMethodsAvailability: mergeConfiguration?.mergeMethodsAvailability ?? { merge: true, squash: true, rebase: true },
 				autoMergeDefault,
@@ -1279,7 +1282,7 @@ Don't forget to commit your template file to the repository so that it can be us
 					defaultCompareBranch: defaultBranch,
 					defaultDescription: titleAndDescription.description,
 					stackCandidate: await this.getStackCandidateForView(
-						{ owner: this.model.baseOwner, repositoryName: this.model.repositoryName },
+						{ owner: this.model.baseOwner, repositoryName: this.model.baseRepositoryName },
 						this.model.baseBranch, result.remote, result.branch),
 					warning: await this.existingPRMessage()
 				};
@@ -1704,7 +1707,7 @@ Don't forget to commit your template file to the repository so that it can be us
 								compareRepositoryName = pushResult.headRemote.repositoryName;
 								// Also select it in the view, so that retrying after a failed create doesn't use the
 								// original repository, which also has this branch, as the head.
-								if (compareIgnoreCase(compareRepositoryName, this.model.repositoryName) === 0) {
+								if (compareIgnoreCase(compareRepositoryName, this.model.compareRepositoryName) === 0) {
 									this.model.compareOwner = compareOwner;
 									// The model change only reaches the view after looking up existing and stacked pull requests,
 									// which a retry could beat.

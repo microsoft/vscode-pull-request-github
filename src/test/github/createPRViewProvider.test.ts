@@ -6,7 +6,7 @@
 import { default as assert } from 'assert';
 import * as vscode from 'vscode';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
-import { CreatePullRequestNew, StackCandidate } from '../../../common/views';
+import { CreateParamsNew, CreatePullRequestNew, StackCandidate } from '../../../common/views';
 import { RemoteInfo } from '../../../common/types';
 import { GitApiImpl, GitErrorCodes, RefType } from '../../api/api1';
 import { Branch } from '../../api/api';
@@ -16,6 +16,7 @@ import { GitHubRemote } from '../../common/remote';
 import { fromOpenOrCheckoutPullRequestWebviewUri } from '../../common/uri';
 import { asPromise } from '../../common/utils';
 import { IRequestMessage } from '../../common/webview';
+import { EXTENSION_ID } from '../../constants';
 import { CreatePullRequestViewProvider } from '../../github/createPRViewProvider';
 import { CredentialStore } from '../../github/credentials';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
@@ -1141,5 +1142,200 @@ describe('Create pull request for a branch created from the remote HEAD', functi
 		assert(showInformationMessage.calledOnce);
 		assert.match(showInformationMessage.firstCall.args[0], /^You have 2 unpushed commit\(s\) on 'feature'\./);
 		assert(push.calledOnceWithExactly('origin', 'feature', true));
+	});
+});
+
+describe('Create pull request stack from a fork with a different name', function () {
+	let sinon: SinonSandbox;
+	let context: MockExtensionContext;
+	let credentials: CredentialStore;
+	let folderManager: FolderRepositoryManager;
+	let repository: MockRepository;
+	let baseRepository: MockGitHubRepository;
+	let forkRepository: MockGitHubRepository;
+	let provider: TestCreatePullRequestViewProvider;
+	let model: CreatePullRequestDataModel;
+	let findRepository: SinonStub;
+	let mergeQueue: SinonStub;
+	let showWarningMessage: SinonStub;
+	let postMessage: SinonStub;
+	const candidate: StackCandidate = { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' };
+	const forkCandidate: StackCandidate = { parentPullRequestNumber: 12, size: 1, url: 'https://github.com/fork/test-fork/pull/12' };
+
+	beforeEach(async function () {
+		sinon = createSandbox();
+		MockCommandRegistry.install(sinon);
+		context = new MockExtensionContext();
+		// Labels and the initial parameters are emojified, which reads the emojis from the extension.
+		context.extensionUri = vscode.extensions.getExtension(EXTENSION_ID)!.extensionUri;
+		const telemetry = new MockTelemetry();
+		credentials = new CredentialStore(telemetry, context);
+		repository = new MockRepository();
+		const manager = new RepositoriesManager(credentials, telemetry);
+		folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(manager), credentials, new CreatePullRequestHelper(), new MockThemeWatcher());
+		// `fork/test-fork` is a fork of `github/test`.
+		const baseUrl = 'https://github.com/github/test';
+		baseRepository = new MockGitHubRepository(new GitHubRemote('upstream', baseUrl, new Protocol(baseUrl), GitHubServerType.GitHubDotCom), credentials, telemetry, sinon);
+		const forkUrl = 'https://github.com/fork/test-fork';
+		forkRepository = new MockGitHubRepository(new GitHubRemote('origin', forkUrl, new Protocol(forkUrl), GitHubServerType.GitHubDotCom), credentials, telemetry, sinon);
+		const repositories = [baseRepository, forkRepository];
+		sinon.stub(folderManager, 'gitHubRepositories').get(() => repositories);
+		sinon.stub(folderManager, 'findRepo').callsFake(predicate => repositories.find(predicate));
+		findRepository = sinon.stub(folderManager, 'createGitHubRepositoryFromOwnerName').callsFake(async (owner, repositoryName) =>
+			repositories.find(repo => repo.remote.owner === owner && repo.remote.repositoryName === repositoryName));
+		mergeQueue = sinon.stub(folderManager, 'mergeQueueMethodForBranch').resolves(undefined);
+		showWarningMessage = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+		await repository.createBranch('D4', true, 'commit-sha');
+		model = new CreatePullRequestDataModel(folderManager, 'github', 'D3', 'fork', 'D4', 'test-fork', 'test');
+		provider = new TestCreatePullRequestViewProvider(telemetry, model, vscode.Uri.file(__dirname), folderManager, { owner: 'github', repo: 'test', base: 'D3' });
+		postMessage = sinon.stub(provider, '_postMessage').resolves();
+	});
+
+	afterEach(function () {
+		provider.dispose();
+		model.dispose();
+		folderManager.dispose();
+		baseRepository.dispose();
+		forkRepository.dispose();
+		credentials.dispose();
+		context.dispose();
+		sinon.restore();
+	});
+
+	function nextPost(): Promise<{ command: string, params: Partial<CreateParamsNew> }> {
+		return new Promise(resolve => postMessage.callsFake(async message => resolve(message)));
+	}
+
+	function assertStackCheckedIn(owner: string, repositoryName: string) {
+		assert(showWarningMessage.notCalled, showWarningMessage.firstCall?.args[0]);
+		assert(findRepository.calledWithExactly(owner, repositoryName), JSON.stringify(findRepository.args));
+		// Combining the owner of one repository with the name of the other looks up a repository that doesn't exist.
+		const existing = [baseRepository, forkRepository].map(repo => `${repo.remote.owner}/${repo.remote.repositoryName}`);
+		assert.deepStrictEqual(findRepository.args.map(([lookupOwner, lookupName]) => `${lookupOwner}/${lookupName}`).filter(name => !existing.includes(name)), []);
+	}
+
+	function stubRepositoryDetails(repo: MockGitHubRepository) {
+		sinon.stub(repo, 'getViewerPermission').resolves(ViewerPermission.Write);
+		sinon.stub(repo, 'getDefaultBranch').resolves('main');
+		sinon.stub(repo, 'getRepoAccessAndMergeMethods').resolves({ hasWritePermission: true, mergeMethodsAvailability: { merge: true, squash: true, rebase: true }, viewerCanAutoMerge: false });
+	}
+
+	it('checks stack eligibility in the base repository when the repository changes while creating', async function () {
+		const getCandidate = sinon.stub(baseRepository, 'getStackCandidate').resolves(candidate);
+		const posted = nextPost();
+
+		// Any repository change while the compare branch is checked out refreshes the view, and publishing the
+		// branch changes the repository several times in a row. Only the last change needs a stack check.
+		repository.setWorktrees([]);
+		repository.setWorktrees([]);
+
+		assert.strictEqual((await posted).params.stackCandidate?.parentPullRequestNumber, 795);
+		assertStackCheckedIn('github', 'test');
+		assert(getCandidate.calledOnceWithExactly('D3'));
+	});
+
+	it('checks stack eligibility in the base repository when the default compare branch is set', async function () {
+		const getCandidate = sinon.stub(baseRepository, 'getStackCandidate').resolves(candidate);
+
+		await provider.setDefaultCompareBranch(await repository.getBranch('D4'));
+
+		assert(postMessage.calledOnce);
+		assert.strictEqual(postMessage.firstCall.args[0].params.stackCandidate?.parentPullRequestNumber, 795);
+		assertStackCheckedIn('github', 'test');
+		assert(getCandidate.calledOnceWithExactly('D3'));
+	});
+
+	it('checks stack eligibility in the base repository when the compare branch is chosen', async function () {
+		stubRepositoryDetails(forkRepository);
+		sinon.stub(baseRepository, 'getStackCandidate').resolves(candidate);
+
+		const result = await provider['processRemoteAndBranchResult'](forkRepository, {
+			remote: { owner: 'fork', repositoryName: 'test-fork' },
+			branch: 'D4',
+		}, false);
+
+		assert.strictEqual(result.stackCandidate?.parentPullRequestNumber, 795);
+		assertStackCheckedIn('github', 'test');
+	});
+
+	it('checks stack eligibility in the newly chosen base repository and branch', async function () {
+		stubRepositoryDetails(forkRepository);
+		sinon.stub(forkRepository, 'getStackCandidate').resolves(forkCandidate);
+		const posted = nextPost();
+
+		const result = await provider['processRemoteAndBranchResult'](forkRepository, {
+			remote: { owner: 'fork', repositoryName: 'test-fork' },
+			branch: 'main',
+		}, true);
+		const { params } = await posted;
+
+		assert.strictEqual(model.baseRepositoryName, 'test-fork');
+		assert.strictEqual(result.stackCandidate?.parentPullRequestNumber, 12);
+		assert.deepStrictEqual(params.baseRemote, { owner: 'fork', repositoryName: 'test-fork' });
+		assert.strictEqual(params.baseBranch, 'main');
+		assert.strictEqual(params.stackCandidate?.parentPullRequestNumber, 12);
+		assertStackCheckedIn('fork', 'test-fork');
+	});
+
+	it('checks stack eligibility in the detected base repository', async function () {
+		// The branch was created from the fork's `main`, so the fork is detected as the base instead of the default.
+		sinon.stub(repository, 'getBranchBase').resolves({ type: RefType.RemoteHead, name: 'main', remote: 'origin', commit: 'main-sha' });
+		sinon.stub(folderManager, 'getOrigin').resolves(forkRepository);
+		stubRepositoryDetails(forkRepository);
+		sinon.stub(forkRepository, 'listBranches').resolves([]);
+		sinon.stub(forkRepository, 'getStackCandidate').resolves(forkCandidate);
+		const posted = nextPost();
+
+		await provider['getCreateParams']();
+		const { params } = await posted;
+
+		assert.deepStrictEqual(params.baseRemote, { owner: 'fork', repositoryName: 'test-fork' });
+		assert.strictEqual(params.baseBranch, 'main');
+		assert.strictEqual(params.stackCandidate?.parentPullRequestNumber, 12);
+		assertStackCheckedIn('fork', 'test-fork');
+	});
+
+	it('looks up the merge queue in the chosen base repository', async function () {
+		stubRepositoryDetails(baseRepository);
+		sinon.stub(baseRepository, 'getStackCandidate').resolves(undefined);
+
+		await provider['processRemoteAndBranchResult'](baseRepository, {
+			remote: { owner: 'github', repositoryName: 'test' },
+			branch: 'main',
+		}, true);
+
+		assert(mergeQueue.calledOnceWithExactly('main', 'github', 'test'), JSON.stringify(mergeQueue.args));
+	});
+
+	it('offers the labels of the base repository', async function () {
+		const getLabels = sinon.stub(folderManager, 'getLabels').resolves([]);
+		sinon.stub(vscode.window, 'showQuickPick').callsFake(async (items: unknown) => {
+			await items;
+			return undefined;
+		});
+
+		await provider.addLabels();
+
+		assert(getLabels.calledOnceWithExactly(undefined, { owner: 'github', repo: 'test' }), JSON.stringify(getLabels.args));
+	});
+
+	it('resolves the repository template variable to the base repository', async function () {
+		const template = { label: 'Template', template: '${owner}/${repository}' };
+		sinon.stub(folderManager, 'getAllPullRequestTemplates').resolves([template.template]);
+		sinon.stub(vscode.window, 'showQuickPick').resolves(template);
+		const reply = sinon.stub(provider, '_replyMessage').resolves();
+		const message: IRequestMessage<unknown> = { command: 'pr.changeTemplate', req: 'template', args: undefined };
+
+		await provider._onDidReceiveMessage(message);
+
+		assert(reply.calledOnceWithExactly(message, { description: 'github/test' }), JSON.stringify(reply.args));
+	});
+
+	it('looks up issues referenced by number in the base repository', async function () {
+		const resolveIssue = sinon.stub(folderManager, 'resolveIssue').resolves(undefined);
+
+		await model.findIssueContext(['Fixes #42']);
+
+		assert(resolveIssue.calledOnceWithExactly('github', 'test', 42), JSON.stringify(resolveIssue.args));
 	});
 });
