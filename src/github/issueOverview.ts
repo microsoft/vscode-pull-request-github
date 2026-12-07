@@ -11,7 +11,7 @@ import { openItemOnGitHub } from '../commands';
 import { decodeBase64, guessExtensionFromMime, pickFilesForUpload, placeholdersForNames, runFileUploads, runPendingUploads } from './fileUpload';
 import { FolderRepositoryManager } from './folderRepositoryManager';
 import { GitHubRepository } from './githubRepository';
-import { GithubItemStateEnum, IAccount, IMilestone, IProject, IProjectItem, RepoAccessAndMergeMethods } from './interface';
+import { GithubItemStateEnum, IAccount, IMilestone, IProject, IProjectItem, RepoAccessAndMergeMethods, SubIssueReference } from './interface';
 import { IssueModel } from './issueModel';
 import { openIssueOrPullRequestOnGitHub } from './openOnGitHub';
 import { getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick } from './quickPicks';
@@ -24,6 +24,7 @@ import Logger from '../common/logger';
 import { PR_SETTINGS_NAMESPACE, WEBVIEW_REFRESH_INTERVAL } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { CommentEvent, EventType, ReviewStateValue, TimelineEvent } from '../common/timelineEvent';
+import { toOpenIssueWebviewUri } from '../common/uri';
 import { asPromise, formatError } from '../common/utils';
 import { generateUuid } from '../common/uuid';
 import { IRequestMessage, WebviewBase } from '../common/webview';
@@ -370,6 +371,10 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	}
 
 	protected async updateItem(issueModel: TItem): Promise<void> {
+		// Calls can overlap, so an older call can finish after a newer one. A call commits its item (sets _item) only if no
+		// newer call has committed before it. It publishes only if it is still the latest committed call. A newer call that
+		// fails never commits, so it does not suppress an older call that succeeded.
+		const updateSequence = ++this._updateItemSequence;
 		try {
 			if (!this._item) {
 				this._postMessage({
@@ -393,24 +398,29 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			}
 
 			const timelineSequence = ++this._timelineFetchSequence;
+			const issuePromise = this._folderRepositoryManager.resolveIssue(
+				issueModel.remote.owner,
+				issueModel.remote.repositoryName,
+				issueModel.number,
+			);
 			const [
 				issue,
 				timelineEvents,
 				repositoryAccess,
 				viewerCanEdit,
 				assignableUsers,
-				currentUser
+				currentUser,
+				subIssues,
+				parentIssue,
 			] = await Promise.all([
-				this._folderRepositoryManager.resolveIssue(
-					issueModel.remote.owner,
-					issueModel.remote.repositoryName,
-					issueModel.number,
-				),
+				issuePromise,
 				this.fetchTimelineEvents(issueModel),
 				this._folderRepositoryManager.getPullRequestRepositoryAccessAndMergeMethods(issueModel),
 				issueModel.canEdit(),
 				this._folderRepositoryManager.getAssignableUsers(),
 				this._folderRepositoryManager.getCurrentUser(),
+				this.fetchSubIssues(issueModel, issuePromise),
+				this.fetchParentIssue(issueModel, issuePromise),
 				ensureEmojis(this._folderRepositoryManager.context),
 			]);
 
@@ -420,12 +430,23 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				);
 			}
 
+			if (updateSequence < this._committedUpdateSequence) {
+				// A newer call has already committed, so this older call must not replace its item.
+				return;
+			}
+			this._committedUpdateSequence = updateSequence;
 			this._item = issue as TItem;
 			this.setPanelTitle(this.buildPanelTitle(issueModel.number, issueModel.title));
 
 			// Process permalinks in bodyHTML before sending to webview
-			const context = await this.getInitializeContext(currentUser, issue, timelineEvents ?? [], repositoryAccess, viewerCanEdit, assignableUsers[this._item.remote.remoteName] ?? []);
-			context.events = this.freshestTimeline(this._item, timelineSequence, context.events);
+			const context = await this.getInitializeContext(currentUser, issue, timelineEvents ?? [], repositoryAccess, viewerCanEdit, assignableUsers[issue.remote.remoteName] ?? []);
+			context.subIssues = await this.resolveSubIssueLinks(subIssues, issue.githubRepository.remote.isEnterprise);
+			context.parentIssue = parentIssue ? await this.resolveIssueReferenceLink(parentIssue, issue.githubRepository.remote.isEnterprise) : undefined;
+			if (updateSequence !== this._committedUpdateSequence) {
+				// A newer call committed while this one was awaiting, so its item is the current one. Do not publish this one.
+				return;
+			}
+			context.events = this.freshestTimeline(issue as TItem, timelineSequence, context.events);
 
 			Logger.debug('pr.initialize', IssueOverviewPanel.ID);
 			this._postMessage({
@@ -434,8 +455,67 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			});
 
 		} catch (e) {
-			vscode.window.showErrorMessage(`Error updating issue description: ${formatError(e)}`);
+			// Only the newest call reports its error, so an older call that finishes later does not add a second one.
+			if (updateSequence === this._updateItemSequence) {
+				vscode.window.showErrorMessage(`Error updating issue description: ${formatError(e)}`);
+			}
 		}
+	}
+
+	private async resolveIssueReferenceLink(ref: SubIssueReference, isEnterprise: boolean): Promise<SubIssueReference> {
+		if (isEnterprise) {
+			// toOpenIssueWebviewUri has no host identity; keep html_url for Enterprise remotes
+			return ref;
+		}
+		try {
+			const uri = await toOpenIssueWebviewUri({ owner: ref.owner, repo: ref.repo, issueNumber: ref.number });
+			return { ...ref, url: uri.toString() };
+		} catch (e) {
+			Logger.debug(`Failed to resolve issue reference link for #${ref.number} - ${formatError(e)}`, IssueOverviewPanel.ID);
+			return ref;
+		}
+	}
+
+	private async resolveSubIssueLinks(subIssues: SubIssueReference[], isEnterprise: boolean): Promise<SubIssueReference[]> {
+		return Promise.all(subIssues.map(s => this.resolveIssueReferenceLink(s, isEnterprise)));
+	}
+
+	/**
+	 * The sub-issue total from the issue query lets us skip the REST request for the common issue without sub-issues.
+	 * Once the repository is known to use the limited schema (Enterprise, or after the undefined-field fallback),
+	 * the total is never selected, so sub-issues are listed in parallel with the issue query, as before.
+	 * Before that is known (`areQueriesLimited` is only set by `ensure()`), the first load waits for the issue and,
+	 * finding no total, still lists sub-issues: correct, just not parallel.
+	 * `getSubIssues()` catches all of its own errors and never rejects, so starting it eagerly cannot leave
+	 * an unhandled rejection if the issue query fails.
+	 */
+	private async fetchSubIssues(issueModel: TItem, issuePromise: Promise<IssueModel | undefined>): Promise<SubIssueReference[]> {
+		if (issueModel.githubRepository.areQueriesLimited) {
+			return issueModel.getSubIssues();
+		}
+		const issue = await issuePromise;
+		if (!issue || issue.item.subIssuesTotal === 0) {
+			return [];
+		}
+		return issue.getSubIssues();
+	}
+
+	/**
+	 * Limited-schema repositories don't select `Issue.parent`, so the parent is loaded through REST and cached on the model.
+	 * On GitHub.com the GraphQL parent is used, and REST is only needed when the repository turns out to be limited.
+	 */
+	private async fetchParentIssue(issueModel: TItem, issuePromise: Promise<IssueModel | undefined>): Promise<SubIssueReference | undefined> {
+		if (issueModel.githubRepository.areQueriesLimited) {
+			return issueModel.getParentIssue();
+		}
+		const issue = await issuePromise;
+		if (!issue) {
+			return undefined;
+		}
+		if (issue.item.parentIssue || !issue.githubRepository.areQueriesLimited) {
+			return issue.item.parentIssue;
+		}
+		return issue.getParentIssue();
 	}
 
 	protected registerPrListeners() {
@@ -583,6 +663,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				return this.editTitle(message);
 			case 'pr.refresh':
 				try {
+					this._item.clearParentIssueCache();
 					await this.refreshPanel();
 				} finally {
 					await this._replyMessage(message, {});
@@ -896,6 +977,10 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		return item.getIssueTimelineEvents();
 	}
 
+	// Bumped by every updateItem() call, so that only the newest call reports its error.
+	private _updateItemSequence = 0;
+	// The newest updateItem() call that has committed its item. An older call that finishes later must not publish.
+	private _committedUpdateSequence = 0;
 	private _timelineFetchSequence = 0;
 	private _freshestTimeline: { item: IssueModel; sequence: number; events: TimelineEvent[] } | undefined;
 

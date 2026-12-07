@@ -18,6 +18,7 @@ import { getMergeReadiness, MergeReadiness, StatusChecksSection } from '../compo
 import Sidebar, { CollapsibleSidebar, SidebarPreview } from '../components/sidebar';
 import { StackRecommendationBanner } from '../components/stackRecommendation';
 import { StickyHeader, useStickyHeader } from '../components/stickyHeader';
+import { ParentIssue, SubIssues } from '../components/subIssues';
 import { Timeline } from '../components/timeline';
 
 const useMediaQuery = (query: string) => {
@@ -259,9 +260,11 @@ export const OverviewPreview = (preview: OverviewItemPreview | PullRequest) => {
 
 const Main = ({ pr, showStatusChecks }: { pr: PullRequest; showStatusChecks: boolean }) => (
 	<div id="main">
+		{pr.isIssue && pr.parentIssue ? <ParentIssue parentIssue={pr.parentIssue} owner={pr.owner} repo={pr.repo} /> : null}
 		<div id="description">
 			<CommentView isPRDescription comment={pr} />
 		</div>
+		{pr.isIssue && pr.subIssues?.length ? <SubIssues subIssues={pr.subIssues} owner={pr.owner} repo={pr.repo} /> : null}
 		<Timeline events={pr.events} isIssue={pr.isIssue} />
 		{showStatusChecks ? <StatusChecksSection pr={pr} isSimple={false} /> : null}
 		<AddComment {...pr} />

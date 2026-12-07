@@ -37,6 +37,7 @@ import {
 	reviewerId,
 	reviewerLabel,
 	ReviewState,
+	SubIssueReference,
 	toAccountType,
 	User,
 } from './interface';
@@ -1156,7 +1157,9 @@ export async function parseGraphQLIssue(issue: GraphQL.Issue, githubRepository: 
 		reactionCount: issue.reactions.totalCount,
 		reactions: parseGraphQLReaction(issue.reactionGroups),
 		commentCount: issue.comments.totalCount,
-		issueType: issue.issueType?.name
+		issueType: issue.issueType?.name,
+		parentIssue: parseGraphQLParentIssue(issue.parent),
+		subIssuesTotal: issue.subIssuesSummary?.total,
 	};
 }
 
@@ -1202,6 +1205,43 @@ function parseClosingIssuesReferences(
 		state: issue.state === 'OPEN' ? GithubItemStateEnum.Open : GithubItemStateEnum.Closed,
 		url: issue.url,
 	}));
+}
+
+function parseGraphQLParentIssue(parent: GraphQL.Issue['parent']): SubIssueReference | undefined {
+	if (!parent) {
+		return undefined;
+	}
+	return {
+		id: parent.databaseId,
+		number: parent.number,
+		title: parent.title,
+		state: parent.state === 'OPEN' ? GithubItemStateEnum.Open : GithubItemStateEnum.Closed,
+		url: parent.url,
+		owner: parent.repository.owner.login,
+		repo: parent.repository.name,
+		// The `parent` selection does not fetch assignees: the parent indicator (ParentIssue in
+		// webviews/components/subIssues.tsx) only shows the number, title and link. Assignees are
+		// rendered only for sub-issues, which come from the REST API with their assignees.
+		assignees: [],
+	};
+}
+
+export function convertRESTSubIssue(issue: OctokitCommon.IssuesListSubIssuesResponseData[number], githubRepository: GitHubRepository): SubIssueReference {
+	const segments = new URL(issue.repository_url).pathname.split('/').filter(Boolean);
+	if (segments.length < 2) {
+		throw new Error(`Unexpected repository_url "${issue.repository_url}" for sub-issue #${issue.number}`);
+	}
+	const [owner, repo] = segments.slice(-2);
+	return {
+		id: issue.id,
+		number: issue.number,
+		title: issue.title,
+		state: issue.state === 'open' ? GithubItemStateEnum.Open : GithubItemStateEnum.Closed,
+		url: issue.html_url,
+		owner,
+		repo,
+		assignees: (issue.assignees ?? []).map(assignee => convertRESTUserToAccount(assignee, githubRepository)),
+	};
 }
 
 /**
