@@ -44,14 +44,14 @@ export class CreatePullRequestDataModel extends Disposable {
 	private _gitHubcontentProvider: GitHubContentProvider;
 	private _gitcontentProvider: GitContentProvider;
 
-	constructor(private readonly folderRepositoryManager: FolderRepositoryManager, baseOwner: string, baseBranch: string, compareOwner: string, compareBranch: string, public readonly repositoryName: string, baseRepositoryName: string = repositoryName) {
+	constructor(private readonly folderRepositoryManager: FolderRepositoryManager, baseOwner: string, baseBranch: string, compareOwner: string, compareBranch: string, public readonly compareRepositoryName: string, baseRepositoryName: string = compareRepositoryName) {
 		super();
 		this._baseOwner = baseOwner;
 		this._baseRepositoryName = baseRepositoryName;
 		this._baseBranch = baseBranch;
 		this._compareBranch = compareBranch;
 		this._gitcontentProvider = new GitContentProvider(this.folderRepositoryManager);
-		this._compareGitHubRepository = this.folderRepositoryManager.gitHubRepositories.find(githubRepo => githubRepo.remote.owner === compareOwner && githubRepo.remote.repositoryName === repositoryName);
+		this._compareGitHubRepository = this.folderRepositoryManager.gitHubRepositories.find(githubRepo => githubRepo.remote.owner === compareOwner && githubRepo.remote.repositoryName === compareRepositoryName);
 		this._gitHubcontentProvider = new GitHubContentProvider(this.folderRepositoryManager.gitHubRepositories);
 		this._constructed = new Promise<void>(resolve => this.setCompareBranch(compareBranch).then(resolve));
 		this.compareOwner = compareOwner;
@@ -81,7 +81,7 @@ export class CreatePullRequestDataModel extends Disposable {
 	}
 
 	/**
-	 * The name of the base repository. This can be different from `repositoryName`
+	 * The name of the base repository. This can be different from `compareRepositoryName`
 	 * when the compare repository is a fork with a different name.
 	 */
 	public get baseRepositoryName(): string {

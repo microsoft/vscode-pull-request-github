@@ -704,7 +704,7 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			let compareRemote: RemoteInfo | undefined;
 			let compareBranch: string | undefined;
 			if (e.compareOwner) {
-				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0)?.remote;
+				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.compareRepositoryName) === 0)?.remote;
 				compareRemote = gitHubRemote ? serializeRemoteInfo(gitHubRemote) : undefined;
 				compareBranch = this.model.compareBranch;
 			}
@@ -725,7 +725,7 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				stackCandidate: await this.getStackCandidateForView(
 					{ owner: this.model.baseOwner, repositoryName: this.model.baseRepositoryName },
 					this.model.baseBranch,
-					{ owner: this.model.compareOwner, repositoryName: this.model.repositoryName },
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName },
 					this.model.compareBranch
 				),
 			};
@@ -775,7 +775,7 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				this.getStackCandidateForView(
 					{ owner: baseOwner, repositoryName: baseRepositoryName },
 					baseBranch,
-					{ owner: compareOwner, repositoryName: this.model.repositoryName },
+					{ owner: compareOwner, repositoryName: this.model.compareRepositoryName },
 					compareBranch.name
 				),
 			]);
@@ -1092,7 +1092,7 @@ Don't forget to commit your template file to the repository so that it can be us
 
 	protected async detectBaseMetadata(defaultCompareBranch: Branch): Promise<BaseBranchMetadata | undefined> {
 		const owner = this.model.compareOwner;
-		const repositoryName = this.model.repositoryName;
+		const repositoryName = this.model.compareRepositoryName;
 		const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'repositoryDefault' | 'createdFromBranch' | 'auto'>(CREATE_BASE_BRANCH);
 		if (!defaultCompareBranch.name || settingValue === 'repositoryDefault') {
 			return undefined;
@@ -1249,7 +1249,7 @@ Don't forget to commit your template file to the repository so that it can be us
 				allowAutoMerge: mergeConfiguration?.viewerCanAutoMerge ?? false,
 				baseHasMergeQueue: !!mergeQueueMethodForBranch,
 				stackCandidate: await this.getStackCandidateForView(result.remote, result.branch,
-					{ owner: this.model.compareOwner, repositoryName: this.model.repositoryName }, this.model.compareBranch),
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName }, this.model.compareBranch),
 				warning,
 				mergeMethodsAvailability: mergeConfiguration?.mergeMethodsAvailability ?? { merge: true, squash: true, rebase: true },
 				autoMergeDefault,
@@ -1707,7 +1707,7 @@ Don't forget to commit your template file to the repository so that it can be us
 								compareRepositoryName = pushResult.headRemote.repositoryName;
 								// Also select it in the view, so that retrying after a failed create doesn't use the
 								// original repository, which also has this branch, as the head.
-								if (compareIgnoreCase(compareRepositoryName, this.model.repositoryName) === 0) {
+								if (compareIgnoreCase(compareRepositoryName, this.model.compareRepositoryName) === 0) {
 									this.model.compareOwner = compareOwner;
 									// The model change only reaches the view after looking up existing and stacked pull requests,
 									// which a retry could beat.

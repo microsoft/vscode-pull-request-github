@@ -1208,7 +1208,10 @@ describe('Create pull request stack from a fork with a different name', function
 
 	function assertStackCheckedIn(owner: string, repositoryName: string) {
 		assert(showWarningMessage.notCalled, showWarningMessage.firstCall?.args[0]);
-		assert(findRepository.alwaysCalledWithExactly(owner, repositoryName), JSON.stringify(findRepository.args));
+		assert(findRepository.calledWithExactly(owner, repositoryName), JSON.stringify(findRepository.args));
+		// Combining the owner of one repository with the name of the other looks up a repository that doesn't exist.
+		const existing = [baseRepository, forkRepository].map(repo => `${repo.remote.owner}/${repo.remote.repositoryName}`);
+		assert.deepStrictEqual(findRepository.args.map(([lookupOwner, lookupName]) => `${lookupOwner}/${lookupName}`).filter(name => !existing.includes(name)), []);
 	}
 
 	function stubRepositoryDetails(repo: MockGitHubRepository) {
