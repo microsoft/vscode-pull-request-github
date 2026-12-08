@@ -43,7 +43,7 @@
 		"treeItemMarkdownLabel",
 		"treeViewMarkdownMessage"
 	],
-	"version": "0.184.0",
+	"version": "0.186.0",
 	"publisher": "GitHub",
 	"engines": {
 		"node": ">=20",
