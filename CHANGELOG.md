@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.186.0
+
+### Changes
+
+- Projects can now be viewed and edited on GitHub Enterprise Server pull requests and issues. The minimum supported GitHub Enterprise Server version is now 3.15.
+- Opening a GitHub pull request or issue link to the side (for example with Alt+click or Alt+Enter in Quick Open) now opens or reveals the overview beside the active editor.
+- Dismissed reviews in the pull request overview timeline now show their state before dismissal (such as "previously approved" or "previously requested changes").
+- The merge section of the pull request overview uses warning icons when merging is only waiting for approvals or required checks, reserving error icons for failed checks or requested changes.
+
+### Fixes
+
+- GitHub Issues and Pull Requests attachment pickers in the Agents window intermittently show only "Go back". https://github.com/microsoft/vscode-pull-request-github/issues/9259
+- Repeated stack eligibility warning when creating pull requests from a fork with a different name. https://github.com/microsoft/vscode-pull-request-github/issues/9099
+- Notifications can use the wrong account when signed in to both GitHub.com and GitHub Enterprise. https://github.com/microsoft/vscode-pull-request-github/pull/9258
+- Bottom corners are clipped on empty review headers, pending review forms, and collapsed review threads in the pull request overview. https://github.com/microsoft/vscode-pull-request-github/pull/9249
+
 ## 0.184.0
 
 ### Changes
