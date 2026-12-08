@@ -118,6 +118,11 @@ export interface PullRequest extends Issue {
 	base: string;
 	isRemoteHeadDeleted?: boolean;
 	isLocalHeadDeleted?: boolean;
+	/**
+	 * Whether the head branch is in a different repository than the base branch, such as a fork. GitHub's API can only
+	 * approve the workflow runs of pull requests from forks.
+	 */
+	isCrossRepository?: boolean;
 	head: string;
 	/** The head branch with its owner and repository (`owner/repo:branch`), used in the default merge commit title. */
 	qualifiedHead: string;

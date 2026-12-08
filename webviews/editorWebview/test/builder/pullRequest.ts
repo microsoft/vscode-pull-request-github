@@ -28,6 +28,7 @@ export const PullRequestBuilder = createBuilderClass<PullRequest>()({
 	base: { default: 'main' },
 	isRemoteHeadDeleted: { default: false },
 	isLocalHeadDeleted: { default: false },
+	isCrossRepository: { default: false },
 	head: { default: 'my-fork:my-branch' },
 	qualifiedHead: { default: 'my-fork/name:my-branch' },
 	stack: { default: undefined },

@@ -229,7 +229,7 @@ const StatusChecks = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) 
 };
 
 const WorkflowsAwaitingApproval = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) => {
-	const { approveWorkflowRuns } = useContext(PullRequestContext);
+	const { approveWorkflowRuns, openOnGitHub } = useContext(PullRequestContext);
 	const [isBusy, run] = useBusyAction();
 	const workflowRunIds = pr.status?.workflowRunIdsAwaitingApproval;
 	if (pr.state !== GithubItemStateEnum.Open || !workflowRunIds?.length) {
@@ -239,9 +239,13 @@ const WorkflowsAwaitingApproval = ({ pr, isSimple }: { pr: PullRequest; isSimple
 	const approve = () => run(() => approveWorkflowRuns(workflowRunIds));
 	const isPlural = workflowRunIds.length > 1;
 	const heading = `${pluralize(workflowRunIds.length, 'workflow')} awaiting approval`;
-	const approveButton = pr.hasWritePermission
-		? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button>
-		: undefined;
+	let approveButton: JSX.Element | undefined;
+	if (pr.hasWritePermission) {
+		// GitHub's API can't approve the workflow runs of a pull request from the same repository, such as one from Copilot.
+		approveButton = pr.isCrossRepository
+			? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button>
+			: <button className="secondary" onClick={() => void openOnGitHub()}>Approve on GitHub</button>;
+	}
 	if (isSimple) {
 		return (
 			<div className="status-section">
