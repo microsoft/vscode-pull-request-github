@@ -1015,7 +1015,29 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	}
 
 	private async changeProjects(message: IRequestMessage<void>): Promise<void> {
-		return getProjectFromQuickPick(this._folderRepositoryManager, this._item.githubRepository, this._item.item.projectItems?.map(item => item.project), (project) => this.updateProjects(project, message));
+		const repository = this._item.githubRepository;
+		try {
+			if (!(await repository.canGetProjectsNow())) {
+				await repository.ensureAdditionalScopes();
+				if (!(await repository.canGetProjectsNow())) {
+					return this._replyMessage(message, { projectItems: this._item.item.projectItems });
+				}
+				const refreshed = await this.resolveModel(this._identity);
+				if (!refreshed) {
+					throw new Error(vscode.l10n.t('Unable to load current project associations.'));
+				}
+				this._item = refreshed;
+			}
+			const projects = await getProjectFromQuickPick(this._folderRepositoryManager, this._item.githubRepository, this._item.item.projectItems?.map(item => item.project));
+			if (!projects) {
+				return this._replyMessage(message, { projectItems: this._item.item.projectItems });
+			}
+			return await this.updateProjects(projects, message);
+		} catch (error) {
+			const errorMessage = vscode.l10n.t('Unable to load or update projects: {0}', formatError(error));
+			vscode.window.showErrorMessage(errorMessage);
+			return this._throwError(message, errorMessage);
+		}
 	}
 
 	private async updateProjects(projects: IProject[] | undefined, message: IRequestMessage<void>) {

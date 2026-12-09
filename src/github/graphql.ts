@@ -141,7 +141,9 @@ export interface HeadRefRestoredEvent extends ActorTimelineEvent {
 
 export interface ReviewDismissedEvent extends ActorTimelineEvent {
 	dismissalMessage: string | null;
+	previousReviewState: Exclude<Review['state'], 'DISMISSED'>;
 	review: {
+		id: string;
 		author: Actor | Account | null;
 	} | null;
 }
@@ -343,11 +345,11 @@ export interface MergeQueueEntry {
 export interface Review {
 	__typename: string;
 	id: string;
-	databaseId: number;
+	databaseId: number | null;
 	authorAssociation: string;
 	url: string;
 	author: Actor | Account;
-	state: 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING';
+	state: 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'DISMISSED';
 	body: string;
 	bodyHTML?: string;
 	submittedAt: string;

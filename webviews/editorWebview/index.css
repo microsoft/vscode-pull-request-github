@@ -115,11 +115,11 @@ html {
 	fill: var(--vscode-issues-open);
 }
 
-.overview-tab-badge.checks-failed {
+.overview-tab-badge:is(.checks-failed, .changes-requested) {
 	color: var(--vscode-errorForeground);
 }
 
-.overview-tab-badge.checks-failed svg path {
+.overview-tab-badge:is(.checks-failed, .changes-requested) svg path {
 	fill: var(--vscode-errorForeground);
 }
 
@@ -441,6 +441,10 @@ body .comment-container.review {
 	position: relative;
 }
 
+body .comment-container.review-comment>.review-comment-container {
+	border-radius: inherit;
+}
+
 body #main .comment-container>.review-comment-container>.review-comment-header:not(:nth-last-child(2)),
 #description .review-comment-header {
 	border-bottom: 1px solid var(--vscode-editorHoverWidget-border);
@@ -465,6 +469,11 @@ body .comment-container .review-comment-header {
 .review-comment-header.no-details {
 	border-bottom-left-radius: 0px;
 	border-bottom-right-radius: 0px;
+}
+
+body .comment-container.review-comment .review-comment-header.empty-review {
+	border-bottom-left-radius: inherit;
+	border-bottom-right-radius: inherit;
 }
 
 .description-header {
@@ -638,7 +647,7 @@ button.input-box {
 }
 
 /* The state is marked by a thin line along the edge, clear of the section's rounded corner. */
-#status-checks .merge-summary:is(.ready, .blocked, .draft)::before {
+#status-checks .merge-summary:is(.ready, .checks-failed, .changes-requested, .blocked, .draft)::before {
 	content: '';
 	position: absolute;
 	top: 8px;
@@ -651,8 +660,12 @@ button.input-box {
 	background-color: var(--vscode-issues-open);
 }
 
-#status-checks .merge-summary.blocked::before {
+#status-checks .merge-summary:is(.checks-failed, .changes-requested)::before {
 	background-color: var(--vscode-errorForeground);
+}
+
+#status-checks .merge-summary.blocked::before {
+	background-color: var(--vscode-list-warningForeground);
 }
 
 #status-checks .merge-summary.draft::before {
@@ -834,6 +847,11 @@ body .diff .diffPath {
 #merge-comment-form {
 	padding: 16px;
 	background-color: var(--vscode-panel-background);
+}
+
+body .comment-container.review-comment>.review-comment-container>form:last-child {
+	border-bottom-left-radius: inherit;
+	border-bottom-right-radius: inherit;
 }
 
 body .comment-container .comment-body,
@@ -1975,10 +1993,10 @@ h3 {
 	font-weight: normal;
 }
 
-/* Markdown headings, lists, and inline code follow github.com's markdown styles. The headers of comments in a review are in their review's comment body. */
+/* Markdown headings, lists, and inline code follow github.com's markdown styles. The headers of comments in a review are in their review's comment body; :where keeps excluding them from raising specificity above the .markdown-body edge margin resets. */
 .comment-body h1,
 .comment-body h2,
-.comment-body h3:not(.review-comment-header),
+.comment-body h3:where(:not(.review-comment-header)),
 .comment-body h4,
 .comment-body h5,
 .comment-body h6 {
@@ -2004,7 +2022,7 @@ h3 {
 	font-size: 1.5em;
 }
 
-.comment-body h3:not(.review-comment-header) {
+.comment-body h3:where(:not(.review-comment-header)) {
 	font-size: 1.25em;
 }
 
@@ -2236,6 +2254,11 @@ code {
 	background: var(--vscode-panel-background);
 	border-top-left-radius: 6px;
 	border-top-right-radius: 6px;
+}
+
+body .comment-container.review-comment .review-comment-body>.diff-container>.resolved-container:only-child {
+	border-bottom-left-radius: inherit;
+	border-bottom-right-radius: inherit;
 }
 
 .resolved-container .diffPath:hover {

@@ -113,6 +113,14 @@ export const PULL_REQUEST_PAGE_SIZE = 20;
 
 const GRAPHQL_COMPONENT_ID = 'GraphQL';
 
+// The GraphQL loader adds a document for each named operation.
+const projectQueries = extraSchema.default as DocumentNode & {
+	GetRepoProjects: DocumentNode;
+	GetOrgProjects: DocumentNode;
+	AddPullRequestToProject: DocumentNode;
+	RemovePullRequestFromProject: DocumentNode;
+};
+
 export interface ItemsData<T> {
 	items: T[];
 	hasMorePages: boolean;
@@ -450,6 +458,28 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
+	private projectVariables(document: DocumentNode, variables: OperationVariables | undefined): OperationVariables | undefined {
+		const operation = document.definitions.find(definition => definition.kind === 'OperationDefinition');
+		if (operation?.variableDefinitions?.some(variable => variable.variable.name.value === 'includeProjects')) {
+			return { ...variables, includeProjects: this._credentialStore.areScopesExtra(this.remote.authProviderId) };
+		}
+		return variables;
+	}
+
+	private useLimitedSchema(): void {
+		this._areQueriesLimited = true;
+		const schema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+		this._queriesSchema = this._credentialStore.areScopesExtra(this.remote.authProviderId)
+			? {
+				...schema,
+				GetRepoProjects: projectQueries.GetRepoProjects,
+				GetOrgProjects: projectQueries.GetOrgProjects,
+				AddPullRequestToProject: projectQueries.AddPullRequestToProject,
+				RemovePullRequestFromProject: projectQueries.RemovePullRequestFromProject,
+			}
+			: schema;
+	}
+
 	query = async <T>(query: QueryOptions, ignoreSamlErrors: boolean = false, legacyFallback?: { query: DocumentNode, variables: OperationVariables }, allowLimitedFallback: boolean = true): Promise<ApolloQueryResult<T>> => {
 		const gql = this.authMatchesServer && this.hub && this.hub.graphql;
 		if (!gql) {
@@ -464,6 +494,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		query.variables = this.projectVariables(query.query, query.variables);
 		let rsp;
 		try {
 			rsp = await gql.query<T>(query);
@@ -480,9 +511,9 @@ export class GitHubRepository extends Disposable {
 			if (allowLimitedFallback && gqlErrors && gqlErrors.length && (gqlErrors.some(error => error.extensions?.code === 'undefinedField')) && !this._areQueriesLimited) {
 				// We're running against a GitHub server that doesn't support the query we're trying to run.
 				// Switch to the limited schema and try again.
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 				query.query = this.schema[(query.query.definitions[0] as { name: { value: string } }).name.value];
+				query.variables = this.projectVariables(query.query, query.variables);
 				rsp = await gql.query<T>(query);
 			} else if (ignoreSamlErrors && isSamlError(e)) {
 				// Some queries just result in SAML errors.
@@ -509,6 +540,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		mutation.variables = this.projectVariables(mutation.mutation, mutation.variables);
 		let rsp: FetchResult<T>;
 		try {
 			rsp = await gql.mutate<T>(mutation);
@@ -624,8 +656,7 @@ export class GitHubRepository extends Disposable {
 		// A session event may have already refreshed the hub before ensure().
 		if (this._hub) {
 			if (this._areQueriesLimited || this._credentialStore.areScopesOld(this.remote.authProviderId) || (this.remote.authProviderId === AuthProvider.githubEnterprise)) {
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 			} else {
 				if (this._credentialStore.areScopesExtra(this.remote.authProviderId)) {
 					this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, extraSchema.default);

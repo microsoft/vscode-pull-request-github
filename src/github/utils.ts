@@ -1352,12 +1352,26 @@ function autoMergeMethod(typename: string): MergeMethod | undefined {
 	}
 }
 
+function isReviewStateBeforeDismissal(state: Common.ReviewStateValue): state is Common.ReviewStateBeforeDismissal {
+	return state === 'APPROVED' || state === 'CHANGES_REQUESTED' || state === 'COMMENTED';
+}
+
 export async function parseCombinedTimelineEvents(
 	events: (GraphQL.TimelineItem | null)[],
 	restEvents: Common.TimelineEvent[],
 	githubRepository: GitHubRepository,
 ): Promise<Common.TimelineEvent[]> {
 	const normalizedEvents: Common.TimelineEvent[] = [];
+	const statesBeforeDismissal = new Map<string, Common.ReviewStateBeforeDismissal>();
+	for (const event of events) {
+		if (event?.__typename === 'ReviewDismissedEvent') {
+			const { review, previousReviewState } = event as GraphQL.ReviewDismissedEvent;
+			if (review && isReviewStateBeforeDismissal(previousReviewState)) {
+				statesBeforeDismissal.set(review.id, previousReviewState);
+			}
+		}
+	}
+
 	let restEventIndex = -1;
 	let restEventTime: number | undefined;
 	const incrementRestEvent = () => {
@@ -1407,6 +1421,7 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.Reviewed:
 				const reviewEvent = event as GraphQL.Review;
+				const stateBeforeDismissal = reviewEvent.state === 'DISMISSED' ? statesBeforeDismissal.get(reviewEvent.id) : undefined;
 				addTimelineEvent({
 					event: type,
 					comments: [],
@@ -1417,6 +1432,7 @@ export async function parseCombinedTimelineEvents(
 					user: parseAccount(reviewEvent.author, githubRepository),
 					authorAssociation: reviewEvent.authorAssociation,
 					state: reviewEvent.state,
+					...(stateBeforeDismissal !== undefined ? { stateBeforeDismissal } : {}),
 					id: reviewEvent.databaseId,
 					reactions: parseGraphQLReaction(reviewEvent.reactionGroups),
 				});
@@ -1692,6 +1708,7 @@ export async function parseCombinedTimelineEvents(
 		normalizedEvents.push(restEvents[restEventIndex]);
 		incrementRestEvent();
 	}
+
 	return normalizedEvents;
 }
 

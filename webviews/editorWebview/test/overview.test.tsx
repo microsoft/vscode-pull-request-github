@@ -63,6 +63,43 @@ describe('Overview', function () {
 		assert.strictEqual(sidebar.nextElementSibling, out.container.querySelector('#main'));
 	});
 
+	[false, true].forEach(isIssue => {
+		it(`shows and edits projects on an Enterprise ${isIssue ? 'issue' : 'pull request'}`, async function () {
+			const project = { id: 'item-1', project: { id: 'project-1', title: 'Enterprise roadmap' } };
+			const pr = new PullRequestBuilder().isEnterprise(true).isIssue(isIssue).projectItems([project]).build();
+			const context = new PRContext(pr);
+			const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [project] });
+			const removeProject = sinon.stub(context, 'removeProject').resolves();
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+
+			assert(out.container.querySelector('#project')?.textContent?.includes(project.project.title));
+			fireEvent.click(out.getByTitle('Add Project'));
+			await wait(() => assert(changeProjects.calledOnce));
+			fireEvent.click(out.getByTitle('Remove from project'));
+			await wait(() => assert(removeProject.calledOnce));
+			assert.strictEqual(removeProject.firstCall.args[0].id, project.id);
+			assert.deepStrictEqual(removeProject.firstCall.args[0].project, project.project);
+		});
+	});
+
+	it('offers additional project permissions for Enterprise', async function () {
+		const pr = new PullRequestBuilder().isEnterprise(true).projectItems(undefined).build();
+		const context = new PRContext(pr);
+		const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [] });
+		const out = render(
+			<PullRequestContext.Provider value={context}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+
+		fireEvent.click(out.getByText('Sign in with more permissions to see projects'));
+		await wait(() => assert(changeProjects.calledOnce));
+	});
+
 	it('opens PR number links on GitHub', function () {
 		const pr = new PullRequestBuilder().build();
 		const context = new PRContext(pr);
@@ -235,15 +272,17 @@ describe('Overview', function () {
 			url: undefined, avatarUrl: undefined, isRequired: false, isCheckRun: true, databaseId: undefined,
 		};
 
-		function renderAwaitingApproval(workflowRunIds: number[], hasWritePermission: boolean) {
+		function renderAwaitingApproval(workflowRunIds: number[], hasWritePermission: boolean, isCrossRepository = true) {
 			const pr = new PullRequestBuilder()
 				.hasWritePermission(hasWritePermission)
+				.isCrossRepository(isCrossRepository)
 				.status(checks => checks.state(CheckState.Pending).statuses([waiting]).workflowRunIdsAwaitingApproval(workflowRunIds))
 				.build();
 			const context = new PRContext(pr);
 			const approveWorkflowRuns = sinon.stub(context, 'approveWorkflowRuns').resolves();
+			const openOnGitHub = sinon.stub(context, 'openOnGitHub').resolves();
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
-			return { out, approveWorkflowRuns };
+			return { out, approveWorkflowRuns, openOnGitHub };
 		}
 
 		it('offers maintainers to approve them above the checks', async function () {
@@ -254,6 +293,16 @@ describe('Overview', function () {
 			fireEvent.click(out.getByText('Approve Workflows'));
 
 			await wait(() => assert(approveWorkflowRuns.calledOnceWithExactly([11, 12])));
+		});
+
+		it('sends maintainers to GitHub to approve them for a pull request from the same repository', function () {
+			const { out, approveWorkflowRuns, openOnGitHub } = renderAwaitingApproval([11], true, false);
+
+			assert.strictEqual(out.queryByText('Approve Workflows'), null);
+			fireEvent.click(out.getByText('Approve on GitHub'));
+
+			assert(openOnGitHub.calledOnce);
+			assert(approveWorkflowRuns.notCalled);
 		});
 
 		it('only explains them to users who cannot approve them', function () {
@@ -1823,6 +1872,11 @@ describe('Overview', function () {
 					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Ready to merge'],
 				['blocked with a failed check', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
 					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Cannot be merged, checks failed'],
+				['blocked by requested changes', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Pending, approvals: [], requestedChanges: ['reviewer'] }).build(),
+					'Cannot be merged, changes requested'],
+				['waiting for an approval', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Failure, approvals: [], requestedChanges: [] }).build(), 'Cannot be merged yet'],
 				['conflicting', tabbedPullRequest().mergeable(PullRequestMergeability.Conflict).build(), 'Cannot be merged yet'],
 				['draft that can otherwise be merged', tabbedPullRequest().isDraft(true).build(), undefined],
 				['draft in a stack that can otherwise be merged', tabbedPullRequest().isDraft(true).number(794).stack({
