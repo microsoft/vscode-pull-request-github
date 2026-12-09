@@ -537,11 +537,13 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	protected override continueOnGitHub() {
-		const isCrossRepository: boolean =
-			!!this._item.base &&
-			!!this._item.head &&
-			!this._item.base.repositoryCloneUrl.equals(this._item.head.repositoryCloneUrl);
-		return super.continueOnGitHub() && isCrossRepository;
+		return super.continueOnGitHub() && this.isCrossRepository();
+	}
+
+	private isCrossRepository(pullRequest: PullRequestModel = this._item): boolean {
+		return !!pullRequest.base &&
+			!!pullRequest.head &&
+			!pullRequest.base.repositoryCloneUrl.equals(pullRequest.head.repositoryCloneUrl);
 	}
 
 	protected override updateItem(pullRequestModel: PullRequestModel): Promise<void> {
@@ -669,6 +671,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				isRemoteBaseDeleted: pullRequest.isRemoteBaseDeleted,
 				isRemoteHeadDeleted: pullRequest.isRemoteHeadDeleted,
 				isLocalHeadDeleted: false,
+				isCrossRepository: this.isCrossRepository(pullRequest),
 				...this.getBranchLabels(pullRequest),
 				qualifiedHead: pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.remote.repositoryName}:${pullRequest.head.ref}` : '',
 				repositoryDefaultBranch: defaultBranch,

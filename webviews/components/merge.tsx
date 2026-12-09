@@ -120,6 +120,21 @@ function countChecks(statuses: PullRequestCheckStatus[]): CheckCounts {
 	return counts;
 }
 
+/** Only required checks keep the pull request from being merged. The others are still shown with the checks. */
+function countRequiredChecks(pr: PullRequest): CheckCounts {
+	return countChecks((pr.status?.statuses ?? []).filter(status => status.isRequired));
+}
+
+/**
+ * Whether merging only waits for required checks to finish or for approvals, with no failed required check and no
+ * requested changes. GitHub reports such a pull request as not meeting the branch protection rules too.
+ */
+function isWaitingForRequirements(pr: PullRequest): boolean {
+	const requiredChecks = countRequiredChecks(pr);
+	const review = pr.reviewRequirement?.state;
+	return !requiredChecks.failure && review !== CheckState.Pending && (!!requiredChecks.pending || review === CheckState.Failure);
+}
+
 function getChecksStatus(statuses: PullRequestCheckStatus[]): { state: StatusState; heading: string } {
 	const counts = countChecks(statuses);
 	if (counts.failure) {
@@ -214,7 +229,7 @@ const StatusChecks = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) 
 };
 
 const WorkflowsAwaitingApproval = ({ pr, isSimple }: { pr: PullRequest; isSimple: boolean }) => {
-	const { approveWorkflowRuns } = useContext(PullRequestContext);
+	const { approveWorkflowRuns, openOnGitHub } = useContext(PullRequestContext);
 	const [isBusy, run] = useBusyAction();
 	const workflowRunIds = pr.status?.workflowRunIdsAwaitingApproval;
 	if (pr.state !== GithubItemStateEnum.Open || !workflowRunIds?.length) {
@@ -224,9 +239,13 @@ const WorkflowsAwaitingApproval = ({ pr, isSimple }: { pr: PullRequest; isSimple
 	const approve = () => run(() => approveWorkflowRuns(workflowRunIds));
 	const isPlural = workflowRunIds.length > 1;
 	const heading = `${pluralize(workflowRunIds.length, 'workflow')} awaiting approval`;
-	const approveButton = pr.hasWritePermission
-		? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button>
-		: undefined;
+	let approveButton: JSX.Element | undefined;
+	if (pr.hasWritePermission) {
+		// GitHub's API can't approve the workflow runs of a pull request from the same repository, such as one from Copilot.
+		approveButton = pr.isCrossRepository
+			? <button className="secondary" onClick={approve} disabled={isBusy}>{isBusy ? 'Approving...' : 'Approve Workflows'}</button>
+			: <button className="secondary" onClick={() => void openOnGitHub()}>Approve on GitHub</button>;
+	}
 	if (isSimple) {
 		return (
 			<div className="status-section">
@@ -255,7 +274,7 @@ function getReviewStatus(requirement: PullRequestReviewRequirement): { state: St
 	switch (requirement.state) {
 		case CheckState.Failure:
 			return {
-				state: 'failure',
+				state: 'warning',
 				heading: 'Review required',
 				detail: `Needs approval from at least ${pluralize(requirement.count, 'reviewer')} with write access.`,
 			};
@@ -371,7 +390,7 @@ function getBranchStatus(pr: PullRequest): BranchStatusInfo {
 			};
 		case PullRequestMergeability.NotMergeable:
 			return {
-				state: 'failure',
+				state: isWaitingForRequirements(pr) ? 'warning' : 'failure',
 				heading: 'Branch protection rules not met',
 				detail: <>The rules for {base} must be met before merging.{canMergeCommit ? <> This branch is also behind {base}.</> : null}</>,
 				mergeCommitAction: canMergeCommit ? 'Update with Merge Commit' : undefined,
@@ -464,7 +483,8 @@ const SimpleMergeStatusAndActions = ({ pr, stackActions }: { pr: PullRequest; st
 	);
 };
 
-type MergeSummaryKind = 'ready' | 'blocked' | 'draft' | 'checking';
+/** Like the badge of the overview's tab, merging that is blocked is only shown as failed once a check failed or changes were requested. */
+type MergeSummaryKind = 'ready' | 'checks-failed' | 'changes-requested' | 'blocked' | 'draft' | 'checking';
 
 /** What keeps an open pull request that is not a draft from being merged, from most to least likely to need the user. */
 function getBlockingReasons(pr: PullRequest): string[] {
@@ -474,8 +494,7 @@ function getBlockingReasons(pr: PullRequest): string[] {
 	} else if (pr.reviewRequirement?.state === CheckState.Pending) {
 		reasons.push('Changes requested');
 	}
-	// Only required checks keep the pull request from being merged. The others are still shown with the checks.
-	const requiredChecks = countChecks((pr.status?.statuses ?? []).filter(status => status.isRequired));
+	const requiredChecks = countRequiredChecks(pr);
 	// A workflow that is waiting for approval only blocks merging through the required checks that it hasn't reported yet.
 	if (pr.status?.workflowRunIdsAwaitingApproval?.length && requiredChecks.pending) {
 		reasons.push('Workflows awaiting approval');
@@ -512,21 +531,25 @@ function getMergeSummary(pr: PullRequest): { kind: MergeSummaryKind; title: stri
 	if (pr.isDraft) {
 		return { kind: 'draft', title: 'This pull request is still a work in progress', detail: 'Draft pull requests can\'t be merged.' };
 	}
-	switch (getMergeReadiness(pr)) {
+	const readiness = getMergeReadiness(pr);
+	switch (readiness) {
 		case 'ready':
 			return { kind: 'ready', title: 'Ready to merge', detail: 'All requirements are met.' };
 		case 'blocked':
 		case 'checks-failed':
-			return { kind: 'blocked', title: 'Merging is blocked', detail: getBlockingReasons(pr).join(' · ') };
+		case 'changes-requested':
+			return { kind: readiness, title: 'Merging is blocked', detail: getBlockingReasons(pr).join(' · ') };
 	}
 	return { kind: 'checking', title: 'Checking whether this pull request can be merged...' };
 }
 
 const MERGE_SUMMARY_ICONS: Record<MergeSummaryKind, JSX.Element> = {
-	ready: checkIcon,
-	blocked: closeIcon,
-	draft: gitPullRequestDraftIcon,
-	checking: circleFilledIcon,
+	'ready': checkIcon,
+	'checks-failed': closeIcon,
+	'changes-requested': closeIcon,
+	'blocked': warningIcon,
+	'draft': gitPullRequestDraftIcon,
+	'checking': circleFilledIcon,
 };
 
 /** Answers whether the pull request can be merged, and if not, why, before the details of each requirement. */
@@ -895,7 +918,7 @@ function isReadyToMerge(pr: PullRequest): boolean {
 		&& isStackMergeable(pr.stack, pr.number);
 }
 
-export type MergeReadiness = 'ready' | 'checks-failed' | 'blocked';
+export type MergeReadiness = 'ready' | 'checks-failed' | 'changes-requested' | 'blocked';
 
 /** The pull request as it would be once it is marked ready for review. */
 function asReadyForReview(pr: PullRequest): PullRequest {
@@ -910,8 +933,9 @@ function asReadyForReview(pr: PullRequest): PullRequest {
 }
 
 /**
- * Whether an open pull request can be merged and, if it cannot, whether a check failed. Undefined for pull requests
- * that are not open, for drafts that could otherwise be merged, and while it is not known whether it can be merged.
+ * Whether an open pull request can be merged and, if it cannot, whether a check failed or changes were requested rather
+ * than it only waiting for checks or approvals. Undefined for pull requests that are not open, for drafts that could
+ * otherwise be merged, and while it is not known whether it can be merged.
  */
 export function getMergeReadiness(pr: PullRequest): MergeReadiness | undefined {
 	if (pr.isIssue || pr.state !== GithubItemStateEnum.Open) {
@@ -930,7 +954,10 @@ export function getMergeReadiness(pr: PullRequest): MergeReadiness | undefined {
 	if (isReadyToMerge(pr.isDraft ? asReadyForReview(pr) : pr)) {
 		return pr.isDraft ? undefined : 'ready';
 	}
-	return pr.status?.statuses.some(status => status.state === CheckState.Failure) ? 'checks-failed' : 'blocked';
+	if (pr.status?.statuses.some(status => status.state === CheckState.Failure)) {
+		return 'checks-failed';
+	}
+	return pr.reviewRequirement?.state === CheckState.Pending ? 'changes-requested' : 'blocked';
 }
 
 export const MergeStack = ({ pr }: { pr: PullRequest }) => {

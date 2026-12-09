@@ -93,6 +93,10 @@ export const AUTO_STASH = 'autoStash';
 export const BRANCH_WHITESPACE_CHAR = 'branchWhitespaceChar';
 export const BRANCH_RANDOM_NAME_DICTIONARY = 'branchRandomName.dictionary';
 
+// Source Control
+export const SCM = 'scm';
+export const STRUCTURAL_DIFF_ENABLED = 'structuralDiff.enabled';
+
 // GitHub Enterprise
 export const GITHUB_ENTERPRISE = 'github-enterprise';
 export const URI = 'uri';
