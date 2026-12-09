@@ -30,7 +30,7 @@ import { EXTENSION_ID } from '../../constants';
 import { CredentialStore } from '../../github/credentials';
 import { GitHubServerType } from '../../common/authentication';
 import { GitHubRemote } from '../../common/remote';
-import { CheckState, GithubItemStateEnum, IAccount, MergeMethod, MergeQueueState, PullRequestMergeability, PullRequestStack, StackablePullRequest } from '../../github/interface';
+import { CheckState, GithubItemStateEnum, IAccount, IProjectItem, MergeMethod, MergeQueueState, PullRequestChecks, PullRequestMergeability, PullRequestReviewRequirement, PullRequestStack, StackablePullRequest, StackAutoMerge } from '../../github/interface';
 import { GitHubRepository } from '../../github/githubRepository';
 import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
 import { RepositoriesManager } from '../../github/repositoriesManager';
@@ -41,7 +41,7 @@ import { PullRequestReviewCommon, ReviewContext } from '../../github/pullRequest
 import { COPILOT_REVIEWER_ACCOUNT } from '../../common/copilot';
 import * as emoji from '../../common/emoji';
 import Logger from '../../common/logger';
-import { CreateRecommendedStackArgs, Issue, IssuePreview, OverviewItemPreview, PullRequest, PullRequestPreview } from '../../github/views';
+import { CreateRecommendedStackArgs, DeleteCommentReply, Issue, IssuePreview, OpenCheckDetailsArgs, OverviewItemPreview, PullRequest, PullRequestPreview, UpdateStackAutoMergeArgs } from '../../github/views';
 import * as stackGit from '../../github/updateStackBranches';
 import { lockedStacks } from '../../github/pullRequestStackUpdate';
 import { IRequestMessage } from '../../common/webview';
@@ -104,6 +104,10 @@ class TestPullRequestOverviewPanel extends PullRequestOverviewPanel {
 
 	public override _replyMessage(message: IRequestMessage<unknown>, response: unknown): Promise<void> {
 		return super._replyMessage(message, response);
+	}
+
+	public override _throwError(message: IRequestMessage<unknown> | undefined, error: string): Promise<void> {
+		return super._throwError(message, error);
 	}
 }
 
@@ -176,7 +180,7 @@ describe('PullRequestOverview', function () {
 			const opening = openPanel(new Promise<TItem>(resolve => resolveModel = resolve));
 			try {
 				await new Promise(resolve => setImmediate(resolve));
-				assert.deepStrictEqual(messages.find(message => message.command === 'pr.preview')?.pullrequest, preview);
+				assert.deepStrictEqual(messages.find(message => message.command === 'pr.preview')?.pullrequest, { ...preview, isDescriptionCollapsed: false });
 				assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
 				sinon.assert.notCalled(getAssignableUsers);
 			} finally {
@@ -217,7 +221,7 @@ describe('PullRequestOverview', function () {
 
 					resolvePreview(preview);
 					await new Promise(resolve => setImmediate(resolve));
-					assert.deepStrictEqual(messages.filter(message => message.command === 'pr.preview').pop()?.pullrequest, preview);
+					assert.deepStrictEqual(messages.filter(message => message.command === 'pr.preview').pop()?.pullrequest, { ...preview, isDescriptionCollapsed: false });
 					assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
 				} finally {
 					resolveModel?.(model);
@@ -418,16 +422,20 @@ describe('PullRequestOverview', function () {
 
 			it('keeps the temporary manager when the repository has not been discovered', async function () {
 				const openChanges = sinon.stub(PullRequestModel, 'openChanges').resolves();
+				const reply = sinon.stub(panel, '_replyMessage').resolves();
+				const message = { req: 'changes', command: 'pr.open-changes', args: undefined };
 
-				await panel._onDidReceiveMessage({ req: 'changes', command: 'pr.open-changes', args: undefined });
+				await panel._onDidReceiveMessage(message);
 
 				assert.strictEqual(panel.folderRepositoryManager, temporaryManager);
 				assert.ok(panel.folderRepositoryManager.repository instanceof RemoteOnlyRepository);
 				sinon.assert.calledWithExactly(openChanges, temporaryManager, model, false);
+				sinon.assert.calledWithExactly(reply, message, {});
 			});
 
 			it('upgrades on an operation after discovery without needing a checkout event', async function () {
 				const openChanges = sinon.stub(PullRequestModel, 'openChanges').resolves();
+				sinon.stub(panel, '_replyMessage').resolves();
 				discovered = true;
 
 				await panel._onDidReceiveMessage({ req: 'changes', command: 'pr.open-changes', args: { openToTheSide: true } });
@@ -923,6 +931,7 @@ describe('PullRequestOverview', function () {
 		let getRepository: SinonStub<Parameters<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>, ReturnType<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>>;
 		let getRepositoryAccess: SinonStub<Parameters<FolderRepositoryManager['getPullRequestRepositoryAccessAndMergeMethods']>, ReturnType<FolderRepositoryManager['getPullRequestRepositoryAccessAndMergeMethods']>>;
 		let getMergeQueueMethod: SinonStub;
+		let getMergeability: SinonStub<[], ReturnType<PullRequestModel['getMergeability']>>;
 		const preview: PullRequestPreview = {
 			number: 1000, title: 'Preview title', titleHTML: 'Preview title',
 			body: 'Preview description', bodyHTML: '<p>Preview description</p>', url: 'https://github.com/aaa/bbb/pull/1000',
@@ -946,7 +955,7 @@ describe('PullRequestOverview', function () {
 			sinon.stub(prModel, 'getTimelineEvents').resolves([]);
 			sinon.stub(prModel, 'validateDraftMode').resolves(false);
 			sinon.stub(prModel, 'getStatusChecks').resolves([{ state: CheckState.Success, statuses: [] }, null]);
-			sinon.stub(prModel, 'getMergeability').resolves({ mergeability: PullRequestMergeability.Mergeable });
+			getMergeability = sinon.stub(prModel, 'getMergeability').resolves({ mergeability: PullRequestMergeability.Mergeable });
 			sinon.stub(pullRequestManager, 'getBranchNameForPullRequest').resolves(undefined);
 			getMergeQueueMethod = sinon.stub(pullRequestManager, 'mergeQueueMethodForBranch').resolves(undefined);
 			sinon.stub(pullRequestManager, 'isHeadUpToDateWithBase').resolves(true);
@@ -1040,6 +1049,26 @@ describe('PullRequestOverview', function () {
 
 				assert.deepStrictEqual(branchLabels(), ['octocat:new-feature', 'contributor:feature']);
 				assert.strictEqual(initialized()?.qualifiedHead, 'contributor/bbb:feature');
+			});
+		});
+
+		describe('whether the pull request is from another repository', function () {
+			const isCrossRepository = () => messages.find(message => message.command === 'pr.initialize')?.pullrequest?.isCrossRepository;
+
+			it('is not for a branch in the same repository', async function () {
+				await openPanel();
+
+				assert.strictEqual(isCrossRepository(), false);
+			});
+
+			it('is for a fork', async function () {
+				prModel.update(convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1000)
+					.head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/contributor/reponame.git')))
+					.build(), repo));
+
+				await openPanel();
+
+				assert.strictEqual(isCrossRepository(), true);
 			});
 		});
 
@@ -1138,6 +1167,40 @@ describe('PullRequestOverview', function () {
 			});
 		});
 
+		it('sends whether auto-merge can be enabled with the mergeability that is loaded after the page', async function () {
+			getMergeability.resolves({ mergeability: PullRequestMergeability.NotMergeable, allowAutoMerge: true });
+
+			await openPanel();
+
+			assert.strictEqual(messages.find(message => message.command === 'pr.initialize')?.pullrequest?.allowAutoMerge, false);
+			const deferred = messages.find(message => message.pullrequest?.status);
+			assert.strictEqual(deferred?.pullrequest?.mergeable, PullRequestMergeability.NotMergeable);
+			assert.strictEqual(deferred?.pullrequest?.allowAutoMerge, true);
+		});
+
+		it('does not replace the auto-merge permission from a newer comparison with the one that was loaded with the page', async function () {
+			let releaseReviewRequests!: (value: Awaited<ReturnType<PullRequestModel['getReviewRequests']>>) => void;
+			getReviewRequests.returns(new Promise(resolve => { releaseReviewRequests = resolve; }));
+			getMergeability.resolves({ mergeability: PullRequestMergeability.NotMergeable, allowAutoMerge: false });
+			await openPanel();
+
+			// The base moves while the rest of the page loads, so a newer comparison publishes the branch status.
+			prModel.item.allowAutoMerge = true;
+			const base = prModel.item.base;
+			assert(base);
+			prModel.update({ ...prModel.item, base: { ...base, sha: 'updated-base' } });
+			await new Promise(resolve => setImmediate(resolve));
+			releaseReviewRequests([]);
+			await new Promise(resolve => setImmediate(resolve));
+
+			const deferred = messages.find(message => message.pullrequest?.status);
+			assert(deferred?.pullrequest);
+			assert.strictEqual('mergeable' in deferred.pullrequest, false);
+			assert.strictEqual('allowAutoMerge' in deferred.pullrequest, false);
+			const permissions = messages.filter(message => message.pullrequest && 'allowAutoMerge' in message.pullrequest);
+			assert.strictEqual(permissions[permissions.length - 1].pullrequest?.allowAutoMerge, true);
+		});
+
 		it('keeps the stack queue method when deferred PR data arrives after the stack', async function () {
 			sinon.stub(vscode.env, 'asExternalUri').callsFake(async uri => uri);
 			sinon.stub(prModel, 'getStack').resolves({
@@ -1201,6 +1264,98 @@ describe('PullRequestOverview', function () {
 			assert.strictEqual(loaded.length, 1);
 			assert.strictEqual(loaded[0].pullrequest?.stack, null);
 			assert.strictEqual((panel as any)._stackLoaded, true);
+		});
+
+		it('refreshes a cached open PR that merged before the overview opened', async function () {
+			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			const mergedAt = new Date(Date.now() - 60_000);
+			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since =>
+				new Date(Math.max(since.getTime(), mergedAt.getTime())));
+			sinon.stub(pullRequestManager, 'resolvePullRequest').callsFake(async () => {
+				prModel.update({ ...prModel.item, state: 'MERGED', merged: true, updatedAt: mergedAt.toISOString() });
+				return prModel;
+			});
+			await openPanel();
+			assert.strictEqual(messages.find(message => message.command === 'pr.initialize')?.pullrequest?.state, GithubItemStateEnum.Open);
+
+			clock.tick(pollInterval);
+			await new Promise(resolve => setImmediate(resolve));
+
+			assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.state, GithubItemStateEnum.Merged);
+		});
+
+		it('refreshes a model updated in place while hidden before the first poll', async function () {
+			sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			let visible = true;
+			sinon.stub(webviewPanel, 'visible').get(() => visible);
+			const mergedAt = new Date(Date.now() - 60_000);
+			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since =>
+				new Date(Math.max(since.getTime(), mergedAt.getTime())));
+			sinon.stub(pullRequestManager, 'resolvePullRequest').resolves(prModel);
+			await openPanel();
+			assert.strictEqual(messages.find(message => message.command === 'pr.initialize')?.pullrequest?.state, GithubItemStateEnum.Open);
+
+			visible = false;
+			prModel.update({ ...prModel.item, state: 'MERGED', merged: true, updatedAt: mergedAt.toISOString() });
+			await new Promise(resolve => setImmediate(resolve));
+			assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.state, GithubItemStateEnum.Open);
+
+			visible = true;
+			onDidChangeViewState.fire({ webviewPanel });
+			await new Promise(resolve => setImmediate(resolve));
+
+			assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.state, GithubItemStateEnum.Merged);
+		});
+
+		for (const hideDuringPoll of [false, true]) {
+			it(`refreshes a merged PR on reveal when hidden ${hideDuringPoll ? 'during' : 'before'} the update poll`, async function () {
+				const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+				let visible = true;
+				sinon.stub(webviewPanel, 'visible').get(() => visible);
+				const mergedAt = new Date(Date.now() + 1000);
+				let finishPoll!: () => void;
+				const pendingPoll = new Promise<void>(resolve => finishPoll = resolve);
+				const getLastUpdateTime = sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => {
+					await pendingPoll;
+					return new Date(Math.max(since.getTime(), mergedAt.getTime()));
+				});
+				sinon.stub(pullRequestManager, 'resolvePullRequest').callsFake(async () => {
+					prModel.update({ ...prModel.item, state: 'MERGED', merged: true, updatedAt: mergedAt.toISOString() });
+					return prModel;
+				});
+				await openPanel();
+				if (hideDuringPoll) {
+					clock.tick(pollInterval);
+					sinon.assert.calledOnce(getLastUpdateTime);
+				}
+				visible = false;
+				finishPoll();
+				if (!hideDuringPoll) {
+					clock.tick(pollInterval);
+				}
+				await new Promise(resolve => setImmediate(resolve));
+				assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.state, GithubItemStateEnum.Open);
+
+				visible = true;
+				onDidChangeViewState.fire({ webviewPanel });
+				await new Promise(resolve => setImmediate(resolve));
+
+				assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.state, GithubItemStateEnum.Merged);
+			});
+		}
+
+		it('does not reload an unchanged PR when polling', async function () {
+			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => since);
+			const resolvePullRequest = sinon.stub(pullRequestManager, 'resolvePullRequest').resolves(prModel);
+			await openPanel();
+			messages.length = 0;
+
+			clock.tick(pollInterval);
+			await new Promise(resolve => setImmediate(resolve));
+
+			sinon.assert.notCalled(resolvePullRequest);
+			assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
 		});
 
 		it('skips polling a pending model and resumes once the PR is available', async function () {
@@ -1357,7 +1512,7 @@ describe('PullRequestOverview', function () {
 		let issueModel: IssueModel;
 		let webviewPanel: vscode.WebviewPanel;
 		let messages: { command: string; pullrequest?: Partial<Issue> }[];
-		let onDidReceiveMessage: vscode.EventEmitter<{ command: string }>;
+		let onDidReceiveMessage: vscode.EventEmitter<WebviewRequest>;
 		let getPreview: SinonStub<[number], Promise<IssuePreview>>;
 		let getRepository: SinonStub<Parameters<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>, ReturnType<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>>;
 		let getRepositoryAccess: SinonStub<Parameters<FolderRepositoryManager['getPullRequestRepositoryAccessAndMergeMethods']>, ReturnType<FolderRepositoryManager['getPullRequestRepositoryAccessAndMergeMethods']>>;
@@ -1436,6 +1591,7 @@ describe('PullRequestOverview', function () {
 						state: issueModel.state,
 						stateReason: issueModel.stateReason,
 						isIssue: true,
+						isDescriptionCollapsed: false,
 					});
 					assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
 					sinon.assert.calledOnce(createPanel);
@@ -1483,6 +1639,22 @@ describe('PullRequestOverview', function () {
 			}
 			assert.ok(messages.some(message => message.command === 'pr.initialize'));
 			sinon.assert.notCalled(getPreview);
+		});
+
+		it('remembers whether descriptions are collapsed separately for issues and pull requests', async function () {
+			const pullRequestPanel = new TestPullRequestOverviewPanel(telemetry, pullRequestManager);
+			context.subscriptions.push(pullRequestPanel);
+			sinon.stub(pullRequestPanel, '_replyMessage').resolves();
+			await pullRequestPanel._onDidReceiveMessage({ req: 'collapse-pull-request', command: 'pr.set-description-collapsed', args: true });
+			const initialized = () => messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest;
+
+			await openPanel();
+			assert.strictEqual(initialized()?.isDescriptionCollapsed, false, 'collapsing a pull request description does not collapse issues');
+
+			onDidReceiveMessage.fire({ command: 'pr.set-description-collapsed', req: 'collapse-issue', args: true });
+			await new Promise(resolve => setImmediate(resolve));
+			await openPanel();
+			assert.strictEqual(initialized()?.isDescriptionCollapsed, true);
 		});
 
 		previewLoadingTests(() => ({ model: issueModel, preview, getPreview, getRepository, getRepositoryAccess, getAssignableUsers, openPanel, messages, webviewPanel }));
@@ -1594,7 +1766,7 @@ describe('PullRequestOverview', function () {
 			assert(model);
 			return model.author;
 		});
-		sinon.stub(pullRequestManager, 'getAssignableUsers').resolves({});
+		const assignableUsers = sinon.stub(pullRequestManager, 'getAssignableUsers').resolves({});
 		const branch = sinon.stub(pullRequestManager, 'getBranchNameForPullRequest').resolves(undefined);
 		const queueMethod = sinon.stub(pullRequestManager, 'mergeQueueMethodForBranch').resolves(undefined);
 		sinon.stub(pullRequestManager, 'isHeadUpToDateWithBase').resolves(true);
@@ -1605,7 +1777,7 @@ describe('PullRequestOverview', function () {
 		const showError = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
 		const stackablePullRequests = sinon.stub(repo, 'getStackablePullRequests').resolves({});
 		const query = sinon.spy(repo, 'query');
-		return { models, access, currentUser, branch, queueMethod, resolvePullRequest, externalUri, showError, stackablePullRequests, query };
+		return { models, access, currentUser, assignableUsers, branch, queueMethod, resolvePullRequest, externalUri, showError, stackablePullRequests, query };
 	}
 
 	/** A pull request whose branches are both in the test repository, so it can be stacked. */
@@ -1624,12 +1796,13 @@ describe('PullRequestOverview', function () {
 		sinon.stub(model, 'getReviewRequests').resolves([]);
 		const timeline = sinon.stub(model, 'getTimelineEvents').resolves([]);
 		sinon.stub(model, 'validateDraftMode').resolves(false);
-		sinon.stub(model, 'getStatusChecks').resolves([{ state: CheckState.Success, statuses: [] }, null]);
+		const statusChecks = sinon.stub(model, 'getStatusChecks').resolves([{ state: CheckState.Success, statuses: [] }, null]);
 		sinon.stub(model, 'getMergeability').resolves({ mergeability: PullRequestMergeability.Mergeable });
 		sinon.stub(model, 'getCoAuthors').resolves([]);
 		sinon.stub(model, 'getLastUpdateTime').resolves(new Date(0));
 		const stack = sinon.stub(model, 'getStack').resolves(undefined);
-		return { stack, timeline };
+		const stackAutoMerge = sinon.stub(model, 'getStackAutoMerge').resolves(undefined);
+		return { stack, stackAutoMerge, timeline, statusChecks };
 	}
 
 	async function createPanel(number = 1000, branches?: { base: string; head: string }) {
@@ -1639,7 +1812,7 @@ describe('PullRequestOverview', function () {
 		const model = new PullRequestModel(credentialStore, telemetry, repo, remote, prItem);
 		const services = panelServices ??= stubPanelServices();
 		services.models.set(number, model);
-		const { stack: stackQuery } = stubModelServices(model);
+		const { stack: stackQuery, stackAutoMerge } = stubModelServices(model);
 		const received = new vscode.EventEmitter<WebviewRequest>();
 		const posted = new vscode.EventEmitter<PanelMessage>();
 		const webviewPanel = vscode.window.createWebviewPanel(PullRequestOverviewPanel.viewType, `#${number}`, vscode.ViewColumn.One, {});
@@ -1681,7 +1854,7 @@ describe('PullRequestOverview', function () {
 				{ position: 2, number: 1000, title: 'Second', url: '', head: 'D2', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
 			],
 		});
-		return { ...services, panel, model, stackQuery, webviewPostMessage, received, onDidPost: posted.event };
+		return { ...services, panel, model, stackQuery, stackAutoMerge, webviewPostMessage, received, onDidPost: posted.event };
 	}
 
 	describe('stack panel fixture', function () {
@@ -1695,6 +1868,27 @@ describe('PullRequestOverview', function () {
 
 			assert(webviewPostMessage.calledOnce);
 			assert.deepStrictEqual(webviewPostMessage.firstCall.args[0], { seq: message.req, res: response });
+		});
+	});
+
+	describe('collapsed descriptions', function () {
+		const initialized = (webviewPostMessage: SinonStub) => webviewPostMessage.args.map(([message]: [PanelMessage]) => message.res)
+			.find(response => response?.command === 'pr.initialize')?.pullrequest;
+
+		it('opens the next pull request with its description collapsed once one is collapsed', async function () {
+			const first = await createPanel(1000);
+			assert.strictEqual(initialized(first.webviewPostMessage)?.isDescriptionCollapsed, false);
+			const replied = new Promise<void>(resolve => first.onDidPost(message => {
+				if (message.seq === 'collapse') {
+					resolve();
+				}
+			}));
+
+			first.received.fire({ command: 'pr.set-description-collapsed', req: 'collapse', args: true });
+			await replied;
+
+			const second = await createPanel(1001);
+			assert.strictEqual(initialized(second.webviewPostMessage)?.isDescriptionCollapsed, true);
 		});
 	});
 
@@ -1732,6 +1926,85 @@ describe('PullRequestOverview', function () {
 			await (panel as any).loadStack(model, (panel as any)._updateSequence - 1);
 
 			assert(postMessage.notCalled);
+		});
+	});
+
+	describe('stack auto-merge', function () {
+		const notEnabled: StackAutoMerge = { viewerCanEnable: true, viewerCanDisable: false };
+		const enabled: StackAutoMerge = { enabledThrough: 1000, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true };
+		let requests = 0;
+
+		async function openPanel() {
+			const result = await createPanel();
+			/** Sends a request from the webview, and resolves with the panel's reply. */
+			const request = (args: UpdateStackAutoMergeArgs) => new Promise<PanelMessage>(resolve => {
+				const req = `stack-automerge-${++requests}`;
+				const listener = result.onDidPost(message => {
+					if (message.seq === req) {
+						listener.dispose();
+						resolve(message);
+					}
+				});
+				result.received.fire({ command: 'pr.update-stack-automerge', req, args });
+			});
+			return { ...result, request };
+		}
+
+		it('is posted with the stack once the pull request is found to be in one', async function () {
+			const { model, stackAutoMerge, onDidPost } = await openPanel();
+			stackAutoMerge.resolves(notEnabled);
+			const update = new Promise<Partial<PullRequest>>(resolve => {
+				const listener = onDidPost(message => {
+					if (message.res?.command === 'pr.update' && message.res.pullrequest?.stackLoaded) {
+						listener.dispose();
+						resolve(message.res.pullrequest);
+					}
+				});
+			});
+
+			repo.notifyStackChanged([model.number]);
+
+			assert.deepStrictEqual((await update).stackAutoMerge, notEnabled);
+		});
+
+		it('is enabled through this pull request', async function () {
+			const { model, stackAutoMerge, request } = await openPanel();
+			stackAutoMerge.onFirstCall().resolves(notEnabled);
+			stackAutoMerge.onSecondCall().resolves(enabled);
+			const enable = sinon.stub(model, 'enableAutoMerge').resolves();
+
+			const reply = await request({ autoMerge: true, autoMergeMethod: 'squash', expectedEnabledThrough: undefined });
+
+			assert(enable.calledOnceWithExactly('squash', true));
+			assert.deepStrictEqual(reply.res, enabled);
+		});
+
+		it('is disabled only while it is the request that was shown, since disabling it affects every pull request it covers', async function () {
+			const { model, stackAutoMerge, showError, request } = await openPanel();
+			const enabledAbove: StackAutoMerge = { ...enabled, enabledThrough: 1001 };
+			stackAutoMerge.resolves(enabledAbove);
+			const disable = sinon.stub(model, 'disableAutoMerge').resolves();
+
+			const stale = await request({ autoMerge: false, autoMergeMethod: 'squash', expectedEnabledThrough: 1000 });
+
+			assert(disable.notCalled);
+			assert.deepStrictEqual(stale.res, enabledAbove);
+			assert.match(showError.lastCall.args[0], /Auto-merge for the stack was changed on GitHub/);
+
+			await request({ autoMerge: false, autoMergeMethod: 'squash', expectedEnabledThrough: 1001 });
+
+			assert(disable.calledOnceWithExactly(true));
+		});
+
+		it('reports a change that fails and replies with auto-merge as it is', async function () {
+			const { model, stackAutoMerge, showError, request } = await openPanel();
+			stackAutoMerge.resolves(notEnabled);
+			sinon.stub(model, 'enableAutoMerge').rejects(new Error('Checks are already passing'));
+
+			const reply = await request({ autoMerge: true, autoMergeMethod: 'merge', expectedEnabledThrough: undefined });
+
+			assert.deepStrictEqual(reply.res, notEnabled);
+			assert.match(showError.lastCall.args[0], /Unable to update auto-merge for the stack: Checks are already passing/);
 		});
 	});
 
@@ -1780,6 +2053,17 @@ describe('PullRequestOverview', function () {
 			const update = lastBranchStatusUpdate();
 			assert.strictEqual(update?.mergeable, PullRequestMergeability.Behind);
 			assert.strictEqual(update?.canUpdateBranch, true);
+		});
+
+		it('publishes whether auto-merge can be enabled with a mergeability change', async function () {
+			const { model, lastBranchStatusUpdate } = await openPanel();
+
+			model.update({ ...model.item, mergeable: PullRequestMergeability.NotMergeable, allowAutoMerge: true });
+			await new Promise(resolve => setTimeout(resolve, 0));
+
+			const update = lastBranchStatusUpdate();
+			assert.strictEqual(update?.mergeable, PullRequestMergeability.NotMergeable);
+			assert.strictEqual(update?.allowAutoMerge, true);
 		});
 
 		it('ignores an older comparison that finishes after a newer one', async function () {
@@ -2281,10 +2565,11 @@ describe('PullRequestOverview', function () {
 				assert(addToStack.calledOnceWithExactly(candidate, [1001]));
 			});
 
-			it('disables auto-merge on the pull requests being stacked once that is confirmed', async function () {
+			it('disables auto-merge on the pull requests being stacked once that is chosen', async function () {
 				const { above, candidate, addToStack, create } = await openCreatePanel();
 				above.item.autoMerge = true;
 				const disable = sinon.stub(above, 'disableAutoMerge').resolves();
+				const enable = sinon.stub(above, 'enableAutoMerge').resolves();
 				const confirm = sinon.stub(vscode.window, 'showWarningMessage').resolves('Disable Auto-Merge' as never);
 
 				const reply = await create([1000, 1001]);
@@ -2292,12 +2577,28 @@ describe('PullRequestOverview', function () {
 				assert.strictEqual(reply.err, undefined);
 				assert(confirm.calledOnce);
 				assert.strictEqual(confirm.firstCall.args[1].modal, true);
-				assert.match(confirm.firstCall.args[1].detail ?? '', /so it will be disabled for #1001\.$/);
+				assert.match(confirm.firstCall.args[1].detail ?? '', /^Auto-merge is enabled for #1001\./);
 				sinon.assert.callOrder(confirm, disable, addToStack);
 				assert(addToStack.calledOnceWithExactly(candidate, [1001]));
+				assert(enable.notCalled);
 			});
 
-			it('does not stack pull requests when disabling auto-merge is declined', async function () {
+			it('replaces auto-merge on the pull requests being stacked with auto-merge for the entire stack once that is chosen', async function () {
+				const { above, addToStack, create } = await openCreatePanel();
+				above.item.autoMerge = true;
+				above.item.autoMergeMethod = 'squash';
+				const disable = sinon.stub(above, 'disableAutoMerge').resolves();
+				const enable = sinon.stub(above, 'enableAutoMerge').resolves();
+				sinon.stub(vscode.window, 'showWarningMessage').resolves('Enable Auto-Merge for Stack' as never);
+
+				const reply = await create([1000, 1001]);
+
+				assert.strictEqual(reply.err, undefined);
+				assert(enable.calledOnceWithExactly('squash', true));
+				sinon.assert.callOrder(disable, addToStack, enable);
+			});
+
+			it('does not stack pull requests when the auto-merge choice is cancelled', async function () {
 				const { above, addToStack, create } = await openCreatePanel();
 				above.item.autoMerge = true;
 				const disable = sinon.stub(above, 'disableAutoMerge').resolves();
@@ -3220,6 +3521,198 @@ describe('PullRequestOverview', function () {
 
 			sinon.assert.calledOnce(getTimelineEvents);
 			assert.deepStrictEqual(sent, ['reply:change']);
+		});
+	});
+
+	describe('approveWorkflowRuns', function () {
+		let panel: TestPullRequestOverviewPanel;
+		let services: ReturnType<typeof stubPanelServices>;
+		let statusChecks: SinonStub<[], Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]>>;
+		const refreshed: PullRequestChecks = { state: CheckState.Pending, statuses: [] };
+
+		function approval(runId: number) {
+			return [{ owner: remote.owner, repo: remote.repositoryName, run_id: runId }];
+		}
+
+		beforeEach(function () {
+			const model = new PullRequestModel(credentialStore, telemetry, repo, remote,
+				convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1000).build(), repo));
+			services = panelServices ??= stubPanelServices();
+			services.models.set(model.number, model);
+			statusChecks = stubModelServices(model).statusChecks;
+			panel = new TestPullRequestOverviewPanel(telemetry, pullRequestManager);
+			panel.setItem(model);
+			context.subscriptions.push(panel);
+		});
+
+		it('approves every workflow run and replies with the refreshed checks', async function () {
+			const approve = sinon.spy(repo, 'approveWorkflowRun');
+			repo.queryProvider.expectOctokitRequest(['actions', 'approveWorkflowRun'], approval(11), {}, 201);
+			repo.queryProvider.expectOctokitRequest(['actions', 'approveWorkflowRun'], approval(12), {}, 201);
+			statusChecks.resolves([refreshed, null]);
+			const reply = sinon.stub(panel, '_replyMessage').resolves();
+			const message = { req: 'approve', command: 'pr.approve-workflow-runs', args: { workflowRunIds: [11, 12] } };
+
+			await panel._onDidReceiveMessage(message);
+
+			assert.deepStrictEqual(approve.args, [[11], [12]]);
+			sinon.assert.notCalled(services.showError);
+			assert(reply.calledOnceWithExactly(message, { status: refreshed, reviewRequirement: null }));
+		});
+
+		it('reports a workflow run that could not be approved and still refreshes the checks', async function () {
+			repo.queryProvider.expectOctokitRequest(['actions', 'approveWorkflowRun'], approval(11), {}, 201);
+			repo.queryProvider.expectOctokitError(['actions', 'approveWorkflowRun'], approval(12), new Error('Must have write access'));
+			statusChecks.resolves([refreshed, null]);
+			const reply = sinon.stub(panel, '_replyMessage').resolves();
+			const message = { req: 'approve', command: 'pr.approve-workflow-runs', args: { workflowRunIds: [11, 12] } };
+
+			await panel._onDidReceiveMessage(message);
+
+			sinon.assert.calledOnce(services.showError);
+			assert.match(services.showError.firstCall.args[0], /Must have write access/);
+			assert(reply.calledOnceWithExactly(message, { status: refreshed, reviewRequirement: null }));
+		});
+	});
+
+	describe('replies to the webview', function () {
+		let panel: TestPullRequestOverviewPanel;
+		let model: PullRequestModel;
+		let services: ReturnType<typeof stubPanelServices>;
+		let reply: SinonStub<[IRequestMessage<unknown>, unknown], Promise<void>>;
+		let throwError: SinonStub<[IRequestMessage<unknown> | undefined, string], Promise<void>>;
+		const comment = { id: 100 };
+
+		function stubClipboard(writeText: (value: string) => Promise<void>) {
+			const clipboard: vscode.Clipboard = { readText: async () => '', writeText };
+			sinon.stub(vscode.env, 'clipboard').get(() => clipboard);
+		}
+
+		function confirmDeletion() {
+			sinon.stub(vscode.window, 'showWarningMessage').callsFake(async (_message, _options, action) => action);
+		}
+
+		beforeEach(function () {
+			model = new PullRequestModel(credentialStore, telemetry, repo, remote,
+				convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1000).build(), repo));
+			services = panelServices ??= stubPanelServices();
+			services.models.set(model.number, model);
+			stubModelServices(model);
+			panel = new TestPullRequestOverviewPanel(telemetry, pullRequestManager);
+			panel.setItem(model);
+			context.subscriptions.push(panel);
+			reply = sinon.stub(panel, '_replyMessage').resolves();
+			throwError = sinon.stub(panel, '_throwError').resolves();
+			// Without a webview, posting waits for it to be ready forever.
+			sinon.stub(panel, '_postMessage').resolves();
+		});
+
+		// The webview keeps a button disabled until its request is answered, so these must reply whatever happens.
+		const replies: { description: string; command: string; args?: unknown; arrange?: () => void; reply: unknown }[] = [
+			{
+				description: 'that nothing was deleted when deleting the comment is cancelled',
+				command: 'pr.delete-comment', args: comment,
+				arrange: () => sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined),
+				reply: { deleted: false } satisfies DeleteCommentReply,
+			},
+			{
+				description: 'that the comment was deleted when deleting it is confirmed',
+				command: 'pr.delete-comment', args: comment,
+				arrange: () => {
+					confirmDeletion();
+					sinon.stub(model, 'deleteReviewComment').resolves();
+				},
+				reply: { deleted: true } satisfies DeleteCommentReply,
+			},
+			{ description: 'once the panel is refreshed', command: 'pr.refresh', arrange: () => sinon.stub(panel, 'refreshPanel').resolves(), reply: {} },
+			{ description: 'once the link is copied', command: 'pr.copy-prlink', arrange: () => stubClipboard(async () => undefined), reply: {} },
+			// Applying a patch reports its own failure, so the webview only needs to know that it is done.
+			{ description: 'when the patch could not be applied', command: 'pr.apply-patch', args: { comment: { id: 100, body: 'No suggestion' } }, reply: {} },
+			{
+				description: 'once the session log is opened',
+				command: 'pr.open-session-log', args: { link: { sessionIndex: 0 } },
+				arrange: () => sinon.stub(vscode.commands, 'executeCommand').resolves(),
+				reply: {},
+			},
+		];
+
+		for (const expected of replies) {
+			it(`replies to ${expected.command} ${expected.description}`, async function () {
+				expected.arrange?.();
+				const message = { req: 'replying', command: expected.command, args: expected.args };
+
+				await panel._onDidReceiveMessage(message);
+
+				assert(reply.calledOnceWithExactly(message, expected.reply), `replied ${JSON.stringify(reply.args)}`);
+				sinon.assert.notCalled(throwError);
+			});
+		}
+
+		const failures: { command: string; args?: unknown; arrange: (error: Error) => void }[] = [
+			{ command: 'pr.close', arrange: error => sinon.stub(model, 'close').rejects(error) },
+			{ command: 'pr.re-request-review', args: 'reviewer-id', arrange: error => sinon.stub(model, 'requestReview').rejects(error) },
+			{ command: 'pr.remove-label', args: 'bug', arrange: error => sinon.stub(model, 'removeLabel').rejects(error) },
+			{ command: 'pr.remove-milestone', arrange: error => sinon.stub(model, 'updateMilestone').rejects(error) },
+			{
+				command: 'pr.remove-project', args: { id: 'project-item', project: { id: 'project', title: 'Roadmap' } } satisfies IProjectItem,
+				arrange: error => sinon.stub(model, 'removeProjects').rejects(error),
+			},
+			{ command: 'pr.add-assignee-yourself', arrange: error => services.currentUser.callsFake(() => Promise.reject(error)) },
+			{ command: 'pr.add-assignee-copilot', arrange: error => services.assignableUsers.callsFake(() => Promise.reject(error)) },
+			{
+				command: 'pr.delete-comment', args: comment,
+				arrange: error => {
+					confirmDeletion();
+					sinon.stub(model, 'deleteReviewComment').rejects(error);
+				},
+			},
+			{ command: 'pr.copy-prlink', arrange: error => stubClipboard(() => Promise.reject(error)) },
+			{ command: 'pr.open-changes', arrange: error => sinon.stub(PullRequestModel, 'openChanges').rejects(error) },
+			{
+				command: 'pr.view-changes',
+				arrange: error => {
+					getGitHubCommitFileSystemProvider({ reposManager: repositoriesManager, gitAPI: new GitApiImpl(repositoriesManager), credentialStore });
+					sinon.stub(PullRequestModel, 'openReadonlyChanges').rejects(error);
+				},
+			},
+		];
+
+		for (const failure of failures) {
+			it(`replies to ${failure.command} with an error when it fails`, async function () {
+				failure.arrange(new Error('Request failed'));
+				const message = { req: 'failing', command: failure.command, args: failure.args };
+
+				await panel._onDidReceiveMessage(message);
+
+				sinon.assert.notCalled(reply);
+				sinon.assert.calledOnce(throwError);
+				assert.strictEqual(throwError.firstCall.args[0], message);
+			});
+		}
+
+		it('opens check details in the browser even when they link to the pull request', async function () {
+			const openExternal = sinon.stub(vscode.env, 'openExternal').resolves(true);
+			const url = `https://github.com/${remote.owner}/${remote.repositoryName}/pull/1000`;
+			const message = { req: 'details', command: 'pr.open-check-details', args: { url } satisfies OpenCheckDetailsArgs };
+
+			await panel._onDidReceiveMessage(message);
+
+			assert(openExternal.calledOnce);
+			assert.strictEqual(openExternal.firstCall.args[0].toString(), url);
+			// Skips the extension's own opener, which would show the pull request in this overview.
+			assert.deepStrictEqual(openExternal.firstCall.args[1], { allowContributedOpeners: 'default' });
+			assert(reply.calledOnceWithExactly(message, {}));
+		});
+
+		it('does not open check details that are not a web page', async function () {
+			const openExternal = sinon.stub(vscode.env, 'openExternal').resolves(true);
+			const message = { req: 'details', command: 'pr.open-check-details', args: { url: 'command:workbench.action.quit' } satisfies OpenCheckDetailsArgs };
+
+			await panel._onDidReceiveMessage(message);
+
+			sinon.assert.notCalled(openExternal);
+			sinon.assert.notCalled(reply);
+			sinon.assert.calledOnce(throwError);
 		});
 	});
 

@@ -113,6 +113,14 @@ export const PULL_REQUEST_PAGE_SIZE = 20;
 
 const GRAPHQL_COMPONENT_ID = 'GraphQL';
 
+// The GraphQL loader adds a document for each named operation.
+const projectQueries = extraSchema.default as DocumentNode & {
+	GetRepoProjects: DocumentNode;
+	GetOrgProjects: DocumentNode;
+	AddPullRequestToProject: DocumentNode;
+	RemovePullRequestFromProject: DocumentNode;
+};
+
 export interface ItemsData<T> {
 	items: T[];
 	hasMorePages: boolean;
@@ -450,6 +458,28 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
+	private projectVariables(document: DocumentNode, variables: OperationVariables | undefined): OperationVariables | undefined {
+		const operation = document.definitions.find(definition => definition.kind === 'OperationDefinition');
+		if (operation?.variableDefinitions?.some(variable => variable.variable.name.value === 'includeProjects')) {
+			return { ...variables, includeProjects: this._credentialStore.areScopesExtra(this.remote.authProviderId) };
+		}
+		return variables;
+	}
+
+	private useLimitedSchema(): void {
+		this._areQueriesLimited = true;
+		const schema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+		this._queriesSchema = this._credentialStore.areScopesExtra(this.remote.authProviderId)
+			? {
+				...schema,
+				GetRepoProjects: projectQueries.GetRepoProjects,
+				GetOrgProjects: projectQueries.GetOrgProjects,
+				AddPullRequestToProject: projectQueries.AddPullRequestToProject,
+				RemovePullRequestFromProject: projectQueries.RemovePullRequestFromProject,
+			}
+			: schema;
+	}
+
 	query = async <T>(query: QueryOptions, ignoreSamlErrors: boolean = false, legacyFallback?: { query: DocumentNode, variables: OperationVariables }, allowLimitedFallback: boolean = true): Promise<ApolloQueryResult<T>> => {
 		const gql = this.authMatchesServer && this.hub && this.hub.graphql;
 		if (!gql) {
@@ -464,6 +494,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		query.variables = this.projectVariables(query.query, query.variables);
 		let rsp;
 		try {
 			rsp = await gql.query<T>(query);
@@ -480,9 +511,9 @@ export class GitHubRepository extends Disposable {
 			if (allowLimitedFallback && gqlErrors && gqlErrors.length && (gqlErrors.some(error => error.extensions?.code === 'undefinedField')) && !this._areQueriesLimited) {
 				// We're running against a GitHub server that doesn't support the query we're trying to run.
 				// Switch to the limited schema and try again.
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 				query.query = this.schema[(query.query.definitions[0] as { name: { value: string } }).name.value];
+				query.variables = this.projectVariables(query.query, query.variables);
 				rsp = await gql.query<T>(query);
 			} else if (ignoreSamlErrors && isSamlError(e)) {
 				// Some queries just result in SAML errors.
@@ -509,6 +540,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		mutation.variables = this.projectVariables(mutation.mutation, mutation.variables);
 		let rsp: FetchResult<T>;
 		try {
 			rsp = await gql.mutate<T>(mutation);
@@ -624,8 +656,7 @@ export class GitHubRepository extends Disposable {
 		// A session event may have already refreshed the hub before ensure().
 		if (this._hub) {
 			if (this._areQueriesLimited || this._credentialStore.areScopesOld(this.remote.authProviderId) || (this.remote.authProviderId === AuthProvider.githubEnterprise)) {
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 			} else {
 				if (this._credentialStore.areScopesExtra(this.remote.authProviderId)) {
 					this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, extraSchema.default);
@@ -1052,7 +1083,7 @@ export class GitHubRepository extends Disposable {
 			throw new Error('GitHub returned an invalid pull request stack list.');
 		}
 		if (data.length === 0) {
-			return { parentPullRequestNumber: parent.number, size: 1, url: parent.html_url };
+			return { parentPullRequestNumber: parent.number, size: 1, url: parent.html_url, base: parent.base.ref };
 		}
 		const stack: unknown = data[0];
 		if (!isObject(stack) || typeof stack.number !== 'number' || !Array.isArray(stack.pull_requests)
@@ -1066,7 +1097,8 @@ export class GitHubRepository extends Disposable {
 		if (top.number !== parent.number) {
 			return;
 		}
-		return { parentPullRequestNumber: parent.number, stackNumber: stack.number, size: stack.pull_requests.length, url: parent.html_url };
+		const base = isObject(stack.base) && typeof stack.base.ref === 'string' ? stack.base.ref : undefined;
+		return { parentPullRequestNumber: parent.number, stackNumber: stack.number, size: stack.pull_requests.length, url: parent.html_url, base };
 	}
 
 	async addPullRequestToStack(candidate: StackCandidate, number: number): Promise<number[]> {
@@ -2302,6 +2334,17 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
+	async approveWorkflowRun(workflowRunId: number): Promise<void> {
+		Logger.debug(`Approve workflow run - enter`, this.id);
+		const { octokit, remote } = await this.ensure();
+		await octokit.call(octokit.api.actions.approveWorkflowRun, {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			run_id: workflowRunId,
+		});
+		Logger.debug(`Approve workflow run - done`, this.id);
+	}
+
 	async getOrgTeamsCount(): Promise<number> {
 		Logger.debug(`Fetch Teams Count - enter`, this.id);
 		if (!this._credentialStore.isAuthenticatedWithAdditionalScopes(this.remote.authProviderId)) {
@@ -2573,6 +2616,13 @@ export class GitHubRepository extends Disposable {
 			checks.statuses = checks.statuses.concat(awaitingApprovalStatuses);
 			checks.state = this.computeOverallCheckState(checks.statuses);
 		}
+		const workflowRunIdsAwaitingApproval = (checkSuites ?? [])
+			.filter(isWorkflowRunAwaitingApproval)
+			.map(suite => suite.workflowRun?.databaseId)
+			.filter((id): id is number => typeof id === 'number');
+		if (workflowRunIdsAwaitingApproval.length) {
+			checks.workflowRunIdsAwaitingApproval = workflowRunIdsAwaitingApproval;
+		}
 
 		let reviewRequirement: PullRequestReviewRequirement | null = null;
 		const rule = result.data.repository.pullRequest.baseRef?.refUpdateRule;
@@ -2748,7 +2798,8 @@ export class GitHubRepository extends Disposable {
 		for (const suite of checkSuites) {
 			// A suite that is waiting or has only been requested and hasn't concluded is
 			// awaiting approval before it can run.
-			if (suite.conclusion !== null || (suite.status !== 'WAITING' && suite.status !== 'REQUESTED')) {
+			const isWaiting = suite.conclusion === null && (suite.status === 'WAITING' || suite.status === 'REQUESTED');
+			if (!isWaiting && !isWorkflowRunAwaitingApproval(suite)) {
 				continue;
 			}
 
@@ -2860,6 +2911,14 @@ export class GitHubRepository extends Disposable {
 }
 
 const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+/**
+ * GitHub Actions concludes the suite of a workflow run that needs a maintainer's approval
+ * (e.g. for a pull request from a first-time contributor) as `ACTION_REQUIRED`.
+ */
+function isWorkflowRunAwaitingApproval(suite: CheckSuiteForRollup): boolean {
+	return !!suite.workflowRun && suite.conclusion === 'ACTION_REQUIRED';
+}
 
 /**
  * Escape characters that would break a markdown link's text segment (`[text](url)`).

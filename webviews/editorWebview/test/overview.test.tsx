@@ -7,16 +7,19 @@ import { default as assert } from 'assert';
 import { readFileSync } from 'fs';
 import * as path from 'path';
 import * as React from 'react';
-import { act, cleanup, fireEvent, render, wait, waitForElement } from 'react-testing-library';
-import { createSandbox, SinonSandbox } from 'sinon';
+import { act, cleanup, fireEvent, render, RenderResult, wait, waitForElement } from 'react-testing-library';
+import { createSandbox, SinonSandbox, SinonSpy, SinonStub } from 'sinon';
 
 import { AccountBuilder } from './builder/account';
 import { PullRequestBuilder } from './builder/pullRequest';
+import { IComment } from '../../../src/common/comment';
 import { COPILOT_REVIEWER, COPILOT_REVIEWER_ID } from '../../../src/common/copilot';
-import { AccountType, CheckState, GithubItemStateEnum, PullRequestCheckStatus, PullRequestMergeability, PullRequestStack } from '../../../src/github/interface';
-import { PullRequest } from '../../../src/github/views';
+import { EventType, ReviewEvent, ReviewStateValue, TimelineEvent } from '../../../src/common/timelineEvent';
+import { AccountType, CheckState, GithubItemStateEnum, MergeQueueEntry, MergeQueueState, PullRequestCheckStatus, PullRequestMergeability, PullRequestStack } from '../../../src/github/interface';
+import { DeleteCommentReply, PullRequest, SubmitReviewReply } from '../../../src/github/views';
 import { Root as ActivityBarRoot } from '../../activityBarView/app';
 import { Overview as ActivityBarOverview } from '../../activityBarView/overview';
+import { COMMENT_TEXTAREA_ID } from '../../common/constants';
 import { PRContext, default as PullRequestContext } from '../../common/context';
 import { STACK_RECOMMENDATION_HINT_LABEL as HINT, STACKS_DOCUMENTATION_URL } from '../../components/stackRecommendation';
 import { Root as EditorRoot } from '../app';
@@ -46,6 +49,55 @@ describe('Overview', function () {
 
 		assert(out.container.querySelector('.title'));
 		assert(out.container.querySelector('.overview-title'));
+	});
+
+	it('renders the sidebar before the main column so the timeline can flow below it', function () {
+		const pr = new PullRequestBuilder().build();
+		const out = render(
+			<PullRequestContext.Provider value={new PRContext(pr)}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+
+		const sidebar = out.container.querySelector('#sidebar')!;
+		assert.strictEqual(sidebar.nextElementSibling, out.container.querySelector('#main'));
+	});
+
+	[false, true].forEach(isIssue => {
+		it(`shows and edits projects on an Enterprise ${isIssue ? 'issue' : 'pull request'}`, async function () {
+			const project = { id: 'item-1', project: { id: 'project-1', title: 'Enterprise roadmap' } };
+			const pr = new PullRequestBuilder().isEnterprise(true).isIssue(isIssue).projectItems([project]).build();
+			const context = new PRContext(pr);
+			const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [project] });
+			const removeProject = sinon.stub(context, 'removeProject').resolves();
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+
+			assert(out.container.querySelector('#project')?.textContent?.includes(project.project.title));
+			fireEvent.click(out.getByTitle('Add Project'));
+			await wait(() => assert(changeProjects.calledOnce));
+			fireEvent.click(out.getByTitle('Remove from project'));
+			await wait(() => assert(removeProject.calledOnce));
+			assert.strictEqual(removeProject.firstCall.args[0].id, project.id);
+			assert.deepStrictEqual(removeProject.firstCall.args[0].project, project.project);
+		});
+	});
+
+	it('offers additional project permissions for Enterprise', async function () {
+		const pr = new PullRequestBuilder().isEnterprise(true).projectItems(undefined).build();
+		const context = new PRContext(pr);
+		const changeProjects = sinon.stub(context, 'changeProjects').resolves({ projectItems: [] });
+		const out = render(
+			<PullRequestContext.Provider value={context}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+
+		fireEvent.click(out.getByText('Sign in with more permissions to see projects'));
+		await wait(() => assert(changeProjects.calledOnce));
 	});
 
 	it('opens PR number links on GitHub', function () {
@@ -252,6 +304,54 @@ describe('Overview', function () {
 		assert(out.container.querySelector('.status-check'));
 	});
 
+	describe('workflows awaiting approval', function () {
+		const waiting: PullRequestCheckStatus = {
+			id: 'awaiting-approval:CI', state: CheckState.Pending, context: 'CI',
+			description: 'Waiting for approval', targetUrl: null, workflowName: 'CI', event: 'pull_request',
+			url: undefined, avatarUrl: undefined, isRequired: false, isCheckRun: true, databaseId: undefined,
+		};
+
+		function renderAwaitingApproval(workflowRunIds: number[], hasWritePermission: boolean, isCrossRepository = true) {
+			const pr = new PullRequestBuilder()
+				.hasWritePermission(hasWritePermission)
+				.isCrossRepository(isCrossRepository)
+				.status(checks => checks.state(CheckState.Pending).statuses([waiting]).workflowRunIdsAwaitingApproval(workflowRunIds))
+				.build();
+			const context = new PRContext(pr);
+			const approveWorkflowRuns = sinon.stub(context, 'approveWorkflowRuns').resolves();
+			const openOnGitHub = sinon.stub(context, 'openOnGitHub').resolves();
+			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
+			return { out, approveWorkflowRuns, openOnGitHub };
+		}
+
+		it('offers maintainers to approve them above the checks', async function () {
+			const { out, approveWorkflowRuns } = renderAwaitingApproval([11, 12], true);
+
+			const heading = out.getByText('2 workflows awaiting approval');
+			assert(heading.compareDocumentPosition(out.getByLabelText('Show status checks')) & Node.DOCUMENT_POSITION_FOLLOWING);
+			fireEvent.click(out.getByText('Approve Workflows'));
+
+			await wait(() => assert(approveWorkflowRuns.calledOnceWithExactly([11, 12])));
+		});
+
+		it('sends maintainers to GitHub to approve them for a pull request from the same repository', function () {
+			const { out, approveWorkflowRuns, openOnGitHub } = renderAwaitingApproval([11], true, false);
+
+			assert.strictEqual(out.queryByText('Approve Workflows'), null);
+			fireEvent.click(out.getByText('Approve on GitHub'));
+
+			assert(openOnGitHub.calledOnce);
+			assert(approveWorkflowRuns.notCalled);
+		});
+
+		it('only explains them to users who cannot approve them', function () {
+			const { out } = renderAwaitingApproval([11], false);
+
+			assert(out.getByText('1 workflow awaiting approval'));
+			assert.strictEqual(out.queryByText('Approve Workflows'), null);
+		});
+	});
+
 	it('opens a PR number link exactly once', function () {
 		const pr = new PullRequestBuilder().build();
 		const context = new PRContext(pr);
@@ -286,6 +386,44 @@ describe('Overview', function () {
 				assert.strictEqual(openOnGitHub.callCount, 1);
 				assert.deepStrictEqual(hostOpenedLinks, []);
 			});
+		} finally {
+			window.removeEventListener('click', hostLinkHandler);
+		}
+	});
+
+	it('opens the details of a check in the browser instead of letting the webview host open them', function () {
+		// A check that hasn't reported yet links to the pull request, which the extension would open in this overview.
+		const pullRequestUrl = 'https://github.com/owner/name/pull/1234';
+		const waiting: PullRequestCheckStatus = {
+			id: '', state: CheckState.Pending, context: 'Required check', description: 'Waiting for status to be reported',
+			targetUrl: pullRequestUrl, workflowName: undefined, event: undefined, url: undefined, avatarUrl: undefined,
+			isRequired: true, isCheckRun: false, databaseId: undefined,
+		};
+		const pr = new PullRequestBuilder().status(checks => checks.state(CheckState.Pending).statuses([waiting])).build();
+		const context = new PRContext(pr);
+		const openCheckDetails = sinon.stub(context, 'openCheckDetails').resolves();
+		// Stands in for the webview host, which opens any anchor with an href that a click reaches.
+		const hostOpenedLinks: string[] = [];
+		const hostLinkHandler = (event: Event) => {
+			const anchor = (event.target as HTMLElement).closest('a[href]');
+			if (anchor) {
+				hostOpenedLinks.push(anchor.getAttribute('href')!);
+			}
+		};
+		window.addEventListener('click', hostLinkHandler);
+
+		try {
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+			fireEvent.click(out.getByLabelText('Show status checks'));
+
+			fireEvent.click(out.getByText('Details'));
+
+			assert(openCheckDetails.calledOnceWithExactly(pullRequestUrl));
+			assert.deepStrictEqual(hostOpenedLinks, []);
 		} finally {
 			window.removeEventListener('click', hostLinkHandler);
 		}
@@ -348,11 +486,11 @@ describe('Overview', function () {
 		assert.strictEqual(section.querySelector('.stack-base')?.textContent, 'main');
 		assert.strictEqual(out.container.querySelector('#merge-comment-form'), null);
 		assert(out.container.querySelector('.stack-merge .stack-merge-method select'));
-		const mergeButton = out.getByText('Merge partial stack (2 pull requests)');
+		const mergeButton = out.getByText('Merge Partial Stack (2 Pull Requests)');
 		fireEvent.change(out.getByLabelText('Select merge method'), { target: { value: 'squash' } });
 		fireEvent.click(mergeButton);
 		assert(out.getByText('Merge this pull request and 1 open pull request below it?'));
-		fireEvent.click(out.getByText('Merge partial stack (2 pull requests)'));
+		fireEvent.click(out.getByText('Merge Partial Stack (2 Pull Requests)'));
 		await wait(() => assert.strictEqual(context.pr?.state, GithubItemStateEnum.Merged));
 		assert(mergeStack.calledOnceWithExactly('squash'));
 		assert(openOnGitHub.notCalled);
@@ -479,7 +617,7 @@ describe('Overview', function () {
 						<Root>{current => <Component {...current} />}</Root>
 					</PullRequestContext.Provider>,
 				);
-				const stackAction = mergeQueueMethod ? 'Add stack to merge queue' : 'Merge stack (3 pull requests)';
+				const stackAction = mergeQueueMethod ? 'Add Stack to Merge Queue' : 'Merge Stack (3 Pull Requests)';
 				assert(out.getByText(stackAction));
 				if (view === 'editor') {
 					assert(out.container.querySelector('#pull-request-stack'));
@@ -525,7 +663,7 @@ describe('Overview', function () {
 				<Overview {...pr} />
 			</PullRequestContext.Provider>,
 		);
-		const button = out.getByText('Unstack all');
+		const button = out.getByText('Unstack All');
 		const section = button.closest('#pull-request-stack');
 		assert(section);
 		const header = section.querySelector('.stack-header');
@@ -541,13 +679,13 @@ describe('Overview', function () {
 				<Overview {...pr} hasWritePermission={false} />
 			</PullRequestContext.Provider>,
 		);
-		assert.strictEqual(out.queryByText('Unstack all'), null);
+		assert.strictEqual(out.queryByText('Unstack All'), null);
 		out.rerender(
 			<PullRequestContext.Provider value={new PRContext({ ...pr, stack: { ...stack, pullRequests: [stack.pullRequests[0]] } })}>
 				<Overview {...pr} stack={{ ...stack, pullRequests: [stack.pullRequests[0]] }} />
 			</PullRequestContext.Provider>,
 		);
-		assert.strictEqual(out.queryByText('Unstack all'), null);
+		assert.strictEqual(out.queryByText('Unstack All'), null);
 	});
 
 	it('shows an inline error when unstacking fails', async function () {
@@ -564,11 +702,11 @@ describe('Overview', function () {
 				<Overview {...pr} />
 			</PullRequestContext.Provider>,
 		);
-		fireEvent.click(out.getByText('Unstack all'));
+		fireEvent.click(out.getByText('Unstack All'));
 		const alert = await waitForElement(() => out.container.querySelector('.stack-action-error[role="alert"]'));
 		assert.strictEqual(alert?.textContent, 'Unable to unstack pull requests: Stack is locked');
 		assert(alert.closest('.stack-section'), 'the error is shown with the stack');
-		assert.strictEqual((out.getByText('Unstack all') as HTMLButtonElement).disabled, false);
+		assert.strictEqual((out.getByText('Unstack All') as HTMLButtonElement).disabled, false);
 	});
 
 	it('uses singular wording for single-member stacks, including a retained merged PR', function () {
@@ -608,13 +746,13 @@ describe('Overview', function () {
 				<Overview {...pr} />
 			</PullRequestContext.Provider>,
 		);
-		const button = out.getByText('Update stack');
+		const button = out.getByText('Update Stack');
 		const section = out.container.querySelector('#pull-request-stack');
 		assert(section);
 		assert.strictEqual(button.closest('.stack-section'), null);
 		assert(section.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING, 'the button is below the stack');
-		assert(button.closest('.status-item')?.textContent?.includes('This branch has no conflicts with the base branch.'));
-		assert.deepStrictEqual([...section.querySelectorAll('.stack-actions button')].map(action => action.textContent), ['Unstack all']);
+		assert(button.closest('.status-item')?.textContent?.includes('No conflicts with main'));
+		assert.deepStrictEqual([...section.querySelectorAll('.stack-actions button')].map(action => action.textContent), ['Unstack All']);
 		assert.strictEqual(fireEvent.click(button), true);
 		assert(updateStack.calledOnce);
 		assert.strictEqual(section.querySelector('.stack-chevron')?.getAttribute('aria-expanded'), 'true');
@@ -631,19 +769,96 @@ describe('Overview', function () {
 		assert(content);
 		assert.strictEqual(chevron.getAttribute('aria-controls'), content.id);
 		assert.strictEqual(content.hasAttribute('hidden'), false);
-		assert(out.getByText('Unstack all'));
+		assert(out.getByText('Unstack All'));
 
 		fireEvent.click(chevron);
 
 		assert.strictEqual(chevron.getAttribute('aria-expanded'), 'false');
 		assert.strictEqual(chevron.getAttribute('aria-label'), 'Expand pull request stack');
 		assert(content.hasAttribute('hidden'));
-		assert.strictEqual(out.queryByText('Unstack all'), null, 'the stack is only unstacked while it is shown');
+		assert.strictEqual(out.queryByText('Unstack All'), null, 'the stack is only unstacked while it is shown');
 
 		fireEvent.click(out.getByText('Pull request stack'));
 
 		assert.strictEqual(chevron.getAttribute('aria-expanded'), 'true');
 		assert.strictEqual(content.hasAttribute('hidden'), false);
+	});
+
+	describe('description', function () {
+		function contextFor(pr: PullRequest) {
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			return context;
+		}
+
+		function renderDescription(context: PRContext) {
+			const postMessage = sinon.stub(context, 'postMessage').resolves();
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<EditorRoot>{(current: PullRequest) => <Overview {...current} />}</EditorRoot>
+				</PullRequestContext.Provider>,
+			);
+			const chevron = out.getByLabelText(/^(Collapse|Expand) description$/);
+			return {
+				out,
+				chevron,
+				content: document.getElementById(chevron.getAttribute('aria-controls')!)!,
+				remembered: () => postMessage.args.map(([message]) => message)
+					.filter(message => message.command === 'pr.set-description-collapsed').map(message => message.args),
+			};
+		}
+
+		it('collapses and expands from the chevron in its header, and remembers it for the next one', function () {
+			const { out, chevron, content, remembered } = renderDescription(contextFor(new PullRequestBuilder().build()));
+			assert(content.querySelector('.comment-body'), 'the chevron controls the description');
+			assert.strictEqual(chevron.getAttribute('aria-expanded'), 'true');
+			assert.strictEqual(content.hidden, false);
+
+			fireEvent.click(chevron);
+
+			assert.strictEqual(chevron.getAttribute('aria-expanded'), 'false');
+			assert.strictEqual(chevron.getAttribute('aria-label'), 'Expand description');
+			assert(content.hidden);
+			assert(out.container.querySelector('#description .review-comment-header .author-link'), 'the author is still shown');
+			assert.deepStrictEqual(remembered(), [true]);
+
+			fireEvent.click(chevron);
+
+			assert.strictEqual(chevron.getAttribute('aria-expanded'), 'true');
+			assert.strictEqual(content.hidden, false);
+			assert.deepStrictEqual(remembered(), [true, false]);
+		});
+
+		it('stays collapsed when the pull request or the webview is reloaded', function () {
+			const pr = new PullRequestBuilder().build();
+			const context = contextFor(pr);
+			const { out, chevron, content } = renderDescription(context);
+			fireEvent.click(chevron);
+
+			// Another overview can have expanded its description since, which only the next one that is opened follows.
+			act(() => {
+				context.handleMessage({ command: 'pr.initialize', pullrequest: { ...pr, isDescriptionCollapsed: false } });
+			});
+			assert(content.hidden);
+
+			out.unmount();
+			const reloaded = renderDescription(new PRContext());
+			assert.strictEqual(reloaded.chevron.getAttribute('aria-expanded'), 'false');
+			assert(reloaded.content.hidden);
+		});
+
+		it('opens collapsed when the last one was collapsed, and expands to edit without changing that', function () {
+			const { out, chevron, content, remembered } = renderDescription(contextFor(new PullRequestBuilder().isDescriptionCollapsed(true).build()));
+			assert.strictEqual(chevron.getAttribute('aria-expanded'), 'false');
+			assert(content.hidden);
+
+			fireEvent.click(out.container.querySelector('#description button[title="Edit comment"]')!);
+			fireEvent.click(out.container.querySelector('#description .form-actions .secondary')!);
+
+			assert.strictEqual(out.getByLabelText('Collapse description').getAttribute('aria-expanded'), 'true');
+			assert.strictEqual(document.getElementById('description-content')?.hidden, false);
+			assert.deepStrictEqual(remembered(), [], 'the next one still opens collapsed');
+		});
 	});
 
 	it('does not offer Update stack when the host rejects eligibility or stack details are unavailable', function () {
@@ -652,7 +867,7 @@ describe('Overview', function () {
 		const pr = new PullRequestBuilder().stack(stack).canUpdateStack(true).build();
 		const context = new PRContext(pr);
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
-		assert(out.getByText('Update stack'));
+		assert(out.getByText('Update Stack'));
 		for (const change of [
 			{ canUpdateStack: false },
 			{ stackLoaded: false },
@@ -660,7 +875,7 @@ describe('Overview', function () {
 			{ stack: undefined },
 		]) {
 			out.rerender(<PullRequestContext.Provider value={context}><Overview {...pr} {...change} /></PullRequestContext.Provider>);
-			assert.strictEqual(out.queryByText('Update stack'), null);
+			assert.strictEqual(out.queryByText('Update Stack'), null);
 		}
 	});
 
@@ -672,11 +887,11 @@ describe('Overview', function () {
 		const context = new PRContext(pr);
 		sinon.stub(context, 'updateStack').rejects(new Error('Branch changed on GitHub'));
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
-		fireEvent.click(out.getByText('Update stack'));
+		fireEvent.click(out.getByText('Update Stack'));
 		const alert = await waitForElement(() => out.container.querySelector('.stack-action-error[role="alert"]'));
 		assert.strictEqual(alert?.textContent, 'Unable to update the stack: Branch changed on GitHub');
 		assert.strictEqual(alert.closest('.stack-section'), null, 'the error is shown with the button');
-		assert.strictEqual((out.getByText('Update stack') as HTMLButtonElement).disabled, false);
+		assert.strictEqual((out.getByText('Update Stack') as HTMLButtonElement).disabled, false);
 	});
 
 	['update', 'unstack'].forEach(firstAction => {
@@ -712,15 +927,15 @@ describe('Overview', function () {
 					<Overview {...pr} />
 				</PullRequestContext.Provider>,
 			);
-			fireEvent.click(out.getByText(firstAction === 'update' ? 'Update stack' : 'Unstack all'));
+			fireEvent.click(out.getByText(firstAction === 'update' ? 'Update Stack' : 'Unstack All'));
 			const alert = await waitForElement(() => out.container.querySelector('.stack-action-error[role="alert"]'));
 			assert(alert?.textContent?.includes('Previous action failed'));
 
-			fireEvent.click(out.getByText(firstAction === 'update' ? 'Unstack all' : 'Update stack'));
+			fireEvent.click(out.getByText(firstAction === 'update' ? 'Unstack All' : 'Update Stack'));
 			assert.strictEqual(out.container.querySelector('.stack-action-error'), null);
 			assert(out.getByText(firstAction === 'update' ? 'Unstacking...' : 'Updating...'));
 			finish();
-			await waitForElement(() => out.getByText(firstAction === 'update' ? 'Unstack all' : 'Update stack'));
+			await waitForElement(() => out.getByText(firstAction === 'update' ? 'Unstack All' : 'Update Stack'));
 			assert.strictEqual(out.container.querySelector('.stack-action-error'), null);
 		});
 	});
@@ -802,7 +1017,7 @@ describe('Overview', function () {
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
 			assert(out.container.querySelector('#pull-request-stack'));
 			if (mergeable === PullRequestMergeability.Behind) {
-				assert(out.getByText('This branch is out-of-date with the base branch.'));
+				assert(out.getByText('Branch is out of date'));
 			}
 			assert.strictEqual(out.queryByText(/Update with merge commit/i), null);
 			out.unmount();
@@ -824,11 +1039,11 @@ describe('Overview', function () {
 		const updateBranch = sinon.stub(context, 'updateBranch');
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
-		assert(out.getByText('This branch is out-of-date with the base branch.'));
-		const button = out.getByText('Update stack');
+		assert(out.getByText('Branch is out of date'));
+		const button = out.getByText('Update Stack');
 		assert.strictEqual(button.closest('.stack-section'), null);
-		assert(button.closest('.status-item')?.textContent?.includes('This branch is out-of-date with the base branch.'));
-		assert.strictEqual(out.queryAllByText('Update stack').length, 1);
+		assert(button.closest('.status-item')?.textContent?.includes('Branch is out of date'));
+		assert.strictEqual(out.queryAllByText('Update Stack').length, 1);
 		assert.strictEqual(out.queryByText(/Update with merge commit/i), null);
 		fireEvent.click(button);
 		assert(updateStack.calledOnce);
@@ -851,10 +1066,10 @@ describe('Overview', function () {
 		const updateStack = sinon.stub(context, 'updateStack').resolves({ updatedPullRequests: [794, 795] });
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
-		assert.strictEqual(out.getByText('Update stack').closest('.stack-section'), null);
-		assert.strictEqual(out.queryAllByText('Update stack').length, 1);
+		assert.strictEqual(out.getByText('Update Stack').closest('.stack-section'), null);
+		assert.strictEqual(out.queryAllByText('Update Stack').length, 1);
 		assert.strictEqual(out.queryByText(/Update with merge commit/i), null);
-		fireEvent.click(out.getByText('Update stack'));
+		fireEvent.click(out.getByText('Update Stack'));
 		assert(updateStack.calledOnce);
 	});
 
@@ -868,7 +1083,7 @@ describe('Overview', function () {
 			],
 		}).build();
 		const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
-		assert.strictEqual(out.queryByText('Update stack'), null);
+		assert.strictEqual(out.queryByText('Update Stack'), null);
 	});
 
 	it('offers Update stack next to the no-conflicts status when the stack is behind but GitHub reports no conflicts', function () {
@@ -881,12 +1096,12 @@ describe('Overview', function () {
 		}).build();
 		const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
 
-		assert(out.getByText('Update stack').closest('.status-item')?.textContent?.includes('This branch has no conflicts with the base branch.'));
-		assert.strictEqual(out.queryAllByText('Update stack').length, 1);
+		assert(out.getByText('Update Stack').closest('.status-item')?.textContent?.includes('No conflicts with main'));
+		assert.strictEqual(out.queryAllByText('Update Stack').length, 1);
 		out.unmount();
 
 		const sidebar = render(<PullRequestContext.Provider value={new PRContext(pr)}><ActivityBarOverview {...pr} /></PullRequestContext.Provider>);
-		assert.strictEqual(sidebar.queryByText('Update stack'), null, 'the sidebar only updates the stack to resolve conflicts');
+		assert.strictEqual(sidebar.queryByText('Update Stack'), null, 'the sidebar only updates the stack to resolve conflicts');
 	});
 
 	it('offers Update stack for other updateable stacked branches', function () {
@@ -900,10 +1115,10 @@ describe('Overview', function () {
 		const updateBranch = sinon.stub(context, 'updateBranch');
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
-		assert.strictEqual(out.getByText('Update stack').closest('.stack-section'), null);
-		assert.strictEqual(out.queryAllByText('Update stack').length, 1);
+		assert.strictEqual(out.getByText('Update Stack').closest('.stack-section'), null);
+		assert.strictEqual(out.queryAllByText('Update Stack').length, 1);
 		assert.strictEqual(out.queryByText(/Update with merge commit/i), null);
-		fireEvent.click(out.getByText('Update stack'));
+		fireEvent.click(out.getByText('Update Stack'));
 		assert(updateStack.calledOnce);
 		assert(updateBranch.notCalled);
 	});
@@ -919,7 +1134,7 @@ describe('Overview', function () {
 		const context = new PRContext(pr);
 		const updateBranch = sinon.stub(context, 'updateBranch').resolves();
 		const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
-		fireEvent.click(out.getByText('Resolve conflicts'));
+		fireEvent.click(out.getByText('Resolve Conflicts'));
 		assert(updateBranch.calledOnce);
 	});
 
@@ -948,17 +1163,17 @@ describe('Overview', function () {
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
 			assert(out.getByText('This branch has conflicts that must be resolved.'));
-			assert.strictEqual(out.queryAllByText('Resolve conflicts').length, 1, 'the stack has a single update action');
-			assert(out.getByText('Resolve conflicts').closest('.status-item')?.textContent?.includes('This branch has conflicts that must be resolved.'));
-			assert.strictEqual(out.queryByText('Update stack'), null);
-			fireEvent.click(out.getByText('Resolve conflicts'));
+			assert.strictEqual(out.queryAllByText('Resolve Conflicts').length, 1, 'the stack has a single update action');
+			assert(out.getByText('Resolve Conflicts').closest('.status-item')?.textContent?.includes('This branch has conflicts that must be resolved.'));
+			assert.strictEqual(out.queryByText('Update Stack'), null);
+			fireEvent.click(out.getByText('Resolve Conflicts'));
 
 			assert(updateStack.calledOnce);
 			assert(updateBranch.notCalled);
 			await wait(() => assert.strictEqual(out.getByText('Updating...').closest('button')!.disabled, true));
-			assert.strictEqual(out.getByText('Unstack all').closest('button')!.disabled, true, 'stack actions share progress');
+			assert.strictEqual(out.getByText('Unstack All').closest('button')!.disabled, true, 'stack actions share progress');
 			finishUpdate();
-			await wait(() => assert.strictEqual(out.getByText('Resolve conflicts').closest('button')!.disabled, false));
+			await wait(() => assert.strictEqual(out.getByText('Resolve Conflicts').closest('button')!.disabled, false));
 		});
 
 		it('offers to resolve conflicts when another pull request in the stack has conflicts', function () {
@@ -968,11 +1183,11 @@ describe('Overview', function () {
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
 			assert(out.getByText('A pull request in this stack has conflicts that must be resolved.'));
-			assert.strictEqual(out.queryByText('This branch has no conflicts with the base branch.'), null);
-			assert.strictEqual(out.queryAllByText('Resolve conflicts').length, 1, 'the stack has a single update action');
-			assert(out.getByText('Resolve conflicts').closest('.status-item')?.textContent?.includes('A pull request in this stack has conflicts that must be resolved.'));
-			assert.strictEqual(out.queryByText('Update stack'), null);
-			fireEvent.click(out.getByText('Resolve conflicts'));
+			assert.strictEqual([...out.container.querySelectorAll('.status-heading')].some(heading => heading.textContent?.startsWith('No conflicts')), false);
+			assert.strictEqual(out.queryAllByText('Resolve Conflicts').length, 1, 'the stack has a single update action');
+			assert(out.getByText('Resolve Conflicts').closest('.status-item')?.textContent?.includes('A pull request in this stack has conflicts that must be resolved.'));
+			assert.strictEqual(out.queryByText('Update Stack'), null);
+			fireEvent.click(out.getByText('Resolve Conflicts'));
 			assert(updateStack.calledOnce);
 		});
 
@@ -983,7 +1198,7 @@ describe('Overview', function () {
 			const out = render(<PullRequestContext.Provider value={context}><ActivityBarOverview {...pr} /></PullRequestContext.Provider>);
 
 			assert(out.getByText('A pull request in this stack has conflicts that must be resolved.'));
-			fireEvent.click(out.getByText('Resolve conflicts'));
+			fireEvent.click(out.getByText('Resolve Conflicts'));
 			assert(updateStack.calledOnce);
 		});
 
@@ -992,7 +1207,7 @@ describe('Overview', function () {
 			for (const Component of [Overview, ActivityBarOverview]) {
 				const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Component {...pr} /></PullRequestContext.Provider>);
 				assert(out.getByText('A pull request in this stack has conflicts that must be resolved.'));
-				assert.strictEqual(out.queryByText('Resolve conflicts'), null);
+				assert.strictEqual(out.queryByText('Resolve Conflicts'), null);
 				out.unmount();
 			}
 		});
@@ -1006,8 +1221,8 @@ describe('Overview', function () {
 				],
 			}).build();
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
-			assert(out.getByText('Update stack'));
-			assert.strictEqual(out.queryByText('Resolve conflicts'), null);
+			assert(out.getByText('Update Stack'));
+			assert.strictEqual(out.queryByText('Resolve Conflicts'), null);
 			assert.strictEqual(out.queryByText('A pull request in this stack has conflicts that must be resolved.'), null);
 		});
 
@@ -1018,7 +1233,7 @@ describe('Overview', function () {
 			sinon.stub(context, 'updateStack').rejects(new Error('Branch D1 changed on GitHub.'));
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
-			fireEvent.click(out.getByText('Resolve conflicts'));
+			fireEvent.click(out.getByText('Resolve Conflicts'));
 
 			await wait(() => assert.strictEqual(out.getByRole('alert').textContent, 'Unable to update the stack: Branch D1 changed on GitHub.'));
 			assert.strictEqual(out.getByRole('alert').closest('.stack-section'), null);
@@ -1029,13 +1244,13 @@ describe('Overview', function () {
 				.mergeable(PullRequestMergeability.Conflict).stack(conflictingStack).build();
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
 			assert(out.getByText('This branch has conflicts that must be resolved.'));
-			assert.strictEqual(out.queryByText('Resolve conflicts'), null);
+			assert.strictEqual(out.queryByText('Resolve Conflicts'), null);
 		});
 
 		it('does not offer conflict resolution before stack membership is known', function () {
 			const pr = { ...new PullRequestBuilder().canUpdateBranch(true).mergeable(PullRequestMergeability.Conflict).build(), stackLoaded: false };
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
-			assert.strictEqual(out.queryByText('Resolve conflicts'), null);
+			assert.strictEqual(out.queryByText('Resolve Conflicts'), null);
 		});
 
 		it('resolves conflicts by updating the stack from the sidebar and shows failures there', async function () {
@@ -1046,7 +1261,7 @@ describe('Overview', function () {
 			const updateBranch = sinon.stub(context, 'updateBranch');
 			const out = render(<PullRequestContext.Provider value={context}><ActivityBarOverview {...pr} /></PullRequestContext.Provider>);
 
-			fireEvent.click(out.getByText('Resolve conflicts'));
+			fireEvent.click(out.getByText('Resolve Conflicts'));
 
 			assert(updateStack.calledOnce);
 			assert(updateBranch.notCalled);
@@ -1057,7 +1272,7 @@ describe('Overview', function () {
 			const pr = new PullRequestBuilder().canUpdateBranch(true).canUpdateStack(false)
 				.mergeable(PullRequestMergeability.Conflict).stack(conflictingStack).build();
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><ActivityBarOverview {...pr} /></PullRequestContext.Provider>);
-			assert.strictEqual(out.queryByText('Resolve conflicts'), null);
+			assert.strictEqual(out.queryByText('Resolve Conflicts'), null);
 		});
 	});
 
@@ -1140,7 +1355,7 @@ describe('Overview', function () {
 				<Overview {...pr} />
 			</PullRequestContext.Provider>,
 		);
-		assert(out.getByText('Merge partial stack (1 pull request)'));
+		assert(out.getByText('Merge Partial Stack (1 Pull Request)'));
 	});
 
 	it('does not offer to merge a stack without write permission', function () {
@@ -1178,7 +1393,7 @@ describe('Overview', function () {
 			</PullRequestContext.Provider>,
 		);
 
-		assert(out.getByText('Add stack to merge queue'));
+		assert(out.getByText('Add Stack to Merge Queue'));
 		assert.strictEqual(out.container.querySelector('.automerge-section select'), null);
 	});
 
@@ -1200,8 +1415,8 @@ describe('Overview', function () {
 			</PullRequestContext.Provider>,
 		);
 
-		fireEvent.click(out.getByText('Merge stack (1 pull request)'));
-		fireEvent.click(out.getByText('Merge stack (1 pull request)'));
+		fireEvent.click(out.getByText('Merge Stack (1 Pull Request)'));
+		fireEvent.click(out.getByText('Merge Stack (1 Pull Request)'));
 		await wait(() => assert.strictEqual(context.pr?.stackMergeStatus, 'pending'));
 
 		assert(mergeStack.calledOnceWithExactly('merge'));
@@ -1227,13 +1442,117 @@ describe('Overview', function () {
 			</PullRequestContext.Provider>,
 		);
 
-		fireEvent.click(out.getByText('Merge stack (1 pull request)'));
-		fireEvent.click(out.getByText('Merge stack (1 pull request)'));
+		fireEvent.click(out.getByText('Merge Stack (1 Pull Request)'));
+		fireEvent.click(out.getByText('Merge Stack (1 Pull Request)'));
 
 		assert(mergeStack.calledOnce);
 		assert.strictEqual((await waitForElement(() => out.container.querySelector('[role="alert"]')))?.textContent, 'Unable to merge stack: Required checks failed');
 		assert.strictEqual(context.pr?.state, GithubItemStateEnum.Open);
-		assert.strictEqual(out.getByText('Merge stack (1 pull request)').hasAttribute('disabled'), false);
+		assert.strictEqual(out.getByText('Merge Stack (1 Pull Request)').hasAttribute('disabled'), false);
+	});
+
+	describe('stack auto-merge', function () {
+		const entry = (position: number, mergeable = PullRequestMergeability.NotMergeable): PullRequestStack['pullRequests'][number] => ({
+			position, number: 792 + position, title: `Change ${position}`, head: `D${position}`, url: `https://example.com/${792 + position}`,
+			state: GithubItemStateEnum.Open, isDraft: false, mergeable,
+		});
+		const stack: PullRequestStack = { position: 2, size: 3, base: 'main', pullRequests: [entry(1), entry(2), entry(3)] };
+
+		it('is offered for this pull request and the ones below it while the stack cannot be merged', async function () {
+			const pr = new PullRequestBuilder().number(794).mergeable(PullRequestMergeability.NotMergeable).stack(stack)
+				.mergeMethodsAvailability({ merge: true, squash: true, rebase: false })
+				.stackAutoMerge({ viewerCanEnable: true, viewerCanDisable: false }).build();
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			const enabled = { enabledThrough: 794, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true };
+			const postMessage = sinon.stub(context, 'postMessage').resolves(enabled);
+			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
+
+			const checkbox = out.getByLabelText('Merge automatically when requirements are met (2 pull requests)') as HTMLInputElement;
+			assert.strictEqual(checkbox.checked, false);
+			assert.strictEqual(out.container.querySelector<HTMLOptionElement>('.automerge-section option[value="rebase"]')?.disabled, true);
+			// The merge method is chosen before enabling, without changing anything on GitHub.
+			fireEvent.change(out.container.querySelector('.automerge-section select')!, { target: { value: 'squash' } });
+			fireEvent.click(checkbox);
+
+			await wait(() => assert.deepStrictEqual(context.pr?.stackAutoMerge, enabled));
+			assert(postMessage.calledOnceWithExactly({
+				command: 'pr.update-stack-automerge',
+				args: { autoMerge: true, autoMergeMethod: 'squash', expectedEnabledThrough: undefined },
+			}));
+		});
+
+		it('counts only this pull request at the bottom of the stack, since the ones above are not merged with it', function () {
+			const pr = new PullRequestBuilder().number(793).mergeable(PullRequestMergeability.NotMergeable).stack({ ...stack, position: 1 })
+				.stackAutoMerge({ viewerCanEnable: true, viewerCanDisable: false }).build();
+			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
+
+			assert(out.getByLabelText('Merge automatically when requirements are met (1 pull request)'));
+		});
+
+		it('shows the merge method of a request that is enabled elsewhere, instead of the one chosen here', async function () {
+			const pr = new PullRequestBuilder().number(794).mergeable(PullRequestMergeability.NotMergeable).stack(stack)
+				.stackAutoMerge({ viewerCanEnable: true, viewerCanDisable: false }).build();
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			sinon.stub(context, 'postMessage').resolves();
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<EditorRoot>{(current: PullRequest) => <Overview {...current} />}</EditorRoot>
+				</PullRequestContext.Provider>,
+			);
+			const method = () => out.container.querySelector<HTMLSelectElement>('.automerge-section select');
+			fireEvent.change(method()!, { target: { value: 'rebase' } });
+
+			context.handleMessage({
+				command: 'pr.update',
+				pullrequest: { stackAutoMerge: { enabledThrough: 795, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true } },
+			});
+
+			await wait(() => assert.strictEqual(method()?.value, 'squash'));
+			assert.strictEqual(method()?.disabled, true);
+		});
+
+		it('disables the request that was shown, which can only be disabled and not changed, since GitHub cannot change its merge method', async function () {
+			const pr = new PullRequestBuilder().number(794).mergeable(PullRequestMergeability.NotMergeable).stack(stack)
+				.stackAutoMerge({ enabledThrough: 795, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true }).build();
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			const postMessage = sinon.stub(context, 'postMessage').resolves({ viewerCanEnable: true, viewerCanDisable: false });
+			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
+
+			const checkbox = out.getByLabelText('Merge automatically when requirements are met (enabled through #795)') as HTMLInputElement;
+			assert.strictEqual(checkbox.checked, true);
+			assert.strictEqual(checkbox.disabled, false);
+			const method = out.container.querySelector<HTMLSelectElement>('.automerge-section select');
+			assert.strictEqual(method?.value, 'squash');
+			assert.strictEqual(method?.disabled, true);
+			fireEvent.click(checkbox);
+
+			await wait(() => assert(postMessage.calledOnceWithExactly({
+				command: 'pr.update-stack-automerge',
+				args: { autoMerge: false, autoMergeMethod: 'squash', expectedEnabledThrough: 795 },
+			})));
+		});
+
+		it('still shows a request covering a pull request that is ready to merge, so that it can be disabled, but offers no new one', function () {
+			const ready: PullRequestStack = {
+				...stack,
+				pullRequests: [entry(1, PullRequestMergeability.Mergeable), entry(2, PullRequestMergeability.Mergeable), entry(3)],
+			};
+			const covered = new PullRequestBuilder().number(794).stack(ready)
+				.stackAutoMerge({ enabledThrough: 795, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true }).build();
+			const out = render(<PullRequestContext.Provider value={new PRContext(covered)}><Overview {...covered} /></PullRequestContext.Provider>);
+
+			assert(out.container.querySelector('.stack-merge'));
+			assert(out.getByLabelText('Merge automatically when requirements are met (enabled through #795)'));
+
+			const uncovered = { ...covered, stackAutoMerge: { viewerCanEnable: true, viewerCanDisable: false } };
+			const other = render(<PullRequestContext.Provider value={new PRContext(uncovered)}><Overview {...uncovered} /></PullRequestContext.Provider>);
+
+			assert(other.container.querySelector('.stack-merge'));
+			assert.strictEqual(other.container.querySelector('#automerge-checkbox'), null);
+		});
 	});
 
 	describe('merge all', function () {
@@ -1248,7 +1567,7 @@ describe('Overview', function () {
 			const pr = middleOf().build();
 			for (const Component of [Overview, ActivityBarOverview]) {
 				const view = render(<PullRequestContext.Provider value={new PRContext(pr)}><Component {...pr} /></PullRequestContext.Provider>);
-				assert(view.getByText('Merge partial stack (2 pull requests)'));
+				assert(view.getByText('Merge Partial Stack (2 Pull Requests)'));
 				const mergeAll = view.getByLabelText('Merge all 3 open pull requests in this stack');
 				assert.strictEqual(mergeAll.getAttribute('title'), 'Merge all 3 open pull requests in this stack');
 				assert(mergeAll.classList.contains('icon-button'));
@@ -1263,8 +1582,8 @@ describe('Overview', function () {
 			fireEvent.change(out.getByLabelText('Select merge method'), { target: { value: 'squash' } });
 			fireEvent.click(out.getByLabelText('Merge all 3 open pull requests in this stack'));
 			assert(out.getByText('Merge all 3 open pull requests in this stack?'));
-			assert.strictEqual(out.queryByText('Merge partial stack (2 pull requests)'), null);
-			fireEvent.click(out.getByText('Merge all (3 pull requests)'));
+			assert.strictEqual(out.queryByText('Merge Partial Stack (2 Pull Requests)'), null);
+			fireEvent.click(out.getByText('Merge All (3 Pull Requests)'));
 
 			await wait(() => assert.strictEqual(context.pr?.state, GithubItemStateEnum.Merged));
 			assert(mergeStack.calledOnceWithExactly('squash', 795));
@@ -1274,11 +1593,11 @@ describe('Overview', function () {
 			const pr = middleOf().mergeQueueMethod('squash').build();
 			const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
 
-			assert(out.getByText('Add partial stack to merge queue'));
+			assert(out.getByText('Add Partial Stack to Merge Queue'));
 			fireEvent.click(out.getByLabelText('Add all 3 open pull requests in this stack to the merge queue'));
 
 			assert(out.getByText('Add all 3 open pull requests in this stack to the merge queue?'));
-			assert(out.getByText('Add all to merge queue'));
+			assert(out.getByText('Add All to Merge Queue'));
 		});
 
 		it('only merges this pull request and the ones below it with Merge stack', async function () {
@@ -1287,9 +1606,9 @@ describe('Overview', function () {
 			const mergeStack = sinon.stub(context, 'mergeStack').resolves({ status: 'merged', state: GithubItemStateEnum.Merged });
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
 
-			fireEvent.click(out.getByText('Merge partial stack (2 pull requests)'));
+			fireEvent.click(out.getByText('Merge Partial Stack (2 Pull Requests)'));
 			assert(out.getByText('Merge this pull request and 1 open pull request below it?'));
-			fireEvent.click(out.getByText('Merge partial stack (2 pull requests)'));
+			fireEvent.click(out.getByText('Merge Partial Stack (2 Pull Requests)'));
 
 			await wait(() => assert(mergeStack.calledOnce));
 			assert(mergeStack.calledOnceWithExactly('merge'));
@@ -1306,7 +1625,7 @@ describe('Overview', function () {
 			const top = new PullRequestBuilder().number(795).stack({ position: 3, size: 3, base: 'main', pullRequests: [entry(1), entry(2), entry(3)] }).build();
 			for (const pr of [...notReady, top]) {
 				const out = render(<PullRequestContext.Provider value={new PRContext(pr)}><Overview {...pr} /></PullRequestContext.Provider>);
-				assert(out.getByText(/^Merge (partial )?stack/));
+				assert(out.getByText(/^Merge (Partial )?Stack/));
 				assert.strictEqual(out.queryByLabelText(/^Merge all/), null);
 				out.unmount();
 			}
@@ -1398,6 +1717,365 @@ describe('Overview', function () {
 		assert.strictEqual(out.container.querySelector('[aria-label="View Pull Request Changes"]'), null);
 	});
 
+	it('does not show the checkout button in the agents window', function () {
+		for (const isCurrentlyCheckedOut of [false, true]) {
+			const pr = new PullRequestBuilder().isAgentSessionsWorkspace(true).isCurrentlyCheckedOut(isCurrentlyCheckedOut).build();
+			const context = new PRContext(pr);
+
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+
+			assert.strictEqual(out.queryByText('Checkout'), null);
+			assert.strictEqual(out.queryByText('Checkout \'main\''), null);
+			assert.strictEqual(out.container.querySelector('[data-vscode-context*="github:checkoutMenu"]'), null);
+			assert(out.getByText('Refresh'));
+			cleanup();
+		}
+	});
+
+	describe('overview tabs', function () {
+		function renderTabbedOverview(pr = new PullRequestBuilder().overviewTabs(true).build(), beforeRender?: (context: PRContext) => void) {
+			const context = new PRContext(pr);
+			beforeRender?.(context);
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+			const tabs = [...out.container.querySelectorAll<HTMLElement>('[role="tab"]')];
+			const selectedTab = () => tabs.find(tab => tab.getAttribute('aria-selected') === 'true')?.textContent;
+			const visiblePanels = () => [...out.container.querySelectorAll<HTMLElement>('[role="tabpanel"]')].filter(panel => !panel.hidden);
+			return { context, out, tabs, selectedTab, visiblePanels };
+		}
+
+		const failedCheckRun: PullRequestCheckStatus = {
+			id: 'build', state: CheckState.Failure, context: 'Build',
+			description: null, targetUrl: null, workflowName: undefined, event: undefined,
+			url: undefined, avatarUrl: undefined, isRequired: false, isCheckRun: true, databaseId: 1,
+		};
+
+		function reviewEvent(comments: Partial<IComment>[]): ReviewEvent {
+			return {
+				id: 1,
+				event: EventType.Reviewed,
+				submittedAt: '2019-01-01T10:00:00Z',
+				body: '',
+				htmlUrl: 'https://github.com/owner/name/pull/1234#pullrequestreview-1',
+				user: new AccountBuilder().build(),
+				authorAssociation: 'MEMBER',
+				state: 'COMMENTED',
+				comments: comments.map((comment, index) => ({
+					id: index,
+					url: '',
+					diffHunk: '',
+					body: 'Please rename this.',
+					createdAt: '2019-01-01T10:00:00Z',
+					htmlUrl: '',
+					graphNodeId: `comment-${index}`,
+					user: new AccountBuilder().build(),
+					path: 'src/file.ts',
+					position: 1,
+					threadId: `thread-${index}`,
+					isResolved: false,
+					...comment,
+				})),
+			};
+		}
+
+		/** The session action shown on the right of the tabs, if any. */
+		function visibleSessionAction(container: HTMLElement) {
+			const visible = [...container.querySelectorAll<HTMLElement>('.overview-session-action')].filter(action => !action.hidden);
+			assert(visible.length <= 1);
+			return visible[0]?.querySelector('button');
+		}
+
+		/** The label of the session action shown with each tab selected, by tab. */
+		function sessionActionsByTab(container: HTMLElement, tabs: HTMLElement[]) {
+			return Object.fromEntries(tabs.map(tab => {
+				fireEvent.click(tab);
+				return [tab.textContent, visibleSessionAction(container)?.textContent ?? null];
+			}));
+		}
+
+		/** An open pull request in the agents window with `overrides`. */
+		const agentsPullRequestWith = (overrides: Partial<PullRequest>): PullRequest =>
+			({ ...new PullRequestBuilder().isAgentSessionsWorkspace(true).overviewTabs(true).build(), ...overrides });
+
+		it('puts failed checks and unresolved comments in the session from the right of their tabs', async function () {
+			const stubs: { fixChecks?: SinonStub; addressComments?: SinonStub } = {};
+			let finishFixChecks = () => { };
+			const { out, tabs } = renderTabbedOverview(agentsPullRequestWith({
+				status: { state: CheckState.Failure, statuses: [failedCheckRun] },
+				events: [reviewEvent([{}])],
+			}), context => {
+				stubs.fixChecks = sinon.stub(context, 'fixChecksInSession').returns(new Promise<void>(resolve => { finishFixChecks = resolve; }));
+				stubs.addressComments = sinon.stub(context, 'addressCommentsInSession').resolves();
+			});
+			const [timelineTab, checksTab] = tabs;
+
+			assert.deepStrictEqual(sessionActionsByTab(out.container, tabs), {
+				'Checks/Merge': 'Fix Checks in Session',
+				'Timeline': 'Address Comments in Session',
+				'Metadata': null,
+			});
+			// In the bar with the tabs, but not in the tab list, which only has tabs.
+			const actions = [...out.container.querySelectorAll('.overview-session-action')];
+			assert.deepStrictEqual(actions.map(action => action.parentElement?.className), ['overview-tab-bar', 'overview-tab-bar']);
+			assert.strictEqual(out.container.querySelector('[role="tablist"] .overview-session-action, [role="tabpanel"] .overview-session-action'), null);
+
+			fireEvent.click(checksTab);
+			const fixChecks = visibleSessionAction(out.container);
+			assert(fixChecks);
+			fireEvent.click(fixChecks);
+			fireEvent.click(timelineTab);
+			const addressComments = visibleSessionAction(out.container);
+			assert(addressComments);
+			fireEvent.click(addressComments);
+			await wait(() => assert(stubs.fixChecks?.calledOnce && stubs.addressComments?.calledOnce));
+
+			// A running action stays disabled when its tab is selected again.
+			fireEvent.click(checksTab);
+			assert.strictEqual(visibleSessionAction(out.container), fixChecks);
+			assert.strictEqual(fixChecks.disabled, true);
+			finishFixChecks();
+			await wait(() => assert.strictEqual(fixChecks.disabled, false));
+		});
+
+		it('only offers the session actions for failed checks and posted unresolved comments of open pull requests', function () {
+			const none = { 'Checks/Merge': null, 'Timeline': null, 'Metadata': null };
+			const cases: [string, Partial<PullRequest>][] = [
+				['no failures or threads', {
+					status: { state: CheckState.Success, statuses: [{ ...failedCheckRun, state: CheckState.Success }] },
+					events: [reviewEvent([{ threadId: undefined, isResolved: undefined }])],
+				}],
+				['resolved and draft comments', {
+					events: [reviewEvent([{ isResolved: true }, { isDraft: true }])],
+				}],
+				['closed', {
+					state: GithubItemStateEnum.Closed,
+					status: { state: CheckState.Failure, statuses: [failedCheckRun] },
+					events: [reviewEvent([{}])],
+				}],
+			];
+			for (const [description, overrides] of cases) {
+				const { out, tabs } = renderTabbedOverview(agentsPullRequestWith(overrides));
+				assert.deepStrictEqual(sessionActionsByTab(out.container, tabs), none, description);
+				cleanup();
+			}
+		});
+
+		it('splits the overview into timeline, checks, and metadata tabs', function () {
+			const { out, tabs, selectedTab, visiblePanels } = renderTabbedOverview();
+
+			assert.deepStrictEqual(tabs.map(tab => tab.textContent), ['Timeline', 'Checks/Merge', 'Metadata']);
+			assert.strictEqual(selectedTab(), 'Timeline');
+			assert.deepStrictEqual(visiblePanels().map(panel => panel.id), ['overview-panel-timeline']);
+			assert.deepStrictEqual(visiblePanels().map(panel => panel.getAttribute('aria-labelledby')), [tabs[0].id]);
+			assert(visiblePanels()[0].querySelector('#description'));
+			assert(visiblePanels()[0].querySelector('#comment-form'));
+
+			fireEvent.click(tabs[1]);
+			assert.strictEqual(selectedTab(), 'Checks/Merge');
+			assert.strictEqual(out.container.querySelectorAll('#status-checks').length, 1);
+			assert.deepStrictEqual(visiblePanels().map(panel => panel.id), ['overview-panel-checks']);
+			assert(visiblePanels()[0].querySelector('#status-checks .automerge-section'));
+
+			fireEvent.click(tabs[2]);
+			assert.strictEqual(selectedTab(), 'Metadata');
+			assert(visiblePanels()[0].querySelector('#sidebar #reviewers'));
+		});
+
+		it('moves between tabs with the arrow, Home, and End keys', function () {
+			const { tabs, selectedTab } = renderTabbedOverview();
+
+			for (const [from, key, expected] of [[0, 'ArrowLeft', 2], [2, 'ArrowRight', 0], [0, 'End', 2], [2, 'Home', 0], [0, 'ArrowRight', 1]] as const) {
+				fireEvent.keyDown(tabs[from], { key });
+				assert.strictEqual(selectedTab(), tabs[expected].textContent, `${key} from ${tabs[from].textContent}`);
+				assert.strictEqual(document.activeElement, tabs[expected]);
+				assert.deepStrictEqual(tabs.map(tab => tab.tabIndex), tabs.map((_, index) => index === expected ? 0 : -1));
+			}
+		});
+
+		it('shows on the checks tab whether the pull request can be merged', function () {
+			const tabbedPullRequest = () => new PullRequestBuilder().overviewTabs(true);
+			const failedCheck: PullRequestCheckStatus = {
+				id: 'build', state: CheckState.Failure, context: 'build', description: null, targetUrl: null, workflowName: undefined,
+				event: undefined, url: undefined, avatarUrl: undefined, isRequired: false, isCheckRun: false, databaseId: undefined,
+			};
+			const cases: [string, PullRequest, string | undefined][] = [
+				['mergeable', tabbedPullRequest().build(), 'Ready to merge'],
+				['mergeable with a failed check', tabbedPullRequest()
+					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Ready to merge'],
+				['blocked with a failed check', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Cannot be merged, checks failed'],
+				['blocked by requested changes', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Pending, approvals: [], requestedChanges: ['reviewer'] }).build(),
+					'Cannot be merged, changes requested'],
+				['waiting for an approval', tabbedPullRequest().mergeable(PullRequestMergeability.NotMergeable)
+					.reviewRequirement({ count: 1, state: CheckState.Failure, approvals: [], requestedChanges: [] }).build(), 'Cannot be merged yet'],
+				['conflicting', tabbedPullRequest().mergeable(PullRequestMergeability.Conflict).build(), 'Cannot be merged yet'],
+				['draft that can otherwise be merged', tabbedPullRequest().isDraft(true).build(), undefined],
+				['draft in a stack that can otherwise be merged', tabbedPullRequest().isDraft(true).number(794).stack({
+					position: 2,
+					size: 2,
+					base: 'main',
+					pullRequests: [
+						{ position: 1, number: 793, title: 'First Change', head: 'D1', url: 'https://example.com/793', state: GithubItemStateEnum.Merged, isDraft: false, mergeable: PullRequestMergeability.Unknown },
+						{ position: 2, number: 794, title: 'Second Change', head: 'D2', url: 'https://example.com/794', state: GithubItemStateEnum.Open, isDraft: true, mergeable: PullRequestMergeability.Mergeable },
+					],
+				}).build(), undefined],
+				['draft blocked by a failed check', tabbedPullRequest().isDraft(true).mergeable(PullRequestMergeability.NotMergeable)
+					.status(status => status.state(CheckState.Failure).statuses([failedCheck])).build(), 'Cannot be merged, checks failed'],
+				['in a stack with a pull request below that is being checked', tabbedPullRequest().number(794).stack({
+					position: 2,
+					size: 2,
+					base: 'main',
+					pullRequests: [
+						{ position: 1, number: 793, title: 'First Change', head: 'D1', url: 'https://example.com/793', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Unknown },
+						{ position: 2, number: 794, title: 'Second Change', head: 'D2', url: 'https://example.com/794', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
+					],
+				}).build(), undefined],
+				['being checked', tabbedPullRequest().mergeable(PullRequestMergeability.Unknown).build(), undefined],
+				['merged', tabbedPullRequest().state(GithubItemStateEnum.Merged).build(), undefined],
+			];
+			for (const [description, pr, expected] of cases) {
+				const { tabs } = renderTabbedOverview(pr);
+				assert.strictEqual(tabs[1].querySelector('.overview-tab-badge')?.getAttribute('aria-label'), expected, description);
+				cleanup();
+			}
+		});
+
+		const reviewComment = (id: number, pullRequestReviewId: number, threadId: string): IComment => ({
+			id, pullRequestReviewId, threadId, path: 'file.ts', body: 'Please change this', diffHunk: '', url: '', htmlUrl: '',
+			graphNodeId: `comment-${id}`, createdAt: '', user: new AccountBuilder().build(),
+		});
+
+		/** A review with one comment in each of its threads. */
+		const review = (id: number, state: ReviewStateValue, threads: { [threadId: string]: boolean }): ReviewEvent => ({
+			id, event: EventType.Reviewed, submittedAt: '', body: '', htmlUrl: '', user: new AccountBuilder().build(), authorAssociation: 'OWNER', state,
+			comments: Object.keys(threads).map((threadId, index) => reviewComment(id * 100 + index, id, threadId)),
+			reviewThreads: Object.fromEntries(Object.entries(threads).map(([threadId, isResolved]) =>
+				[threadId, { threadId, canResolve: true, canUnresolve: true, isResolved }])),
+		});
+
+		const unresolvedCount = (out: RenderResult) => out.container.querySelector('#overview-tab-timeline .overview-tab-count')?.getAttribute('aria-label');
+
+		it('shows the number of unresolved conversations on the timeline tab', function () {
+			const cases: [TimelineEvent[], string | undefined][] = [
+				// Threads in a pending review have not been published yet.
+				[[review(1, 'COMMENTED', { a: false, b: true }), review(2, 'CHANGES_REQUESTED', { c: false }), review(3, 'PENDING', { d: false })], '2 unresolved conversations'],
+				[[review(1, 'COMMENTED', { a: false })], '1 unresolved conversation'],
+				[[review(1, 'COMMENTED', { a: true })], undefined],
+			];
+			for (const [events, expected] of cases) {
+				const { out, tabs } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).events(events).build());
+				assert.strictEqual(unresolvedCount(out), expected);
+				assert.strictEqual(tabs[0].querySelector('.overview-tab-count')?.textContent, expected?.split(' ')[0]);
+				cleanup();
+			}
+		});
+
+		it('stops counting a conversation once its last comment is deleted', async function () {
+			const event = review(1, 'COMMENTED', { a: false, b: false });
+			event.comments.push(reviewComment(102, 1, 'b'));
+			const pr = new PullRequestBuilder().overviewTabs(true).events([event]).build();
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			sinon.stub(context, 'postMessage').resolves({ deleted: true } satisfies DeleteCommentReply);
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<EditorRoot>{(current: PullRequest) => <Overview {...current} />}</EditorRoot>
+				</PullRequestContext.Provider>,
+			);
+			assert.strictEqual(unresolvedCount(out), '2 unresolved conversations');
+
+			// The comments are 100 in conversation a, and 101 and 102 in conversation b.
+			await context.deleteComment({ id: 101, pullRequestReviewId: 1 });
+			assert.strictEqual(unresolvedCount(out), '2 unresolved conversations');
+
+			await context.deleteComment({ id: 100, pullRequestReviewId: 1 });
+			assert.strictEqual(unresolvedCount(out), '1 unresolved conversation');
+		});
+
+		it('shows the timeline when asked to scroll to the pending review', function () {
+			const { context, out, tabs, selectedTab } = renderTabbedOverview();
+			fireEvent.click(tabs[1]);
+			const scrollIntoView = sinon.spy();
+			HTMLElement.prototype.scrollIntoView = scrollIntoView;
+			try {
+				act(() => context.handleMessage({ command: 'pr.scrollToPendingReview' }));
+			} finally {
+				Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+			}
+
+			const textarea = out.container.querySelector(`#${COMMENT_TEXTAREA_ID}`);
+			assert.strictEqual(selectedTab(), 'Timeline');
+			assert(scrollIntoView.calledOn(textarea));
+			assert.strictEqual(document.activeElement, textarea);
+		});
+
+		it('shows the stack from the header badge before the link scrolls to it', function () {
+			const { out, tabs, selectedTab } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).number(794).stack({
+				position: 2,
+				size: 2,
+				base: 'main',
+				pullRequests: [
+					{ position: 1, number: 793, title: 'First Change', head: 'D1', url: 'https://example.com/793', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
+					{ position: 2, number: 794, title: 'Second Change', head: 'D2', url: 'https://example.com/794', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
+				],
+			}).build());
+			const stack = out.container.querySelector('#pull-request-stack')!;
+
+			for (const tab of [tabs[0], tabs[2]]) {
+				fireEvent.click(tab);
+				assert(stack.closest('[hidden]'));
+
+				// VS Code scrolls to the target of a link within the page in a click listener on the window.
+				let stackVisibleWhenScrolled: boolean | undefined;
+				const scrollToTarget = () => {
+					stackVisibleWhenScrolled = !stack.closest('[hidden]');
+				};
+				window.addEventListener('click', scrollToTarget);
+				try {
+					// Unlike fireEvent, a user's click is not wrapped in act(), which would only render after the click.
+					out.container.querySelector('.stack-badge')!.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+				} finally {
+					window.removeEventListener('click', scrollToTarget);
+				}
+
+				assert.strictEqual(selectedTab(), 'Checks/Merge', `from ${tab.textContent}`);
+				assert.strictEqual(stackVisibleWhenScrolled, true, `from ${tab.textContent}`);
+			}
+		});
+	});
+
+	it('splits the overview into tabs according to the experimental setting and the window', function () {
+		const cases: [isAgentSessionsWorkspace: boolean, overviewTabs: boolean | 'agents', expectTabs: boolean][] = [
+			[false, false, false],
+			[true, false, false],
+			[false, true, true],
+			[true, true, true],
+			[false, 'agents', false],
+			[true, 'agents', true],
+		];
+		for (const [isAgentSessionsWorkspace, overviewTabs, expectTabs] of cases) {
+			const pr = new PullRequestBuilder().isAgentSessionsWorkspace(isAgentSessionsWorkspace).overviewTabs(overviewTabs).build();
+			const out = render(
+				<PullRequestContext.Provider value={new PRContext(pr)}>
+					<Overview {...pr} />
+				</PullRequestContext.Provider>,
+			);
+
+			const description = `agents window: ${isAgentSessionsWorkspace}, setting: ${overviewTabs}`;
+			assert.strictEqual(!!out.container.querySelector('[role="tablist"]'), expectTabs, description);
+			assert.strictEqual(!!out.container.querySelector('#main > #status-checks'), !expectTabs, description);
+			cleanup();
+		}
+	});
+
 	it('applies sticky class when scrolled', function () {
 		const pr = new PullRequestBuilder().build();
 		const context = new PRContext(pr);
@@ -1436,6 +2114,201 @@ describe('Overview', function () {
 		assert.deepStrictEqual(context.pr?.events, []);
 		assert.strictEqual(context.pr?.currentUserReviewState, 'APPROVED');
 		assert.strictEqual(context.pr?.title, pr.title);
+	});
+
+	describe('button progress', function () {
+		function renderEditor(pr: PullRequest, stub?: (context: PRContext) => void) {
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			stub?.(context);
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<EditorRoot>{(current: PullRequest) => <Overview {...current} />}</EditorRoot>
+				</PullRequestContext.Provider>,
+			);
+			return { context, out };
+		}
+
+		/** A published review with one comment in a conversation. */
+		const reviewed = (isResolved: boolean): ReviewEvent => ({
+			id: 1, event: EventType.Reviewed, submittedAt: '', body: '', htmlUrl: '', user: new AccountBuilder().build(), authorAssociation: 'OWNER', state: 'COMMENTED',
+			comments: [{
+				id: 100, pullRequestReviewId: 1, threadId: 'thread', path: 'file.ts', body: 'Please change this', diffHunk: '', url: '', htmlUrl: '',
+				graphNodeId: 'comment-100', createdAt: '', user: new AccountBuilder().build(), isResolved, canDelete: true,
+			}],
+			reviewThreads: { thread: { threadId: 'thread', canResolve: true, canUnresolve: true, isResolved } },
+		});
+
+		/** React's warnings about updating the state of components that are no longer rendered. */
+		const unmountedUpdateWarnings = (consoleError: SinonSpy) => consoleError.getCalls()
+			.map(call => String(call.args[0]))
+			.filter(message => message.includes('unmounted component'));
+
+		it('says what the comment form submits until the review is submitted', async function () {
+			let finish!: (reply: SubmitReviewReply) => void;
+			const { context, out } = renderEditor(new PullRequestBuilder().isAuthor(false).pendingCommentText('Looks good').build(), context => {
+				sinon.stub(context, 'postMessage').returns(new Promise<SubmitReviewReply>(resolve => { finish = resolve; }));
+			});
+			const submit = out.container.querySelector<HTMLButtonElement>('#comment-form .split-left')!;
+
+			fireEvent.click(submit);
+			assert.strictEqual(submit.textContent, 'Commenting...');
+			assert.strictEqual(submit.disabled, true);
+
+			finish({ events: [], reviewedEvent: { ...reviewed(false), comments: [], reviewThreads: {}, body: 'Looks good' } });
+			await wait(() => assert.strictEqual(submit.textContent, 'Comment'));
+			assert.strictEqual(submit.disabled, false);
+			assert.strictEqual(context.pr?.pendingCommentText, '', 'the comment was submitted');
+		});
+
+		it('says what a review submitted from the context menu submits until it is submitted', function () {
+			const { context, out } = renderEditor(new PullRequestBuilder().isAuthor(false).build());
+			const submit = out.container.querySelector<HTMLButtonElement>('#comment-form .split-left')!;
+
+			act(() => {
+				context.handleMessage({ command: 'pr.submitting-review', lastReviewType: 'approve' });
+			});
+			assert.strictEqual(submit.textContent, 'Approving...');
+			assert.strictEqual(submit.disabled, true);
+
+			// A failed review clears busy without a reviewed event.
+			act(() => {
+				context.handleMessage({ command: 'pr.append-review' });
+			});
+			assert.strictEqual(submit.textContent, 'Approve');
+			assert.strictEqual(submit.disabled, false);
+		});
+
+		it('keeps a conversation as it is until resolving it is done', async function () {
+			let finish!: (events: TimelineEvent[]) => void;
+			const { out } = renderEditor(new PullRequestBuilder().events([reviewed(false)]).build(), context => {
+				sinon.stub(context, 'postMessage').returns(new Promise<TimelineEvent[]>(resolve => { finish = resolve; }));
+			});
+
+			fireEvent.click(out.getByText('Resolve Conversation'));
+			assert.strictEqual((out.getByText('Resolving Conversation...') as HTMLButtonElement).disabled, true);
+			assert(out.getByText('Hide'), 'the conversation stays expanded while it is resolved');
+
+			finish([reviewed(true)]);
+			await wait(() => assert(out.getByText('Show'), 'a resolved conversation is collapsed'));
+			assert.strictEqual(out.queryByText('Resolving Conversation...'), null);
+		});
+
+		it('keeps a comment when deleting it is cancelled', async function () {
+			const { context } = renderEditor(new PullRequestBuilder().events([reviewed(false)]).build(), context => {
+				sinon.stub(context, 'postMessage').resolves({ deleted: false } satisfies DeleteCommentReply);
+			});
+
+			await context.deleteComment({ id: 100, pullRequestReviewId: 1 });
+
+			const review = context.pr?.events[0];
+			assert(review?.event === EventType.Reviewed);
+			assert.strictEqual(review.comments.length, 1);
+		});
+
+		it('removes a deleted comment without updating its buttons once they are gone', async function () {
+			const consoleError = sinon.spy(console, 'error');
+			const { out } = renderEditor(new PullRequestBuilder().events([reviewed(false)]).build(), context => {
+				sinon.stub(context, 'postMessage').resolves({ deleted: true } satisfies DeleteCommentReply);
+			});
+
+			fireEvent.click(out.getByTitle('Delete comment'));
+
+			await wait(() => assert.strictEqual(out.container.querySelector('button[title^="Delet"]'), null));
+			assert.deepStrictEqual(unmountedUpdateWarnings(consoleError), []);
+		});
+
+		it('shows that the link was copied', async function () {
+			const { out } = renderEditor(new PullRequestBuilder().build(), context => {
+				sinon.stub(context, 'copyPrLink').resolves();
+			});
+			const copy = out.container.querySelector<HTMLButtonElement>('.overview-title button[title="Copy Link"]')!;
+
+			fireEvent.click(copy);
+
+			await wait(() => assert.strictEqual(copy.title, 'Copied'));
+		});
+
+		it('shows that it is refreshing in the Refresh button', async function () {
+			let finish!: () => void;
+			const { out } = renderEditor(new PullRequestBuilder().build(), context => {
+				sinon.stub(context, 'postMessage').returns(new Promise<void>(resolve => { finish = resolve; }));
+			});
+
+			fireEvent.click(out.getByText('Refresh'));
+			assert.strictEqual((out.getByText('Refreshing...') as HTMLButtonElement).disabled, true);
+
+			finish();
+			await wait(() => assert.strictEqual((out.getByText('Refresh') as HTMLButtonElement).disabled, false));
+		});
+
+		it('keeps saying what a review submitted from the context menu submits while the pull request is refreshed', async function () {
+			const pr = new PullRequestBuilder().isAuthor(false).build();
+			let finishRefresh!: () => void;
+			const { context, out } = renderEditor(pr, context => {
+				sinon.stub(context, 'postMessage').returns(new Promise<void>(resolve => { finishRefresh = resolve; }));
+			});
+			const submit = () => out.container.querySelector<HTMLButtonElement>('#comment-form .split-left')!;
+			act(() => {
+				context.handleMessage({ command: 'pr.submitting-review', lastReviewType: 'approve' });
+			});
+
+			fireEvent.click(out.getByText('Refresh'));
+			// The extension reloads the pull request before it replies.
+			act(() => {
+				context.handleMessage({ command: 'pr.initialize', pullrequest: { ...pr } });
+			});
+			finishRefresh();
+			await wait(() => assert.strictEqual((out.getByText('Refresh') as HTMLButtonElement).disabled, false));
+			assert.strictEqual(submit().textContent, 'Approving...');
+			assert.strictEqual(submit().disabled, true);
+
+			act(() => {
+				context.handleMessage({ command: 'pr.append-review' });
+			});
+			assert.strictEqual(submit().textContent, 'Approve');
+			assert.strictEqual(submit().disabled, false);
+		});
+
+		it('only shows a pull request in the merge queue when the reply is for it', async function () {
+			const pullRequest = (number: number, pendingCommentText: string) => new PullRequestBuilder()
+				.number(number)
+				.url(`https://github.com/owner/name/pull/${number}`)
+				.mergeQueueMethod('merge')
+				.pendingCommentText(pendingCommentText)
+				.build();
+			const first = pullRequest(1, 'First draft');
+			const second = pullRequest(2, 'Second draft');
+			const entry: MergeQueueEntry = { position: 1, state: MergeQueueState.Queued, url: 'https://github.com/owner/name/queue/main' };
+			const enqueued: ((reply: Pick<PullRequest, 'mergeQueueEntry'>) => void)[] = [];
+			const context = new PRContext(first);
+			context.setPR(first);
+			sinon.stub(context, 'postMessage').callsFake(message => message.command === 'pr.enqueue'
+				? new Promise(resolve => enqueued.push(resolve))
+				: Promise.resolve());
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<ActivityBarRoot>{(current: PullRequest) => <ActivityBarOverview {...current} />}</ActivityBarRoot>
+				</PullRequestContext.Provider>,
+			);
+			const draft = () => out.container.querySelector('textarea')!.value;
+
+			// The active pull request changes before the first one is added to the merge queue.
+			fireEvent.click(out.getByText('Add to Merge Queue'));
+			act(() => {
+				context.handleMessage({ command: 'pr.initialize', pullrequest: second });
+			});
+			enqueued[0]({ mergeQueueEntry: entry });
+			await wait(() => assert.strictEqual(out.queryByText('Adding to Merge Queue...'), null));
+			assert.strictEqual(context.pr?.number, 2);
+			assert.strictEqual(draft(), 'Second draft');
+			assert(out.getByText('Add to Merge Queue'));
+
+			fireEvent.click(out.getByText('Add to Merge Queue'));
+			enqueued[1]({ mergeQueueEntry: entry });
+			await wait(() => assert(out.getByText('Remove from Queue')));
+			assert.strictEqual(draft(), 'Second draft');
+		});
 	});
 
 	describe('stack recommendation', function () {

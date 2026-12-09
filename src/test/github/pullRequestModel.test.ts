@@ -17,6 +17,8 @@ import { PullRequestModel } from '../../github/pullRequestModel';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import { getGitHubCommitFileSystemProvider } from '../../view/githubFileContentProvider';
 import { InMemPRFileSystemProvider } from '../../view/inMemPRContentProvider';
+import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
+import { MockThemeWatcher } from '../mocks/mockThemeWatcher';
 import { getStackMergeAllTarget, GithubItemStateEnum, isStackMergeable, isStackUpdatable, MergeMethod, MergeQueueState, PullRequestStack, PullRequestMergeability } from '../../github/interface';
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote, Remote } from '../../common/remote';
@@ -195,6 +197,24 @@ describe('PullRequestModel', function () {
 		assert.strictEqual(result.mergeability, PullRequestMergeability.NotMergeable);
 		assert(changes.calledOnce);
 		assert.deepStrictEqual(changes.firstCall.args[0][0].event, { mergeability: true });
+	});
+
+	it('refreshes whether auto-merge can be enabled with mergeability', async function () {
+		const model = repo.createOrUpdatePullRequestModel(
+			convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(794).build(), repo));
+		assert.strictEqual(model.allowAutoMerge, false);
+		repo.queryProvider.expectGraphQLQuery({
+			query: queries.PullRequestMergeability,
+			variables: { owner: 'github', name: 'test', number: 794 },
+		}, {
+			data: { repository: { pullRequest: { mergeable: 'MERGEABLE', mergeStateStatus: 'BLOCKED', viewerCanEnableAutoMerge: true, viewerCanDisableAutoMerge: false } } },
+			loading: false, stale: false, networkStatus: NetworkStatus.ready,
+		});
+
+		const result = await model.getMergeability();
+
+		assert.strictEqual(result.allowAutoMerge, true);
+		assert.strictEqual(model.allowAutoMerge, true);
 	});
 
 	it('skips the timeline items that the activity query does not select', async function () {
@@ -938,9 +958,51 @@ describe('PullRequestModel', function () {
 		});
 	});
 
+	describe('stack auto-merge', function () {
+		function createModel() {
+			return new PullRequestModel(credentials, telemetry, repo, remote, convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(794).build(), repo));
+		}
+
+		it('loads the request covering the pull request and whether the viewer can change it', async function () {
+			const model = createModel();
+			repo.queryProvider.expectGraphQLQuery({
+				query: queries.PullRequestStackAutoMerge,
+				variables: { owner: 'github', name: 'test', number: 794 },
+			}, {
+				data: {
+					repository: {
+						pullRequest: {
+							autoMergeRequest: { mergeMethod: 'SQUASH', pullRequest: { number: 795 } },
+							viewerCanEnableAutoMerge: false, viewerCanDisableAutoMerge: true,
+						},
+					},
+				},
+				loading: false, stale: false, networkStatus: NetworkStatus.ready,
+			});
+
+			assert.deepStrictEqual(await model.getStackAutoMerge(), {
+				enabledThrough: 795, mergeMethod: 'squash', viewerCanEnable: false, viewerCanDisable: true,
+			});
+		});
+
+		it('includes the stack only when asked to, and notifies that the stack changed', async function () {
+			const model = createModel();
+			const mutate = sinon.stub(repo, 'mutate').resolves({ data: { enablePullRequestAutoMerge: { pullRequest: { id: model.graphNodeId } } } });
+			const changed = sinon.spy();
+			context.subscriptions.push(repo.onDidChangeStack(changed));
+
+			await model.enableAutoMerge('merge');
+			await model.enableAutoMerge('squash', true);
+
+			assert.deepStrictEqual(mutate.firstCall.args[0].variables, { input: { mergeMethod: 'MERGE', pullRequestId: model.graphNodeId } });
+			assert.deepStrictEqual(mutate.secondCall.args[0].variables, { input: { mergeMethod: 'SQUASH', pullRequestId: model.graphNodeId, includeStack: true } });
+			assert(changed.calledOnceWithExactly([794]));
+		});
+	});
+
 	describe('stack creation', function () {
 		function parentModel() {
-			const pr = new PullRequestBuilder().number(795).head(head => head.ref('D3')).build();
+			const pr = new PullRequestBuilder().number(795).base(base => base.ref('D2')).head(head => head.ref('D3')).build();
 			pr.html_url = 'https://github.com/github/test/pull/795';
 			pr.head.repo.name = 'test';
 			pr.head.repo.owner.login = 'github';
@@ -970,7 +1032,7 @@ describe('PullRequestModel', function () {
 			}], { pull_requests: [{ number: 795 }, { number: 796 }] });
 
 			const candidate = await repo.getStackCandidate('D3');
-			assert.deepStrictEqual(candidate, { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' });
+			assert.deepStrictEqual(candidate, { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795', base: 'D2' });
 			assert(candidate);
 			assert.deepStrictEqual(await repo.addPullRequestToStack(candidate, 796), [795, 796]);
 			assert(changed.calledOnceWithExactly([795, 796]));
@@ -1017,6 +1079,8 @@ describe('PullRequestModel', function () {
 			parent.url = 'https://github.com/github/test/pull/795';
 			parent.headRefName = 'D3';
 			parent.headRef!.name = 'D3';
+			parent.baseRefName = 'D2';
+			parent.baseRef!.name = 'D2';
 			parent.headRef!.repository.owner.login = 'github';
 			parent.headRef!.repository.url = 'https://github.com/github/test';
 			parent.headRepository!.owner.login = 'github';
@@ -1037,7 +1101,7 @@ describe('PullRequestModel', function () {
 			});
 			repo.queryProvider.expectOctokitRequest(['request'], [listRoute, listParams], []);
 
-			assert.deepStrictEqual(await repo.getStackCandidate('D3'), { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795' });
+			assert.deepStrictEqual(await repo.getStackCandidate('D3'), { parentPullRequestNumber: 795, size: 1, url: 'https://github.com/github/test/pull/795', base: 'D2' });
 		});
 
 		it('surfaces a failed GraphQL parent lookup rather than treating the branch as unstackable', async function () {
@@ -1051,6 +1115,7 @@ describe('PullRequestModel', function () {
 			sinon.stub(repo, 'getPullRequestForBranch').resolves(parentModel());
 			repo.queryProvider.expectOctokitRequest(['request'], [listRoute, listParams], [{
 				number: 12,
+				base: { ref: 'main' },
 				pull_requests: [{ number: 793 }, { number: 795 }],
 			}]);
 			repo.queryProvider.expectOctokitRequest(['request'], ['POST /repos/{owner}/{repo}/stacks/{stack_number}/add', {
@@ -1062,7 +1127,7 @@ describe('PullRequestModel', function () {
 			}], { pull_requests: [{ number: 793 }, { number: 795 }, { number: 796 }] });
 
 			const candidate = await repo.getStackCandidate('D3');
-			assert.deepStrictEqual(candidate, { parentPullRequestNumber: 795, stackNumber: 12, size: 2, url: 'https://github.com/github/test/pull/795' });
+			assert.deepStrictEqual(candidate, { parentPullRequestNumber: 795, stackNumber: 12, size: 2, url: 'https://github.com/github/test/pull/795', base: 'main' });
 			assert(candidate);
 			assert.deepStrictEqual(await repo.addPullRequestToStack(candidate, 796), [793, 795, 796]);
 		});
@@ -1535,7 +1600,7 @@ describe('PullRequestModel', function () {
 		});
 	});
 
-	describe('openChanges', function () {
+	describe('openChanges and openDiff', function () {
 		const reviewedCommit = '4444444444444444444444444444444444444444';
 		const headCommit = '5555555555555555555555555555555555555555';
 		let repositoriesManager: RepositoriesManager;
@@ -1595,6 +1660,79 @@ describe('PullRequestModel', function () {
 				[`${reviewedCommit}:/old.ts`, `${headCommit}:/new.ts`],
 				[`${oldPointer}\n`, `${newPointer}\n`],
 			]);
+		});
+
+		it('opens a single file diff from GitHub when the pull request repository is not open', async function () {
+			const pr = new PullRequestBuilder().head(head => head.sha(headCommit)).build();
+			const model = new PullRequestModel(credentials, telemetry, repo, remote, convertRESTPullRequestToRawPullRequest(pr, repo));
+			sinon.stub(CredentialStore.prototype, 'isAnyAuthenticated').returns(true);
+			sinon.stub(repo, 'getFile').callsFake(async (filePath: string, ref: string) => new TextEncoder().encode(`${ref}:${filePath}`));
+			const executeCommand = sinon.stub(vscode.commands, 'executeCommand').resolves();
+			const gitHubCommitFileSystemProvider = getGitHubCommitFileSystemProvider({ reposManager: repositoriesManager, gitAPI, credentialStore: credentials })!;
+			const change = new SlimFileChange(reviewedCommit, '', GitChangeType.RENAME, 'src/new.ts', 'src/old.ts');
+
+			await PullRequestModel.openDiff(resolver.getRemoteOnlyManager(), model, change, 'new.ts', 3);
+
+			const [command, baseUri, headUri, title, options] = executeCommand.firstCall.args;
+			assert.strictEqual(command, 'vscode.diff');
+			assert.strictEqual(title, 'new.ts (Pull Request)');
+			assert.deepStrictEqual(options, { selection: { start: { line: 3, character: 0 }, end: { line: 3, character: 0 } } });
+			const read = async (uri: vscode.Uri) => new TextDecoder().decode(await gitHubCommitFileSystemProvider.readFile(uri));
+			assert.deepStrictEqual([await read(baseUri), await read(headUri)], [`${reviewedCommit}:/src/old.ts`, `${headCommit}:/src/new.ts`]);
+		});
+
+		describe('with an open repository', function () {
+			let localManager: FolderRepositoryManager;
+			let localRepositories: MockGitHubRepository[];
+
+			beforeEach(function () {
+				localManager = new FolderRepositoryManager(0, context, new MockRepository(), telemetry, gitAPI, credentials, new CreatePullRequestHelper(), new MockThemeWatcher());
+				localRepositories = [];
+			});
+
+			afterEach(function () {
+				localRepositories.forEach(repository => repository.dispose());
+				localManager.dispose();
+			});
+
+			function addLocalRepository(remoteName: string) {
+				const repository = new MockGitHubRepository(new GitHubRemote(remoteName, 'github/test', protocol, GitHubServerType.GitHubDotCom), credentials, telemetry, sinon);
+				localRepositories.push(repository);
+				localManager.gitHubRepositories.push(repository);
+			}
+
+			async function openDiff(): Promise<vscode.Uri[]> {
+				const pr = new PullRequestBuilder().head(head => head.sha(headCommit)).build();
+				const model = new PullRequestModel(credentials, telemetry, repo, remote, convertRESTPullRequestToRawPullRequest(pr, repo));
+				const executeCommand = sinon.stub(vscode.commands, 'executeCommand').resolves();
+				await PullRequestModel.openDiff(localManager, model, new SlimFileChange(reviewedCommit, '', GitChangeType.MODIFY, 'src/file.ts', undefined), 'file.ts');
+				const [, baseUri, headUri] = executeCommand.firstCall.args;
+				return [baseUri, headUri];
+			}
+
+			it('opens a single file diff from GitHub when the repository has the pull request remote under another name', async function () {
+				// An overview opened before the repository was, such as in the agents window, keeps a pull request from the remote-only manager.
+				addLocalRepository('origin');
+				sinon.stub(CredentialStore.prototype, 'isAnyAuthenticated').returns(true);
+				sinon.stub(repo, 'getFile').callsFake(async (filePath: string, ref: string) => new TextEncoder().encode(`${ref}:${filePath}`));
+				const gitHubCommitFileSystemProvider = getGitHubCommitFileSystemProvider({ reposManager: repositoriesManager, gitAPI, credentialStore: credentials })!;
+
+				const uris = await openDiff();
+
+				const contents: string[] = [];
+				for (const uri of uris) {
+					contents.push(new TextDecoder().decode(await gitHubCommitFileSystemProvider.readFile(uri)));
+				}
+				assert.deepStrictEqual(contents, [`${reviewedCommit}:/src/file.ts`, `${headCommit}:/src/file.ts`]);
+			});
+
+			it('keeps opening pull request documents when the repository has the pull request remote', async function () {
+				addLocalRepository(remote.remoteName);
+
+				const uris = await openDiff();
+
+				assert.deepStrictEqual(uris.map(uri => uri.scheme), [Schemes.Pr, Schemes.Pr]);
+			});
 		});
 	});
 

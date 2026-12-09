@@ -62,6 +62,49 @@ describe('PullRequestManager', function () {
 		sinon.restore();
 	});
 
+	describe('project selection', function () {
+		it('loads organization projects after additional permissions are granted', async function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const repo = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			const repositoryProject = { id: 'repo-project', title: 'Repository project' };
+			const organizationProject = { id: 'org-project', title: 'Organization project' };
+			const available = sinon.stub(repo, 'canGetProjectsNow');
+			available.onFirstCall().resolves(false);
+			available.onSecondCall().resolves(true);
+			let resolveProjects!: (projects: typeof repositoryProject[]) => void;
+			sinon.stub(repo, 'getProjects').returns(new Promise(resolve => resolveProjects = resolve));
+			const getOrgProjects = sinon.stub(manager, 'getOrgProjects').resolves({ origin: [organizationProject] });
+
+			try {
+				const projects = manager.getAllProjects(repo);
+				await new Promise(resolve => setImmediate(resolve));
+				sinon.assert.notCalled(getOrgProjects);
+				resolveProjects([repositoryProject]);
+				assert.deepStrictEqual(await projects, [repositoryProject, organizationProject]);
+				assert(getOrgProjects.calledOnceWithExactly(true));
+			} finally {
+				repo.dispose();
+			}
+		});
+
+		it('does not request organization projects when the permissions upgrade is canceled', async function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const repo = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			sinon.stub(repo, 'canGetProjectsNow').resolves(false);
+			sinon.stub(repo, 'getProjects').resolves(undefined);
+			const getOrgProjects = sinon.stub(manager, 'getOrgProjects');
+
+			try {
+				assert.deepStrictEqual(await manager.getAllProjects(repo), []);
+				sinon.assert.notCalled(getOrgProjects);
+			} finally {
+				repo.dispose();
+			}
+		});
+	});
+
 	describe('overview resolution', function () {
 		const metadata = { ...new RepositoryBuilder().build(), currentUser: new UserBuilder().build() };
 

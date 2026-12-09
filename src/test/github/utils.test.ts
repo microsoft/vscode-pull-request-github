@@ -7,7 +7,7 @@ import { default as assert } from 'assert';
 import * as vscode from 'vscode';
 import { createSandbox, SinonSandbox } from 'sinon';
 import { AccountType, isITeam, reviewerLabel } from '../../github/interface';
-import { getPRFetchQuery, getPullRequestBranchLabels, insertNewCommitsSinceReview, parseGraphQLIssue, parseCombinedTimelineEvents, sanitizeIssueTitle, variableSubstitution } from '../../github/utils';
+import { getPRFetchQuery, getPullRequestBranchLabels, insertNewCommitsSinceReview, parseGraphQLIssue, parseGraphQLComment, parseCombinedTimelineEvents, sanitizeIssueTitle, variableSubstitution } from '../../github/utils';
 import { IssueModel } from '../../github/issueModel';
 import { GitHubRef } from '../../common/githubRef';
 import { CommitEvent, EventType, ReviewEvent, TimelineEvent } from '../../common/timelineEvent';
@@ -276,7 +276,7 @@ describe('utils', () => {
 					afterCommit: { oid: 'after', commitUrl: 'https://github.com/octocat/repo/commit/after' },
 				} satisfies GraphQL.HeadRefForcePushedEvent,
 				{ __typename: 'HeadRefRestoredEvent', id: 'restored', actor, createdAt, pullRequest: { headRefName: 'feature' } } satisfies GraphQL.HeadRefRestoredEvent,
-				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, review: { author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
+				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, previousReviewState: 'APPROVED', review: { id: 'review-1', author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
 				{ __typename: 'AutoSquashEnabledEvent', id: 'auto-squash', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeEnabledEvent', id: 'auto-merge', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeDisabledEvent', id: 'auto-merge-disabled', actor, createdAt, reason: 'Base branch was changed' } satisfies GraphQL.AutoMergeDisabledEvent,
@@ -317,8 +317,53 @@ describe('utils', () => {
 			assert.strictEqual(dequeued.actor.login, '');
 		});
 
+		it('records the state that dismissed reviews had before their dismissal', async () => {
+			const review = (id: string, databaseId: number | null) => ({
+				__typename: 'PullRequestReview', id, databaseId, authorAssociation: 'MEMBER', url: '', author: actor,
+				state: 'DISMISSED', body: '', submittedAt: createdAt, updatedAt: createdAt, createdAt, reactionGroups: [],
+			} satisfies GraphQL.Review);
+			const dismissal = (id: string, previousReviewState: GraphQL.ReviewDismissedEvent['previousReviewState']) => ({
+				__typename: 'ReviewDismissedEvent', id: `dismissal-${id}`, actor, createdAt, dismissalMessage: null, previousReviewState,
+				review: { id, author: actor },
+			} satisfies GraphQL.ReviewDismissedEvent);
+			const restReview: ReviewEvent = Object.freeze({
+				id: 1, event: EventType.Reviewed, comments: [], submittedAt: createdAt, body: '', htmlUrl: '',
+				user: { id: actor.id, login: actor.login, url: actor.url, accountType: AccountType.User }, authorAssociation: 'MEMBER', state: 'DISMISSED',
+			});
+
+			// Some queries, like the activity timeline, select reviews without their dismissals.
+			const events = await parseCombinedTimelineEvents([
+				review('review-1', 1),
+				review('review-2', null),
+				review('review-3', null),
+				review('review-4', 4),
+				review('review-5', 5),
+				review('review-6', 6),
+				dismissal('review-1', 'APPROVED'),
+				dismissal('review-2', 'APPROVED'),
+				dismissal('review-3', 'CHANGES_REQUESTED'),
+				dismissal('review-5', 'PENDING'),
+				{ ...dismissal('review-6', 'COMMENTED'), id: '' },
+			], [restReview], githubRepository);
+
+			const reviews = events.filter((event): event is ReviewEvent => event.event === EventType.Reviewed);
+			assert.deepStrictEqual(reviews.map(r => [r.id, r.state, r.stateBeforeDismissal]), [
+				[1, 'DISMISSED', 'APPROVED'],
+				[null, 'DISMISSED', 'APPROVED'],
+				[null, 'DISMISSED', 'CHANGES_REQUESTED'],
+				[4, 'DISMISSED', undefined],
+				[5, 'DISMISSED', undefined],
+				[6, 'DISMISSED', 'COMMENTED'],
+				[1, 'DISMISSED', undefined],
+			]);
+			assert.strictEqual(restReview.stateBeforeDismissal, undefined);
+			assert.strictEqual(events[events.length - 1], restReview);
+		});
+
 		it('skips timeline items whose type the query does not select', async () => {
 			const events = await parseCombinedTimelineEvents([
+				null,
+				{ __typename: 'ReviewDismissedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'LabeledEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'MilestonedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'HeadRefForcePushedEvent' } satisfies GraphQL.UnselectedTimelineItem,
@@ -433,6 +478,35 @@ describe('utils', () => {
 			assert.strictEqual(events[2].event, EventType.Reviewed);
 			assert.strictEqual(events[3].event, EventType.NewCommitsSinceReview);
 			assert.strictEqual((events[4] as CommitEvent).sha, HEAD_SHA);
+		});
+	});
+
+	describe('parseGraphQLComment', () => {
+		it('handles review comment with null commit gracefully without throwing (#9159)', () => {
+			const githubRepository = {} as any;
+			const comment = {
+				id: 'comment-node-id',
+				databaseId: 123456,
+				url: 'https://github.com/llvm/llvm-project/pull/171234#discussion_r2600682231',
+				body: 'Review comment on a rebased/detached commit',
+				bodyHTML: '<p>Review comment on a rebased/detached commit</p>',
+				path: 'src/main.cpp',
+				diffHunk: '@@ -1,5 +1,5 @@',
+				position: 10,
+				originalPosition: 10,
+				commit: null,
+				originalCommit: { oid: 'orig1234567890' },
+				author: null,
+				createdAt: '2026-11-04T16:06:57Z',
+				viewerCanDelete: false,
+				viewerCanUpdate: false,
+				reactionGroups: [],
+			} as any;
+
+			const parsed = parseGraphQLComment(comment, false, false, githubRepository);
+			assert.strictEqual(parsed.id, 123456);
+			assert.strictEqual(parsed.commitId, undefined);
+			assert.strictEqual(parsed.originalCommitId, 'orig1234567890');
 		});
 	});
 });
