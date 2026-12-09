@@ -62,11 +62,11 @@ export async function getStructuralChangeNodes(parent: TreeNodeParent, open: vsc
 		return [];
 	}
 	const changes = result.context.changes;
-	const toNodes = (nodes: readonly vscode.StructuralDiffNode[], parent: TreeNodeParent) => nodes.map(node => {
+	const toNodes = (nodes: readonly vscode.StructuralDiffNode[], nodeParent: TreeNodeParent) => nodes.map(node => {
 		const item = (node.modifiedItem ?? node.originalItem)!;
 		const change = describeChange(node);
 		// Tree views color symbol icons that have no color of their own.
-		const element = new StructuralChangeNode(parent, item.name, new vscode.ThemeIcon(`symbol-${vscode.SymbolKind[item.kind].replace(/(?<=[a-z])(?=[A-Z])/g, '-').toLowerCase()}`));
+		const element = new StructuralChangeNode(nodeParent, item.name, new vscode.ThemeIcon(`symbol-${vscode.SymbolKind[item.kind].replace(/(?<=[a-z])(?=[A-Z])/g, '-').toLowerCase()}`));
 		element.description = item.detail;
 		element.tooltip = change;
 		element.accessibilityInformation = { label: [item.name, change, item.detail].filter(value => !!value).join(', ') };
