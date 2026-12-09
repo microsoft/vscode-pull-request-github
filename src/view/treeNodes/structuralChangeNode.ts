@@ -83,15 +83,17 @@ export async function getStructuralChangeNodes(parent: TreeNodeParent, open: vsc
 }
 
 /**
- * The documents that a command opening a file shows, and how to show them with a declaration selected.
+ * The documents that a command opening a file shows, and how to show them with a declaration selected, or `undefined`
+ * when the command doesn't name the documents it opens.
  */
 function getTarget(open: vscode.Command | undefined, original: vscode.Uri): { original: vscode.Uri; modified: vscode.Uri; openAt(selection: vscode.Range): vscode.Command } | undefined {
-	if (open?.command === 'vscode.diff') {
-		const [diffOriginal, modified, title, options] = open.arguments as [vscode.Uri, vscode.Uri, string, vscode.TextDocumentShowOptions | undefined];
+	const args = open?.arguments ?? [];
+	if (open?.command === 'vscode.diff' && args[0] instanceof vscode.Uri && args[1] instanceof vscode.Uri) {
+		const [diffOriginal, modified, title, options] = args as [vscode.Uri, vscode.Uri, string | undefined, vscode.TextDocumentShowOptions | undefined];
 		return { original: diffOriginal, modified, openAt: selection => ({ ...open, arguments: [diffOriginal, modified, title, { ...options, selection }] }) };
 	}
-	if (open?.command === 'vscode.open') {
-		const [modified, options] = open.arguments as [vscode.Uri, vscode.TextDocumentShowOptions | undefined];
+	if (open?.command === 'vscode.open' && args[0] instanceof vscode.Uri) {
+		const [modified, options] = args as [vscode.Uri, vscode.TextDocumentShowOptions | undefined];
 		return { original, modified, openAt: selection => ({ ...open, arguments: [modified, { ...options, selection }] }) };
 	}
 	return undefined;

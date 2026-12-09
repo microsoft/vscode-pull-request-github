@@ -65,7 +65,7 @@ async function openDiffCommand(
 /**
  * File change node whose content is stored in memory and resolved when being revealed.
  */
-export class FileChangeNode extends TreeNode implements vscode.TreeItem {
+export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	public iconPath?:
 		| string
 		| vscode.Uri
@@ -221,9 +221,10 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	}
 
 	/**
-	 * Resolves the command that opens the file when it isn't known yet.
+	 * Resolves the command that opens the file when it isn't known yet. The declarations that changed in the file open
+	 * like this command does.
 	 */
-	async resolve(): Promise<void> { }
+	abstract resolve(): Promise<void>;
 
 	/**
 	 * Whether the file can expand to the declarations that changed in it. Files that open on GitHub can't.
@@ -298,6 +299,11 @@ export class RemoteFileChangeNode extends FileChangeNode implements vscode.TreeI
 	override async openDiff(): Promise<void> {
 		return vscode.commands.executeCommand(this.command.command);
 	}
+
+	/**
+	 * The command, which opens the file on GitHub, is known when the node is created.
+	 */
+	override async resolve(): Promise<void> { }
 
 	protected override canShowStructuralChanges(): boolean {
 		return false;

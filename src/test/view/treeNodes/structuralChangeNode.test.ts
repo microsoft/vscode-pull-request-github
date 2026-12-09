@@ -18,6 +18,8 @@ import { BaseTreeNode } from '../../../view/treeNodes/treeNode';
 import { MockRepository } from '../../mocks/mockRepository';
 
 describe('Structural change nodes', function () {
+	const original = vscode.Uri.parse('review:/repo/src/a.ts');
+	const modified = vscode.Uri.file('/repo/src/a.ts');
 	let sinon: SinonSandbox;
 	let parent: BaseTreeNode & { refresh: SinonStub };
 
@@ -30,9 +32,20 @@ describe('Structural change nodes', function () {
 		sinon.restore();
 	});
 
+	function item(name: string, line = 0, character = 0): vscode.StructuralDiffItem {
+		return { name, kind: vscode.SymbolKind.Function, range: new vscode.Range(line, character, line + 2, 1) };
+	}
+
+	/**
+	 * Creates the nodes of a file that opens in a diff whose structural changes are the given nodes.
+	 */
+	function getDiffNodes(children: vscode.StructuralDiffNode[], changes: vscode.DiffTextChange[] = []) {
+		const result: vscode.StructuralDiffResult = { root: { id: 'root', originalChanges: [], modifiedChanges: [], children }, isIncomplete: false, context: { changes } };
+		sinon.stub(vscode.commands, 'executeCommand').resolves(result);
+		return getStructuralChangeNodes(parent, { command: 'vscode.diff', title: 'Open Diff', arguments: [original, modified, 'a.ts (Pull Request)'] }, original);
+	}
+
 	it('compares a file that opens without a diff, such as an added file, with its original document', async function () {
-		const original = vscode.Uri.parse('review:/repo/src/a.ts');
-		const modified = vscode.Uri.file('/repo/src/a.ts');
 		const selectionRange = new vscode.Range(0, 16, 0, 19);
 		const result: vscode.StructuralDiffResult = {
 			root: {
@@ -59,6 +72,72 @@ describe('Structural change nodes', function () {
 				command: { command: 'vscode.open', title: 'Open File', arguments: [modified, { viewColumn: vscode.ViewColumn.Active, selection: selectionRange }] },
 			}],
 		});
+	});
+
+	it('shows no declarations for commands that do not name the documents they open', async function () {
+		const executeCommand = sinon.stub(vscode.commands, 'executeCommand').resolves(undefined);
+
+		const nodes = await Promise.all([
+			{ command: 'vscode.diff', title: 'Open Diff' },
+			{ command: 'vscode.diff', title: 'Open Diff', arguments: [original] },
+			{ command: 'vscode.open', title: 'Open File', arguments: ['src/a.ts'] },
+		].map(open => getStructuralChangeNodes(parent, open, original)));
+
+		assert.deepStrictEqual({ nodes, requested: executeCommand.called }, { nodes: [[], [], []], requested: false });
+	});
+
+	it('describes renames and whether the declaration or the implementation of a declaration changed', async function () {
+		const { Header, Implementation, Other } = vscode.StructuralDiffClassification;
+		const coverage = (classification: vscode.StructuralDiffClassification): vscode.StructuralDiffCoverage => ({ textChangeIndex: 0, range: new vscode.Range(0, 0, 0, 1), classification });
+		const changed = (originalName: string, modifiedName: string, originalChanges: vscode.StructuralDiffClassification[], modifiedChanges: vscode.StructuralDiffClassification[] = []): vscode.StructuralDiffNode => ({
+			id: modifiedName,
+			originalItem: item(originalName),
+			modifiedItem: item(modifiedName),
+			originalChanges: originalChanges.map(coverage),
+			modifiedChanges: modifiedChanges.map(coverage),
+		});
+
+		const nodes = await getDiffNodes([
+			changed('before', 'after', [Header], [Implementation]),
+			changed('header', 'header', [Header]),
+			changed('implementation', 'implementation', [], [Implementation]),
+			changed('both', 'both', [Header], [Implementation]),
+			changed('other', 'other', [Other]),
+			changed('context', 'context', []),
+		]);
+
+		assert.deepStrictEqual(nodes.map(node => [node.label, node.tooltip]), [
+			['after', 'Renamed from before to after'],
+			['header', 'Declaration changed'],
+			['implementation', 'Implementation changed'],
+			['both', 'Declaration and implementation changed'],
+			['other', 'Changed'],
+			['context', undefined],
+		]);
+	});
+
+	it('selects a deleted declaration where it was deleted from the modified document', async function () {
+		const deleted = (name: string, line: number): vscode.StructuralDiffNode => ({ id: name, originalItem: item(name, line, 4), originalChanges: [], modifiedChanges: [] });
+		const change = (originalStart: number, originalEnd: number, modifiedStart: number, modifiedEnd: number): vscode.DiffTextChange => ({
+			originalRange: new vscode.Range(originalStart, 0, originalEnd, 0),
+			modifiedRange: new vscode.Range(modifiedStart, 0, modifiedEnd, 0),
+		});
+
+		const nodes = await getDiffNodes([
+			// Starts in text that the diff kept, after changes that add two lines and one line
+			deleted('kept', 8),
+			// Starts in the change that deletes it
+			deleted('removed', 12),
+		], [
+			change(1, 2, 1, 4),
+			change(5, 6, 7, 9),
+			change(11, 15, 14, 14),
+		]);
+
+		assert.deepStrictEqual(nodes.map(node => [node.label, node.tooltip, node.command?.arguments?.[3]]), [
+			['kept', 'Deleted', { selection: new vscode.Range(11, 0, 11, 0) }],
+			['removed', 'Deleted', { selection: new vscode.Range(14, 0, 14, 0) }],
+		]);
 	});
 
 	it('keeps a file expandable when its children are requested while structural diffs are off', async function () {
