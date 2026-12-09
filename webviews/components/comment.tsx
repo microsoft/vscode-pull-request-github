@@ -5,18 +5,20 @@
 
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { ContextDropdown } from './contextDropdown';
-import { copyIcon, editIcon, quoteIcon, trashIcon } from './icon';
+import { CopyButton } from './copyButton';
+import { chevronDownIcon, cloudUploadIcon, editIcon, loadingIcon, quoteIcon, sparkleIcon, stopCircleIcon, trashIcon } from './icon';
 import { nbsp, Spaced } from './space';
 import { Timestamp } from './timestamp';
 import { AuthorLink, Avatar } from './user';
 import { IComment } from '../../src/common/comment';
-import { CommentEvent, EventType, ReviewEvent } from '../../src/common/timelineEvent';
+import { CommentEvent, EventType, ReviewEvent, ReviewStateValue } from '../../src/common/timelineEvent';
 import { GithubItemStateEnum } from '../../src/github/interface';
-import { PullRequest, ReviewType } from '../../src/github/views';
+import { OverviewItemPreview, PullRequest, ReviewCommentContext, ReviewType } from '../../src/github/views';
 import { ariaAnnouncementForReview } from '../common/aria';
+import { COMMENT_TEXTAREA_ID } from '../common/constants';
 import PullRequestContext from '../common/context';
 import emitter from '../common/events';
-import { useStateProp } from '../common/hooks';
+import { useBusyAction, usePendingAction, useStateProp } from '../common/hooks';
 
 export type Props = {
 	headerInEditMode?: boolean;
@@ -33,6 +35,54 @@ const association = ({ authorAssociation }: ReviewEvent, format = (assoc: string
 			? format(authorAssociation)
 			: null;
 
+function filesFromClipboard(e: React.ClipboardEvent): File[] {
+	return Array.from(e.clipboardData?.files ?? []);
+}
+
+function onPasteUploadFiles(uploader: (files: readonly File[]) => Promise<void>) {
+	return (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+		const files = filesFromClipboard(e);
+		if (files.length === 0) {
+			return;
+		}
+		e.preventDefault();
+		void uploader(files);
+	};
+}
+
+function insertEditPlaceholders(
+	form: { current: HTMLFormElement | null | undefined },
+	draftComment: { current: { body: string; dirty: boolean } },
+	placeholders: string,
+) {
+	const ta = form.current?.elements.namedItem('markdown') as HTMLTextAreaElement | null;
+	if (!ta) {
+		return;
+	}
+	const current = ta.value;
+	const separator = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+	ta.value = `${current}${separator}${placeholders}\n`;
+	draftComment.current.body = ta.value;
+	draftComment.current.dirty = true;
+}
+
+function replaceEditPlaceholder(
+	form: { current: HTMLFormElement | null | undefined },
+	draftComment: { current: { body: string; dirty: boolean } },
+	placeholder: string,
+	markdown: string,
+) {
+	const ta = form.current?.elements.namedItem('markdown') as HTMLTextAreaElement | null;
+	if (!ta) {
+		return;
+	}
+	ta.value = ta.value.replace(placeholder, markdown);
+	draftComment.current.body = ta.value;
+	draftComment.current.dirty = true;
+}
+
+const DESCRIPTION_CONTENT_ID = 'description-content';
+
 export function CommentView(commentProps: Props) {
 	const { isPRDescription, children, comment, headerInEditMode } = commentProps;
 	const { bodyHTML, body } = comment;
@@ -44,10 +94,12 @@ export function CommentView(commentProps: Props) {
 	const pullRequestReviewId = (comment as IComment).pullRequestReviewId;
 	const [bodyMd, setBodyMd] = useStateProp(body);
 	const [bodyHTMLState, setBodyHtml] = useStateProp(bodyHTML);
-	const { deleteComment, editComment, setDescription, pr } = useContext(PullRequestContext);
+	const { deleteComment, editComment, setDescription, setDescriptionCollapsed, updatePR, pr } = useContext(PullRequestContext);
 	const currentDraft = pr?.pendingCommentDrafts && pr.pendingCommentDrafts[id];
 	const [inEditMode, setEditMode] = useState(!!currentDraft);
+	const [collapsed, setCollapsed] = useStateProp(!!isPRDescription && !!(comment as PullRequest).isDescriptionCollapsed);
 	const [showActionBar, setShowActionBar] = useState(false);
+	const [isDeleting, runDelete] = useBusyAction();
 	const commentUrl = (comment as Partial<IComment | ReviewEvent | CommentEvent>).htmlUrl || (comment as PullRequest).url;
 
 	if (inEditMode) {
@@ -56,6 +108,7 @@ export function CommentView(commentProps: Props) {
 				id={id}
 				key={`editComment${id}`}
 				body={currentDraft || bodyMd}
+				isPRDescription={isPRDescription}
 				onCancel={() => {
 					if (pr?.pendingCommentDrafts) {
 						delete pr.pendingCommentDrafts[id];
@@ -81,15 +134,39 @@ export function CommentView(commentProps: Props) {
 	const ariaAnnouncement = ((comment as CommentEvent | ReviewEvent).event === EventType.Commented || (comment as CommentEvent | ReviewEvent).event === EventType.Reviewed)
 		? ariaAnnouncementForReview(comment as (CommentEvent | ReviewEvent)) : undefined;
 
+	const content = <>
+		<CommentBody
+			comment={comment as IComment}
+			bodyHTML={bodyHTMLState}
+			body={bodyMd}
+			canApplyPatch={!!pr?.isCurrentlyCheckedOut}
+			allowEmpty={!!commentProps.allowEmpty}
+			specialDisplayBodyPostfix={(comment as IComment).specialDisplayBodyPostfix}
+		/>
+		{children}
+	</>;
+
 	return (
 		<CommentBox
 			for={comment}
 			onMouseEnter={() => setShowActionBar(true)}
 			onMouseLeave={() => setShowActionBar(false)}
 			onFocus={() => setShowActionBar(true)}
+			collapsed={collapsed}
+			collapseToggle={isPRDescription
+				? {
+					contentId: DESCRIPTION_CONTENT_ID,
+					label: 'description',
+					onToggle: () => {
+						setCollapsed(!collapsed);
+						void setDescriptionCollapsed(!collapsed);
+					},
+				}
+				: undefined}
 		>
 			{ariaAnnouncement ? <div role='alert' aria-label={ariaAnnouncement} /> : null}
-			<div className="action-bar comment-actions" style={{ display: showActionBar ? 'flex' : 'none' }}>
+			{/* Kept visible while deleting, so the progress still shows once the mouse leaves for the confirmation. */}
+			<div className="action-bar comment-actions" style={{ display: showActionBar || isDeleting ? 'flex' : 'none' }}>
 				<button
 					title="Quote reply"
 					className="icon-button"
@@ -98,52 +175,61 @@ export function CommentView(commentProps: Props) {
 					{quoteIcon}
 				</button>
 				{commentUrl ? (
-					<button
-						title="Copy Comment Link"
-						className="icon-button"
-						onClick={() => navigator.clipboard.writeText(commentUrl)}
-					>
-						{copyIcon}
-					</button>
+					<CopyButton title="Copy Comment Link" copy={() => navigator.clipboard.writeText(commentUrl)} />
 				) : null}
 				{canEdit ? (
-					<button title="Edit comment" className="icon-button" onClick={() => setEditMode(true)}>
+					<button title="Edit comment" className="icon-button" onClick={() => {
+						if (collapsed) {
+							// Shows the edited text once editing is done, without changing how the next description opens.
+							setCollapsed(false);
+							updatePR({ isDescriptionCollapsed: false });
+						}
+						setEditMode(true);
+					}}>
 						{editIcon}
 					</button>
 				) : null}
 				{canDelete ? (
 					<button
-						title="Delete comment"
+						title={isDeleting ? 'Deleting comment...' : 'Delete comment'}
 						className="icon-button"
-						onClick={() => deleteComment({ id, pullRequestReviewId })}
+						disabled={isDeleting}
+						onClick={() => runDelete(() => deleteComment({ id, pullRequestReviewId }))}
 					>
-						{trashIcon}
+						{isDeleting ? loadingIcon : trashIcon}
 					</button>
 				) : null}
 			</div>
-			<CommentBody
-				comment={comment as IComment}
-				bodyHTML={bodyHTMLState}
-				body={bodyMd}
-				canApplyPatch={!!pr?.isCurrentlyCheckedOut}
-				allowEmpty={!!commentProps.allowEmpty}
-				specialDisplayBodyPostfix={(comment as IComment).specialDisplayBodyPostfix}
-			/>
-			{children}
+			{/* Kept in the DOM while collapsed, so the chevron always has a region to control. */}
+			{isPRDescription ? <div id={DESCRIPTION_CONTENT_ID} hidden={collapsed}>{content}</div> : content}
 		</CommentBox>
 	);
 }
 
+export const CommentPreview = (preview: OverviewItemPreview | PullRequest) => (
+	<CommentBox for={preview} collapsed={preview.isDescriptionCollapsed}>
+		{preview.isDescriptionCollapsed
+			? null
+			: preview.bodyHTML === undefined && preview.body
+				? <div className="comment-body" style={{ whiteSpace: 'pre-wrap' }}>{preview.body}</div>
+				: <CommentBody body={preview.body} bodyHTML={preview.bodyHTML} canApplyPatch={false} allowEmpty={false} />}
+	</CommentBox>
+);
+
 type CommentBoxProps = {
-	for: IComment | ReviewEvent | PullRequest | CommentEvent;
+	for: IComment | ReviewEvent | PullRequest | CommentEvent | OverviewItemPreview;
 	header?: React.ReactChild;
 	onFocus?: React.FocusEventHandler;
 	onMouseEnter?: React.MouseEventHandler;
 	onMouseLeave?: React.MouseEventHandler;
+	/** Hides everything below the header, which then has the bottom corners of the box. */
+	collapsed?: boolean;
+	/** Adds a chevron at the end of the header that collapses the element with `contentId`, which `label` names. */
+	collapseToggle?: { contentId: string; label: string; onToggle: () => void };
 	children?: React.ReactNode;
 };
 
-function isReviewEvent(comment: IComment | ReviewEvent | PullRequest | CommentEvent): comment is ReviewEvent {
+function isReviewEvent(comment: CommentBoxProps['for']): comment is ReviewEvent {
 	return (comment as ReviewEvent).authorAssociation !== undefined;
 }
 
@@ -152,27 +238,31 @@ function isIComment(comment: any): comment is IComment {
 		typeof comment.body === 'string' && typeof comment.diffHunk === 'string';
 }
 
-const DESCRIPTORS = {
+const DESCRIPTORS: { [state in ReviewStateValue]: string } = {
 	REQUESTED: 'will review',
 	PENDING: 'will review',
 	COMMENTED: 'reviewed',
 	CHANGES_REQUESTED: 'requested changes',
 	APPROVED: 'approved',
+	DISMISSED: 'reviewed',
 };
 
-const reviewDescriptor = (state: keyof typeof DESCRIPTORS) => DESCRIPTORS[state];
+// Like github.com, a dismissed review is described by the state it had before it was dismissed.
+const reviewDescriptor = ({ state, stateBeforeDismissal }: ReviewEvent) =>
+	state === 'DISMISSED' ? `previously ${DESCRIPTORS[stateBeforeDismissal ?? state]}` : DESCRIPTORS[state];
 
-function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, children }: CommentBoxProps) {
+function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collapsed, collapseToggle, children }: CommentBoxProps) {
 	const asNotPullRequest = comment as Partial<IComment | ReviewEvent | CommentEvent>;
 	const htmlUrl = asNotPullRequest.htmlUrl ?? (comment as PullRequest).url;
 	const isDraft = (isIComment(comment) && comment.isDraft) ?? (isReviewEvent(comment) && (comment.state?.toLocaleUpperCase() === 'PENDING'));
+	const isEmptyReview = isReviewEvent(comment) && comment.comments.length === 0 && !comment.body && !comment.bodyHTML;
 	const author = asNotPullRequest.user ?? (comment as PullRequest).author;
 	const createdAt = (comment as IComment | CommentEvent | PullRequest).createdAt ?? (comment as ReviewEvent).submittedAt;
 
 	return (
 		<div className="comment-container comment review-comment" {...{ onFocus, onMouseEnter, onMouseLeave }}>
 			<div className="review-comment-container">
-				<h3 className={`review-comment-header${(isReviewEvent(comment) && comment.comments.length > 0) ? '' : ' no-details'}`}>
+				<h3 className={`review-comment-header${(isReviewEvent(comment) && comment.comments.length > 0) ? '' : ' no-details'}${isEmptyReview ? ' empty-review' : ''}${collapsed ? ' collapsed' : ''}`}>
 					<Spaced>
 						<Avatar for={author} />
 						<AuthorLink for={author} />
@@ -181,7 +271,7 @@ function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, childre
 
 						{createdAt ? (
 							<>
-								{(isReviewEvent(comment) && comment.state) ? reviewDescriptor(comment.state) : 'commented'}
+								{(isReviewEvent(comment) && comment.state) ? reviewDescriptor(comment) : 'commented'}
 								{nbsp}
 								<Timestamp href={htmlUrl} date={createdAt} />
 							</>
@@ -194,6 +284,19 @@ function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, childre
 							</>
 						) : null}
 					</Spaced>
+					{collapseToggle ? (
+						<button
+							className="icon-button comment-chevron"
+							type="button"
+							aria-expanded={!collapsed}
+							aria-controls={collapseToggle.contentId}
+							aria-label={`${collapsed ? 'Expand' : 'Collapse'} ${collapseToggle.label}`}
+							title={`${collapsed ? 'Expand' : 'Collapse'} ${collapseToggle.label}`}
+							onClick={collapseToggle.onToggle}
+						>
+							{chevronDownIcon}
+						</button>
+					) : null}
 				</h3>
 				{children}
 			</div>
@@ -208,14 +311,17 @@ type FormInputSet = {
 type EditCommentProps = {
 	id: number;
 	body: string;
+	isPRDescription?: boolean;
 	onCancel: () => void;
 	onSave: (body: string) => Promise<any>;
 };
 
-function EditComment({ id, body, onCancel, onSave }: EditCommentProps) {
-	const { updateDraft } = useContext(PullRequestContext);
+function EditComment({ id, body, isPRDescription, onCancel, onSave }: EditCommentProps) {
+	const { updateDraft, pr, generateDescription, cancelGenerateDescription, uploadFiles, uploadPastedFiles } = useContext(PullRequestContext);
 	const draftComment = useRef<{ body: string; dirty: boolean }>({ body, dirty: false });
 	const form = useRef<HTMLFormElement>();
+	const [isGenerating, setIsGenerating] = useState(false);
+	const [isSaving, runSave] = useBusyAction();
 
 	useEffect(() => {
 		const interval = setInterval(() => {
@@ -227,15 +333,10 @@ function EditComment({ id, body, onCancel, onSave }: EditCommentProps) {
 		return () => clearInterval(interval);
 	}, [draftComment]);
 
-	const submit = useCallback(async () => {
-		const { markdown, submitButton }: FormInputSet = form.current!;
-		submitButton.disabled = true;
-		try {
-			await onSave(markdown.value);
-		} finally {
-			submitButton.disabled = false;
-		}
-	}, [form, onSave]);
+	const submit = useCallback(() => {
+		const { markdown }: FormInputSet = form.current!;
+		return runSave(() => onSave(markdown.value));
+	}, [form, onSave, runSave]);
 
 	const onSubmit = useCallback(
 		event => {
@@ -249,10 +350,12 @@ function EditComment({ id, body, onCancel, onSave }: EditCommentProps) {
 		e => {
 			if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
 				e.preventDefault();
-				submit();
+				if (!isSaving) {
+					submit();
+				}
 			}
 		},
-		[submit],
+		[submit, isSaving],
 	);
 
 	const onInput = useCallback(
@@ -263,14 +366,95 @@ function EditComment({ id, body, onCancel, onSave }: EditCommentProps) {
 		[draftComment],
 	);
 
+	const handleGenerateDescription = useCallback(async () => {
+		if (!generateDescription) {
+			return;
+		}
+		setIsGenerating(true);
+		try {
+			const generated = await generateDescription();
+			if (generated?.description && form.current) {
+				const textarea = form.current.markdown as HTMLTextAreaElement;
+				textarea.value = generated.description;
+				draftComment.current.body = generated.description;
+				draftComment.current.dirty = true;
+			}
+		} finally {
+			setIsGenerating(false);
+		}
+	}, [generateDescription]);
+
+	const handleCancelGenerate = useCallback(() => {
+		if (cancelGenerateDescription) {
+			cancelGenerateDescription();
+		}
+		setIsGenerating(false);
+	}, [cancelGenerateDescription]);
+
+	const handleUpload = useCallback(() => {
+		const textarea = form.current?.markdown as HTMLTextAreaElement | undefined;
+		if (!textarea) {
+			return;
+		}
+		uploadFiles(
+			placeholders => insertEditPlaceholders(form, draftComment, placeholders),
+			(placeholder, markdown) => replaceEditPlaceholder(form, draftComment, placeholder, markdown),
+		);
+	}, [uploadFiles, form, draftComment]);
+
+	const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+		const files = filesFromClipboard(e);
+		if (files.length === 0) {
+			return;
+		}
+		e.preventDefault();
+		void uploadPastedFiles(
+			files,
+			placeholders => insertEditPlaceholders(form, draftComment, placeholders),
+			(placeholder, markdown) => replaceEditPlaceholder(form, draftComment, placeholder, markdown),
+		);
+	}, [uploadPastedFiles, form, draftComment]);
+
 	return (
 		<form ref={form as React.MutableRefObject<HTMLFormElement>} onSubmit={onSubmit}>
-			<textarea name="markdown" defaultValue={body} onKeyDown={onKeyDown} onInput={onInput} />
+			<div className="textarea-wrapper">
+				<textarea name="markdown" defaultValue={body} onKeyDown={onKeyDown} onInput={onInput} onPaste={handlePaste} disabled={isGenerating} />
+				{isPRDescription ? (
+					isGenerating ? (
+						<button
+							type="button"
+							title="Cancel"
+							className="title-action icon-button"
+							onClick={handleCancelGenerate}
+						>
+							{stopCircleIcon}
+						</button>
+					) : (
+						<button
+							type="button"
+							title={pr?.generateDescriptionTitle || 'Generate description'}
+							className="title-action icon-button"
+							onClick={handleGenerateDescription}
+						>
+							{sparkleIcon}
+						</button>
+					)
+				) : null}
+				<button
+					type="button"
+					title="Upload files"
+					className="comment-upload-button icon-button"
+					onClick={handleUpload}
+					disabled={isGenerating}
+				>
+					{cloudUploadIcon}
+				</button>
+			</div>
 			<div className="form-actions">
-				<button className="secondary" onClick={onCancel}>
+				<button type="button" className="secondary" disabled={isSaving} onClick={onCancel}>
 					Cancel
 				</button>
-				<button type="submit" name="submitButton">Save</button>
+				<button type="submit" name="submitButton" disabled={isSaving}>{isSaving ? 'Saving...' : 'Save'}</button>
 			</div>
 		</form>
 	);
@@ -298,11 +482,11 @@ export const CommentBody = ({ comment, bodyHTML, body, canApplyPatch, allowEmpty
 	}
 
 	const { applyPatch } = useContext(PullRequestContext);
-	const renderedBody = <div dangerouslySetInnerHTML={{ __html: bodyHTML ?? '' }} />;
+	const renderedBody = <div className="markdown-body" dangerouslySetInnerHTML={{ __html: bodyHTML ?? '' }} />;
 
 	const containsSuggestion = ((body || bodyHTML)?.indexOf('```diff') ?? -1) > -1;
 	const applyPatchButton =
-		containsSuggestion && canApplyPatch && comment ? <button onClick={() => applyPatch(comment)}>Apply Patch</button> : <></>;
+		containsSuggestion && canApplyPatch && comment ? <ApplyPatchButton applyPatch={() => applyPatch(comment)} /> : <></>;
 
 	return (
 		<div className="comment-body">
@@ -313,6 +497,11 @@ export const CommentBody = ({ comment, bodyHTML, body, canApplyPatch, allowEmpty
 			<CommentReactions reactions={comment?.reactions} />
 		</div>
 	);
+};
+
+const ApplyPatchButton = ({ applyPatch }: { applyPatch: () => Promise<void> }) => {
+	const [isBusy, run] = useBusyAction();
+	return <button onClick={() => run(applyPatch)} disabled={isBusy}>{isBusy ? 'Applying Patch...' : 'Apply Patch'}</button>;
 };
 
 type CommentReactionsProps = {
@@ -363,9 +552,18 @@ export function AddComment({
 	lastReviewType,
 	busy,
 	hasReviewDraft,
+	owner,
+	repo,
+	number,
+	attestationCommitsEnabled,
+	isCurrentlyCheckedOut,
+	pendingAttestation,
+	pendingReviewType,
 }: PullRequest) {
-	const { updatePR, requestChanges, approve, close, openOnGitHub, submit } = useContext(PullRequestContext);
-	const [isBusy, setBusy] = useState(false);
+	const { updatePR, submitReview, close, openOnGitHub, uploadFilesIntoPendingComment, uploadPastedFilesIntoPendingComment } = useContext(PullRequestContext);
+	const [pending, run] = usePendingAction<ReviewType | 'close'>();
+	const isBusy = !!pending;
+	const addAttestation = !!pendingAttestation;
 	const form = useRef<HTMLFormElement>();
 	const textareaRef = useRef<HTMLTextAreaElement>();
 
@@ -379,7 +577,7 @@ export function AddComment({
 	const closeButton: React.MouseEventHandler<HTMLButtonElement> = e => {
 		e.preventDefault();
 		const { value } = textareaRef.current!;
-		close(value);
+		return run('close', () => close(value));
 	};
 
 	let currentSelection: ReviewType = lastReviewType ?? (currentUserReviewState === 'APPROVED' ? ReviewType.Approve : (currentUserReviewState === 'CHANGES_REQUESTED' ? ReviewType.RequestChanges : ReviewType.Comment));
@@ -390,28 +588,15 @@ export function AddComment({
 			await openOnGitHub();
 			return;
 		}
-		setBusy(true);
-		switch (action) {
-			case ReviewType.RequestChanges:
-				await requestChanges(value);
-				break;
-			case ReviewType.Approve:
-				await approve(value);
-				break;
-			default:
-				await submit(value);
-		}
-		setBusy(false);
+		// The attestation checkbox of the comment form is only for approvals.
+		await run(action, () => submitReview(action, value, action === ReviewType.Approve && addAttestation));
 	}
 
-	const onKeyDown = useCallback(
-		e => {
-			if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-				submitAction(currentSelection);
-			}
-		},
-		[submit],
-	);
+	const onKeyDown = e => {
+		if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isBusy && !busy) {
+			submitAction(currentSelection);
+		}
+	};
 
 	async function defaultSubmitAction(): Promise<void> {
 		await submitAction(currentSelection);
@@ -426,29 +611,44 @@ export function AddComment({
 				[ReviewType.RequestChanges]: 'Request changes on github.com',
 			}
 			: commentMethods(isIssue);
+	const submitting = pending !== 'close' ? pending ?? pendingReviewType : undefined;
 
 	// Disable buttons when summary comment is empty AND there are no review comments
 	// Note: Approve button is allowed even with empty content and no pending review
 	const shouldDisableNonApproveButtons = !pendingCommentText?.trim() && !hasReviewDraft;
 	const shouldDisableApproveButton = false; // Approve is always allowed (when not busy)
 
+	const showAttestationCheckbox = !!attestationCommitsEnabled && !!isCurrentlyCheckedOut && !!availableActions.approve && availableActions.approve === COMMENT_METHODS.approve;
+
 	return (
 		<form id="comment-form" ref={form as React.MutableRefObject<HTMLFormElement>} className="comment-form main-comment-form" >
-			<textarea
-				id="comment-textarea"
-				name="body"
-				ref={textareaRef as React.MutableRefObject<HTMLTextAreaElement>}
-				onInput={({ target }) => updatePR({ pendingCommentText: (target as HTMLTextAreaElement).value })}
-				onKeyDown={onKeyDown}
-				value={pendingCommentText}
-				placeholder="Leave a comment"
-				onClick={() => {
-					if (!pendingCommentText && isCopilotOnMyBehalf && !textareaRef.current?.textContent) {
-						textareaRef.current!.textContent = '@copilot ';
-						textareaRef.current!.setSelectionRange(9, 9);
-					}
-				}}
-			/>
+			<div className="textarea-wrapper">
+				<textarea
+					id={COMMENT_TEXTAREA_ID}
+					name="body"
+					ref={textareaRef as React.MutableRefObject<HTMLTextAreaElement>}
+					onInput={({ target }) => updatePR({ pendingCommentText: (target as HTMLTextAreaElement).value })}
+					onKeyDown={onKeyDown}
+					onPaste={onPasteUploadFiles(uploadPastedFilesIntoPendingComment)}
+					value={pendingCommentText}
+					placeholder="Leave a comment"
+					onClick={() => {
+						if (!pendingCommentText && isCopilotOnMyBehalf && !textareaRef.current?.textContent) {
+							textareaRef.current!.textContent = '@copilot ';
+							textareaRef.current!.setSelectionRange(9, 9);
+						}
+					}}
+				/>
+				<button
+					type="button"
+					title="Upload files"
+					className="comment-upload-button icon-button"
+					onClick={() => uploadFilesIntoPendingComment()}
+					disabled={isBusy || busy}
+				>
+					{cloudUploadIcon}
+				</button>
+			</div>
 			<div className="form-actions">
 				{(hasWritePermission || isAuthor) ? (
 					<button
@@ -458,38 +658,77 @@ export function AddComment({
 						onClick={closeButton}
 						data-command="close"
 					>
-						{isIssue ? 'Close Issue' : 'Close Pull Request'}
+						{pending === 'close' ? 'Closing...' : isIssue ? 'Close Issue' : 'Close Pull Request'}
 					</button>
 				) : null}
 
 
-				<ContextDropdown
-					optionsContext={() => makeCommentMenuContext(availableActions, pendingCommentText, shouldDisableNonApproveButtons)}
-					defaultAction={defaultSubmitAction}
-					defaultOptionLabel={() => availableActions[currentSelection]!}
-					defaultOptionValue={() => currentSelection}
-					allOptions={() => {
-						const actions: { label: string; value: string; optionDisabled: boolean; action: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void }[] = [];
-						if (availableActions.comment) {
-							actions.push({ label: availableActions[ReviewType.Comment]!, value: ReviewType.Comment, action: () => submitAction(ReviewType.Comment), optionDisabled: shouldDisableNonApproveButtons });
-						}
-						if (availableActions.approve) {
-							actions.push({ label: availableActions[ReviewType.Approve]!, value: ReviewType.Approve, action: () => submitAction(ReviewType.Approve), optionDisabled: shouldDisableApproveButton });
-						}
-						if (availableActions.requestChanges) {
-							actions.push({ label: availableActions[ReviewType.RequestChanges]!, value: ReviewType.RequestChanges, action: () => submitAction(ReviewType.RequestChanges), optionDisabled: shouldDisableNonApproveButtons });
-						}
-						return actions;
-					}}
-					optionsTitle='Submit pull request review'
-					disabled={isBusy || busy}
-					hasSingleAction={Object.keys(availableActions).length === 1}
-					spreadable={true}
-					primaryOptionValue={ReviewType.Comment}
-				/>
+				<div className="comment-actions-right">
+					{showAttestationCheckbox ? (
+						<div className="attestation-checkbox-wrapper checkbox-wrapper" title="Add a signed attestation commit to the head of the pull request branch when approving.">
+							<input
+								id="attestation-checkbox"
+								type="checkbox"
+								name="add-attestation"
+								checked={addAttestation}
+								disabled={isBusy || busy}
+								onChange={(e) => updatePR({ pendingAttestation: e.currentTarget.checked })}
+							/>
+							<label htmlFor="attestation-checkbox" className="attestation-checkbox-label">Add attestation</label>
+						</div>
+					) : null}
+
+					<ContextDropdown
+						optionsContext={() => makeCommentMenuContext(owner, repo, number, availableActions, pendingCommentText, shouldDisableNonApproveButtons, addAttestation)}
+						defaultAction={defaultSubmitAction}
+						defaultOptionLabel={() => reviewButtonLabel(currentSelection, availableActions, submitting)}
+						defaultOptionValue={() => currentSelection}
+						allOptions={() => reviewOptions(availableActions, submitting, submitAction, shouldDisableNonApproveButtons, shouldDisableApproveButton)}
+						optionsTitle='Submit pull request review'
+						disabled={isBusy || busy}
+						hasSingleAction={Object.keys(availableActions).length === 1}
+						spreadable={true}
+						primaryOptionValue={ReviewType.Comment}
+					/>
+				</div>
 			</div>
 		</form>
 	);
+}
+
+const REVIEW_PROGRESS: Record<ReviewType, string> = {
+	[ReviewType.Comment]: 'Commenting...',
+	[ReviewType.Approve]: 'Approving...',
+	[ReviewType.RequestChanges]: 'Requesting Changes...',
+};
+
+/** The label of the submit button, which says what is being submitted while it is. */
+function reviewButtonLabel(selection: ReviewType, availableActions: { [key in ReviewType]?: string }, submitting: ReviewType | undefined): React.ReactNode {
+	return submitting ? <>
+		<span className='loading-button'>{loadingIcon}</span>
+		{REVIEW_PROGRESS[submitting]}
+	</> : availableActions[selection]!;
+}
+
+function reviewOptions(
+	availableActions: { [key in ReviewType]?: string },
+	submitting: ReviewType | undefined,
+	submitAction: (action: ReviewType) => Promise<void>,
+	shouldDisableNonApproveButtons: boolean,
+	shouldDisableApproveButton: boolean,
+): { label: string; value: string; optionDisabled: boolean; action: () => void }[] {
+	const label = (action: ReviewType) => action === submitting ? REVIEW_PROGRESS[action] : availableActions[action]!;
+	const actions: { label: string; value: string; optionDisabled: boolean; action: () => void }[] = [];
+	if (availableActions.comment) {
+		actions.push({ label: label(ReviewType.Comment), value: ReviewType.Comment, action: () => submitAction(ReviewType.Comment), optionDisabled: shouldDisableNonApproveButtons });
+	}
+	if (availableActions.approve) {
+		actions.push({ label: label(ReviewType.Approve), value: ReviewType.Approve, action: () => submitAction(ReviewType.Approve), optionDisabled: shouldDisableApproveButton });
+	}
+	if (availableActions.requestChanges) {
+		actions.push({ label: label(ReviewType.RequestChanges), value: ReviewType.RequestChanges, action: () => submitAction(ReviewType.RequestChanges), optionDisabled: shouldDisableNonApproveButtons });
+	}
+	return actions;
 }
 
 function commentMethods(isIssue: boolean) {
@@ -506,10 +745,15 @@ const COMMENT_METHODS = {
 	requestChanges: 'Request Changes',
 };
 
-const makeCommentMenuContext = (availableActions: { comment?: string, approve?: string, requestChanges?: string }, pendingCommentText: string | undefined, shouldDisableNonApproveButtons: boolean) => {
-	const createMenuContexts: Record<string, boolean | string> = {
+const makeCommentMenuContext = (owner: string, repo: string, number: number, availableActions: { comment?: string, approve?: string, requestChanges?: string }, pendingCommentText: string | undefined, shouldDisableNonApproveButtons: boolean, addAttestation: boolean) => {
+	const createMenuContexts: ReviewCommentContext = {
 		'preventDefaultContextMenuItems': true,
 		'github:reviewCommentMenu': true,
+		owner,
+		repo,
+		number,
+		body: pendingCommentText ?? '',
+		addAttestation,
 	};
 	if (availableActions.approve) {
 		if (availableActions.approve === COMMENT_METHODS.approve) {
@@ -540,8 +784,10 @@ const makeCommentMenuContext = (availableActions: { comment?: string, approve?: 
 };
 
 export const AddCommentSimple = (pr: PullRequest) => {
-	const { updatePR, requestChanges, approve, submit, openOnGitHub } = useContext(PullRequestContext);
-	const [isBusy, setBusy] = useState(false);
+	const { updatePR, submitReview, openOnGitHub, uploadFilesIntoPendingComment, uploadPastedFilesIntoPendingComment } = useContext(PullRequestContext);
+	const [pending, run] = usePendingAction<ReviewType>();
+	const isBusy = !!pending;
+	const addAttestation = !!pr.pendingAttestation;
 	const textareaRef = useRef<HTMLTextAreaElement>();
 	let currentSelection: ReviewType = pr.lastReviewType ?? (pr.currentUserReviewState === 'APPROVED' ? ReviewType.Approve : (pr.currentUserReviewState === 'CHANGES_REQUESTED' ? ReviewType.RequestChanges : ReviewType.Comment));
 
@@ -551,18 +797,8 @@ export const AddCommentSimple = (pr: PullRequest) => {
 			await openOnGitHub();
 			return;
 		}
-		setBusy(true);
-		switch (action) {
-			case ReviewType.RequestChanges:
-				await requestChanges(value);
-				break;
-			case ReviewType.Approve:
-				await approve(value);
-				break;
-			default:
-				await submit(value);
-		}
-		setBusy(false);
+		// The attestation checkbox of the comment form is only for approvals.
+		await run(action, () => submitReview(action, value, action === ReviewType.Approve && addAttestation));
 	}
 
 	async function defaultSubmitAction(): Promise<void> {
@@ -573,16 +809,12 @@ export const AddCommentSimple = (pr: PullRequest) => {
 		updatePR({ pendingCommentText: e.target.value });
 	};
 
-	const onKeyDown = useCallback(
-		e => {
-			if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-
-				e.preventDefault();
-				defaultSubmitAction();
-			}
-		},
-		[submitAction],
-	);
+	const onKeyDown = e => {
+		if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+			e.preventDefault();
+			defaultSubmitAction();
+		}
+	};
 
 	const availableActions: { comment?: string, approve?: string, requestChanges?: string } = pr.isAuthor
 		? { comment: 'Comment' }
@@ -593,43 +825,59 @@ export const AddCommentSimple = (pr: PullRequest) => {
 				requestChanges: 'Request changes on github.com',
 			}
 			: commentMethods(pr.isIssue);
+	const submitting = pending ?? pr.pendingReviewType;
 
 	// Disable buttons when summary comment is empty AND there are no review comments
 	// Note: Approve button is allowed even with empty content and no pending review
 	const shouldDisableNonApproveButtons = !pr.pendingCommentText?.trim() && !pr.hasReviewDraft;
 	const shouldDisableApproveButton = false; // Approve is always allowed (when not busy)
 
+	const showAttestationCheckbox = !!pr.attestationCommitsEnabled && !!pr.isCurrentlyCheckedOut && !!availableActions.approve && availableActions.approve === COMMENT_METHODS.approve;
+
 	return (
 		<span className="comment-form">
-			<textarea
-				id="comment-textarea"
-				name="body"
-				placeholder="Leave a comment"
-				ref={textareaRef as React.MutableRefObject<HTMLTextAreaElement>}
-				value={pr.pendingCommentText ?? ''}
-				onChange={onChangeTextarea}
-				onKeyDown={onKeyDown}
-				disabled={isBusy || pr.busy}
-			/>
+			<div className="textarea-wrapper">
+				<textarea
+					id={COMMENT_TEXTAREA_ID}
+					name="body"
+					placeholder="Leave a comment"
+					ref={textareaRef as React.MutableRefObject<HTMLTextAreaElement>}
+					value={pr.pendingCommentText ?? ''}
+					onChange={onChangeTextarea}
+					onKeyDown={onKeyDown}
+					onPaste={onPasteUploadFiles(uploadPastedFilesIntoPendingComment)}
+					disabled={isBusy || pr.busy}
+				/>
+				<button
+					type="button"
+					title="Upload files"
+					className="comment-upload-button icon-button"
+					onClick={() => uploadFilesIntoPendingComment()}
+					disabled={isBusy || pr.busy}
+				>
+					{cloudUploadIcon}
+				</button>
+			</div>
+			{showAttestationCheckbox ? (
+				<div className="attestation-checkbox-wrapper checkbox-wrapper attestation-checkbox-row" title="Add a signed attestation commit to the head of the pull request branch when approving.">
+					<input
+						id="attestation-checkbox-simple"
+						type="checkbox"
+						name="add-attestation"
+						checked={addAttestation}
+						disabled={isBusy || pr.busy}
+						onChange={(e) => updatePR({ pendingAttestation: e.currentTarget.checked })}
+					/>
+					<label htmlFor="attestation-checkbox-simple" className="attestation-checkbox-label">Add attestation</label>
+				</div>
+			) : null}
 			<div className='comment-button'>
 				<ContextDropdown
-					optionsContext={() => makeCommentMenuContext(availableActions, pr.pendingCommentText, shouldDisableNonApproveButtons)}
+					optionsContext={() => makeCommentMenuContext(pr.owner, pr.repo, pr.number, availableActions, pr.pendingCommentText, shouldDisableNonApproveButtons, addAttestation)}
 					defaultAction={defaultSubmitAction}
-					defaultOptionLabel={() => availableActions[currentSelection]!}
+					defaultOptionLabel={() => reviewButtonLabel(currentSelection, availableActions, submitting)}
 					defaultOptionValue={() => currentSelection}
-					allOptions={() => {
-						const actions: { label: string; value: string; optionDisabled: boolean; action: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void }[] = [];
-						if (availableActions.comment) {
-							actions.push({ label: availableActions[ReviewType.Comment]!, value: ReviewType.Comment, action: () => submitAction(ReviewType.Comment), optionDisabled: shouldDisableNonApproveButtons });
-						}
-						if (availableActions.approve) {
-							actions.push({ label: availableActions[ReviewType.Approve]!, value: ReviewType.Approve, action: () => submitAction(ReviewType.Approve), optionDisabled: shouldDisableApproveButton });
-						}
-						if (availableActions.requestChanges) {
-							actions.push({ label: availableActions[ReviewType.RequestChanges]!, value: ReviewType.RequestChanges, action: () => submitAction(ReviewType.RequestChanges), optionDisabled: shouldDisableNonApproveButtons });
-						}
-						return actions;
-					}}
+					allOptions={() => reviewOptions(availableActions, submitting, submitAction, shouldDisableNonApproveButtons, shouldDisableApproveButton)}
 					optionsTitle='Submit pull request review'
 					disabled={isBusy || pr.busy}
 					hasSingleAction={Object.keys(availableActions).length === 1}

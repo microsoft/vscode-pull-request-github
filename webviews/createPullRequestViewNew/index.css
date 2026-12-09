@@ -98,6 +98,23 @@ button.input-box {
 	text-overflow: ellipsis;
 }
 
+.description-title {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+}
+
+.description-actions {
+	align-items: end;
+	display: flex;
+	gap: 4px;
+}
+
+.description-actions .icon-button {
+	margin-bottom: 2px;
+	margin-top: -2px;
+}
+
 .group-title {
 	position: relative;
 	display: flex;
@@ -152,6 +169,45 @@ button.input-box {
 	max-height: 500px;
 }
 
+.stack-option {
+	display: flex;
+	gap: 8px;
+	align-items: flex-start;
+	padding: 12px;
+	margin-top: 12px;
+	border-radius: 4px;
+	background: var(--vscode-panel-background);
+}
+
+.stack-option-content {
+	min-width: 0;
+}
+
+.stack-option-title {
+	display: flex;
+	align-items: flex-start;
+	gap: 6px;
+	cursor: pointer;
+}
+
+.stack-option-title .icon {
+	display: flex;
+	align-items: center;
+	flex-shrink: 0;
+	height: 18px;
+}
+
+.stack-option-title > span:last-child {
+	min-width: 0;
+}
+
+.stack-option-description {
+	display: block;
+	margin-top: 4px;
+	color: var(--vscode-descriptionForeground);
+	font-size: 0.9em;
+}
+
 input[type=text],
 textarea {
 	padding: 5px;
@@ -164,17 +220,21 @@ textarea {
 }
 
 .validation-error {
-	padding: 5px;
+	padding: 3px 5px;
 	border: 1px solid var(--vscode-inputValidation-errorBorder);
 	background-color: var(--vscode-inputValidation-errorBackground);
 	color: var(--vscode-inputValidation-errorForeground);
+	border-radius: 4px;
+	margin-top: 4px
 }
 
 .validation-warning {
-	padding: 5px;
+	padding: 3px 5px;
 	border: 1px solid var(--vscode-inputValidation-warningBorder);
 	background-color: var(--vscode-inputValidation-warningBackground);
 	color: var(--vscode-inputValidation-warningForeground);
+	border-radius: 4px;
+	margin-top: 4px
 }
 
 .below-input-error {

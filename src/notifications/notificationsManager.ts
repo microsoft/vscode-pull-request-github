@@ -5,15 +5,15 @@
 
 import * as vscode from 'vscode';
 import { isNotificationTreeItem, NotificationTreeDataItem, NotificationTreeItem } from './notificationItem';
-import { NotificationsProvider } from './notificationsProvider';
+import { isSameNotificationSource, NotificationsProvider } from './notificationsProvider';
 import { commands, contexts } from '../common/executeCommands';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
-import { NOTIFICATION_SETTING, NotificationVariants, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
+import { ISSUES_SETTINGS_NAMESPACE, NOTIFICATION_SETTING, NotificationVariants, PR_SETTINGS_NAMESPACE, SHOW_ISSUE_NUMBER_IN_TREE, SHOW_PULL_REQUEST_NUMBER_IN_TREE } from '../common/settingKeys';
 import { EventType, TimelineEvent } from '../common/timelineEvent';
 import { toNotificationUri } from '../common/uri';
-import { CredentialStore } from '../github/credentials';
-import { NotificationSubjectType } from '../github/interface';
+import { CredentialStore, GitHub } from '../github/credentials';
+import { AccountType, NotificationSubjectType } from '../github/interface';
 import { IssueModel } from '../github/issueModel';
 import { issueMarkdown } from '../github/markdownUtils';
 import { PullRequestModel } from '../github/pullRequestModel';
@@ -35,6 +35,9 @@ export enum NotificationsSortMethod {
 export class NotificationsManager extends Disposable implements vscode.TreeDataProvider<NotificationTreeDataItem> {
 	private static ID = 'NotificationsManager';
 
+	// List of automated users that should be ignored when determining meaningful events
+	private static readonly AUTOMATED_USERS = ['vs-code-engineering'];
+
 	private _onDidChangeTreeData: vscode.EventEmitter<NotificationTreeDataItem | undefined | void> = this._register(new vscode.EventEmitter<NotificationTreeDataItem | undefined | void>());
 	readonly onDidChangeTreeData: vscode.Event<NotificationTreeDataItem | undefined | void> = this._onDidChangeTreeData.event;
 
@@ -46,6 +49,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	private _dateTime: Date = new Date();
 	private _fetchNotifications: boolean = false;
 	private _notifications = new Map<string, NotificationTreeItem>();
+	// The account that the cached notifications, and their pagination, belong to.
+	private _source: GitHub | undefined;
 
 	private _pollingDuration: number = 60; // Default polling duration
 	private _pollingHandler: NodeJS.Timeout | null;
@@ -70,10 +75,21 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 					this._startPolling();
 				}
 			}
+			if (e.affectsConfiguration(`${ISSUES_SETTINGS_NAMESPACE}.${SHOW_ISSUE_NUMBER_IN_TREE}`)
+				|| e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${SHOW_PULL_REQUEST_NUMBER_IN_TREE}`)) {
+				this._onDidChangeTreeData.fire();
+			}
 		}));
 		this._register(PullRequestOverviewPanel.onVisible(e => {
 			this.markPrNotificationsAsRead(e);
 		}));
+		const refreshIfSourceChanged = () => {
+			if (this._source && !isSameNotificationSource(this._source, this._notificationProvider.getSource())) {
+				this.refresh();
+			}
+		};
+		this._register(this._repositoriesManager.onDidChangeAnyGitHubRepository(refreshIfSourceChanged));
+		this._register(this._repositoriesManager.onDidChangeFolderRepositories(refreshIfSourceChanged));
 	}
 
 	//#region TreeDataProvider
@@ -113,7 +129,7 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	}
 
 	private _resolveNotificationTreeItem(element: NotificationTreeItem): vscode.TreeItem {
-		const label = element.notification.subject.title;
+		const label = this._notificationLabel(element);
 		const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
 		const notification = element.notification;
 		const model = element.model;
@@ -121,11 +137,15 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 		if (notification.subject.type === NotificationSubjectType.Issue && model instanceof IssueModel) {
 			item.iconPath = element.model.isOpen
 				? new vscode.ThemeIcon('issues', new vscode.ThemeColor('issues.open'))
-				: new vscode.ThemeIcon('issue-closed', new vscode.ThemeColor('issues.closed'));
+				: (model.stateReason && model.stateReason !== 'COMPLETED'
+					? new vscode.ThemeIcon('issue-closed', new vscode.ThemeColor('pullRequests.draft'))
+					: new vscode.ThemeIcon('issue-closed', new vscode.ThemeColor('github.issues.closed')));
 		}
 		if (notification.subject.type === NotificationSubjectType.PullRequest && model instanceof PullRequestModel) {
 			item.iconPath = model.isOpen
-				? new vscode.ThemeIcon('git-pull-request', new vscode.ThemeColor('pullRequests.open'))
+				? (model.isDraft
+					? new vscode.ThemeIcon('git-pull-request-draft', new vscode.ThemeColor('pullRequests.draft'))
+					: new vscode.ThemeIcon('git-pull-request', new vscode.ThemeColor('pullRequests.open')))
 				: (model.isMerged
 					? new vscode.ThemeIcon('git-pull-request', new vscode.ThemeColor('pullRequests.merged'))
 					: new vscode.ThemeIcon('git-pull-request-closed', new vscode.ThemeColor('pullRequests.closed')));
@@ -147,6 +167,27 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 			};
 		}
 		return item;
+	}
+
+	private _notificationLabel(element: NotificationTreeItem): string {
+		let setting: string | undefined;
+		let namespace: string | undefined;
+		if (element.notification.subject.type === NotificationSubjectType.Issue) {
+			setting = SHOW_ISSUE_NUMBER_IN_TREE;
+			namespace = ISSUES_SETTINGS_NAMESPACE;
+		} else if (element.notification.subject.type === NotificationSubjectType.PullRequest) {
+			setting = SHOW_PULL_REQUEST_NUMBER_IN_TREE;
+			namespace = PR_SETTINGS_NAMESPACE;
+		}
+
+		if (setting !== undefined && namespace !== undefined) {
+			const showNumber = vscode.workspace.getConfiguration(namespace).get<boolean>(setting, false);
+			if (showNumber) {
+				return `#${element.model.number}: ${element.notification.subject.title}`;
+			}
+		}
+
+		return element.notification.subject.title;
 	}
 
 	private _resolveLoadMoreNotificationsTreeItem(): vscode.TreeItem {
@@ -195,11 +236,27 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	}
 
 	public async getNotifications(): Promise<INotificationTreeItems | undefined> {
+		let notificationsCache = this._notifications;
 		let pollInterval = this._pollingDuration;
 		let lastModified = this._pollingLastModified;
 		if (this._fetchNotifications) {
+			const source = this._notificationProvider.getSource();
+			if (!source) {
+				return undefined;
+			}
+			if (!isSameNotificationSource(this._source, source)) {
+				// Cached notifications and pages belong to the previous account. Replacing the cache also
+				// invalidates fetches that are still in flight for the previous account.
+				const updates = this.clearNotifications();
+				if (updates.length > 0) {
+					this._onDidChangeNotifications.fire(updates);
+				}
+				notificationsCache = this._notifications;
+			}
+			this._source = source;
+
 			// Get raw notifications
-			const notificationsData = await this._notificationProvider.getNotifications(this._dateTime.toISOString(), this._pageCount);
+			const notificationsData = await this._notificationProvider.getNotifications(source, this._dateTime.toISOString(), this._pageCount);
 			if (!notificationsData) {
 				return undefined;
 			}
@@ -218,9 +275,12 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 					notification, model, kind: 'notification'
 				});
 			}));
+			if (notificationsCache !== this._notifications) {
+				return undefined;
+			}
 
 			for (const [key, value] of notificationTreeItems.entries()) {
-				this._notifications.set(key, value);
+				notificationsCache.set(key, value);
 			}
 			this._hasNextPage = notificationsData.hasNextPage;
 
@@ -229,14 +289,17 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 		// Calculate notification priority
 		if (this._sortingMethod === NotificationsSortMethod.Priority) {
-			const notificationsWithoutPriority = Array.from(this._notifications.values())
+			const notificationsWithoutPriority = Array.from(notificationsCache.values())
 				.filter(notification => notification.priority === undefined);
 
 			const notificationPriorities = await this._notificationProvider
 				.getNotificationsPriority(notificationsWithoutPriority);
+			if (notificationsCache !== this._notifications) {
+				return undefined;
+			}
 
 			for (const { key, priority, priorityReasoning } of notificationPriorities) {
-				const notification = this._notifications.get(key);
+				const notification = notificationsCache.get(key);
 				if (!notification) {
 					continue;
 				}
@@ -244,11 +307,11 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 				notification.priority = priority;
 				notification.priorityReason = priorityReasoning;
 
-				this._notifications.set(key, notification);
+				notificationsCache.set(key, notification);
 			}
 		}
 
-		const notifications = Array.from(this._notifications.values());
+		const notifications = Array.from(notificationsCache.values());
 		this._updateContext();
 		this._onDidChangeNotifications.fire(notifications);
 
@@ -274,16 +337,27 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 		return Array.from(this._notifications.values());
 	}
 
-	public refresh(): void {
-		if (this._notifications.size !== 0) {
-			const updates = Array.from(this._notifications.values());
-			this._onDidChangeNotifications.fire(updates);
-		}
-
+	private clearNotifications(): NotificationTreeItem[] {
+		const updates = Array.from(this._notifications.values());
 		this._pageCount = 1;
+		this._hasNextPage = false;
 		this._dateTime = new Date();
-		this._notifications.clear();
+		this._notifications = new Map();
+		this._updateContext();
+		return updates;
+	}
 
+	public clear(): void {
+		const updates = this.clearNotifications();
+		this._source = undefined;
+		this._fetchNotifications = false;
+		this._onDidChangeNotifications.fire(updates);
+		this._onDidChangeTreeData.fire();
+	}
+
+	public refresh(): void {
+		const updates = this.clearNotifications();
+		this._onDidChangeNotifications.fire(updates);
 		this._refresh(true);
 	}
 
@@ -299,8 +373,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 	public async markAsRead(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
 		const notification = this._notifications.get(notificationIdentifier.notificationKey);
-		if (notification) {
-			await this._notificationProvider.markAsRead(notificationIdentifier);
+		if (notification && this._source) {
+			await this._notificationProvider.markAsRead(this._source, notificationIdentifier.threadId);
 
 			this._onDidChangeNotifications.fire([notification]);
 			this._notifications.delete(notificationIdentifier.notificationKey);
@@ -312,8 +386,8 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 	public async markAsDone(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
 		const notification = this._notifications.get(notificationIdentifier.notificationKey);
-		if (notification) {
-			await this._notificationProvider.markAsDone(notificationIdentifier);
+		if (notification && this._source) {
+			await this._notificationProvider.markAsDone(this._source, notificationIdentifier.threadId);
 
 			this._onDidChangeNotifications.fire([notification]);
 			this._notifications.delete(notificationIdentifier.notificationKey);
@@ -321,6 +395,22 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 			this._refresh(false);
 		}
+	}
+
+	private _isBot(user: { login: string, accountType?: AccountType }): boolean {
+		// Check if accountType indicates this is a bot
+		if (user.accountType === AccountType.Bot) {
+			return true;
+		}
+		// Check for common bot naming patterns
+		if (user.login.endsWith('[bot]')) {
+			return true;
+		}
+		// Check for specific automated users
+		if (NotificationsManager.AUTOMATED_USERS.includes(user.login)) {
+			return true;
+		}
+		return false;
 	}
 
 	private _getMeaningfulEventTime(event: TimelineEvent, currentUser: string, isCurrentUser: boolean): Date | undefined {
@@ -333,17 +423,17 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 		};
 
 		if (event.event === EventType.Committed) {
-			if (userCheck(event.author.login)) {
+			if (!this._isBot(event.author) && userCheck(event.author.login)) {
 				return new Date(event.committedDate);
 			}
 		} else if (event.event === EventType.Commented) {
-			if (userCheck(event.user?.login)) {
+			if (event.user && !this._isBot(event.user) && userCheck(event.user.login)) {
 				return new Date(event.createdAt);
 			}
 		} else if (event.event === EventType.Reviewed) {
 			// We only count empty reviews as meaningful if the user is the current user
 			if (isCurrentUser || (event.comments.length > 0 || event.body.length > 0)) {
-				if (userCheck(event.user?.login)) {
+				if (event.user && !this._isBot(event.user) && userCheck(event.user.login)) {
 					return new Date(event.submittedAt);
 				}
 			}
@@ -351,8 +441,12 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 	}
 
 	public async markPullRequests(markAsDone: boolean = false): Promise<void> {
+		const source = this._source;
+		if (!source) {
+			return;
+		}
 		const filteredNotifications = Array.from(this._notifications.values()).filter(notification => notification.notification.subject.type === NotificationSubjectType.PullRequest);
-		const timlines = await Promise.all(filteredNotifications.map(notification => (notification.model as PullRequestModel).getTimelineEvents()));
+		const timelines = await Promise.all(filteredNotifications.map(notification => (notification.model as PullRequestModel).getActivityTimelineEvents()));
 
 		const markPromises: Promise<void>[] = [];
 
@@ -360,7 +454,7 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 			const currentUser = await this._credentialStore.getCurrentUser(notification.model.remote.authProviderId);
 
 			// Check that there have been no comments, reviews, or commits, since last read
-			const timeline = timlines[index];
+			const timeline = timelines[index];
 			let userLastEvent: Date | undefined = undefined;
 			let nonUserLastEvent: Date | undefined = undefined;
 			for (let i = timeline.length - 1; i >= 0; i--) {
@@ -378,9 +472,9 @@ export class NotificationsManager extends Disposable implements vscode.TreeDataP
 
 			if (!nonUserLastEvent || (userLastEvent && (userLastEvent.getTime() > nonUserLastEvent.getTime()))) {
 				if (markAsDone) {
-					markPromises.push(this._notificationProvider.markAsDone({ threadId: notification.notification.id, notificationKey: notification.notification.key }));
+					markPromises.push(this._notificationProvider.markAsDone(source, notification.notification.id));
 				} else {
-					markPromises.push(this._notificationProvider.markAsRead({ threadId: notification.notification.id, notificationKey: notification.notification.key }));
+					markPromises.push(this._notificationProvider.markAsRead(source, notification.notification.id));
 				}
 				this._notifications.delete(notification.notification.key);
 			}

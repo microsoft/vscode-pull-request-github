@@ -8,16 +8,19 @@ import * as path from 'path';
 import equals from 'fast-deep-equal';
 import gql from 'graphql-tag';
 import * as vscode from 'vscode';
+import { getChangesSinceReview, getChangesSinceReviewUnavailableMessage, UnavailableChangesSinceReview } from './changesSinceReview';
 import { OctokitCommon } from './common';
 import { ConflictResolutionModel } from './conflictResolutionModel';
 import { CredentialStore } from './credentials';
 import { showEmptyCommitWebview } from './emptyCommitWebview';
 import { FolderRepositoryManager } from './folderRepositoryManager';
-import { GitHubRepository, GraphQLError, GraphQLErrorType } from './githubRepository';
+import { GitHubRepository, StackBranchComparison } from './githubRepository';
 import {
 	AddCommentResponse,
 	AddReactionResponse,
+	AddReviewRequestResponse as AddReviewsResponse,
 	AddReviewThreadResponse,
+	ConvertPullRequestToDraftResponse,
 	DeleteReactionResponse,
 	DeleteReviewResponse,
 	DequeuePullRequestResponse,
@@ -34,6 +37,8 @@ import {
 	PullRequestCommentsResponse,
 	PullRequestFilesResponse,
 	PullRequestMergabilityResponse,
+	PullRequestStackAutoMergeResponse,
+	PullRequestStackResponse,
 	ReactionGroup,
 	ResolveReviewThreadResponse,
 	ReviewThread,
@@ -41,14 +46,19 @@ import {
 	SubmitReviewResponse,
 	TimelineEventsResponse,
 	UnresolveReviewThreadResponse,
+	UpdateIssueResponse,
+	UpdatePullRequestBranchResponse,
 } from './graphql';
 import {
 	AccountType,
+	ConvertToDraft,
 	GithubItemStateEnum,
 	IAccount,
 	IGitTreeItem,
 	IRawFileChange,
 	IRawFileContent,
+	isStackMergeable,
+	IssueReference,
 	ISuggestedReviewer,
 	ITeam,
 	MergeMethod,
@@ -56,17 +66,23 @@ import {
 	PullRequest,
 	PullRequestChecks,
 	PullRequestMergeability,
+	PullRequestMergeabilityResult,
 	PullRequestReviewRequirement,
+	PullRequestStack,
 	ReadyForReview,
 	ReviewEventEnum,
+	StackAutoMerge,
 } from './interface';
 import { IssueChangeEvent, IssueModel } from './issueModel';
-import { compareCommits } from './loggingOctokit';
+import { compareCommits, getErrorCode, GraphQLError, GraphQLErrorType } from './loggingOctokit';
+import { openIssueOrPullRequestOnGitHub } from './openOnGitHub';
+import { checkStackBranches } from './pullRequestStack';
 import {
 	convertRESTPullRequestToRawPullRequest,
 	convertRESTReviewEvent,
 	getReactionGroup,
 	insertNewCommitsSinceReview,
+	isStacksUnsupportedError,
 	parseAccount,
 	parseCombinedTimelineEvents,
 	parseGraphQLComment,
@@ -75,11 +91,15 @@ import {
 	parseGraphQLReviewEvent,
 	parseGraphQLReviewThread,
 	parseMergeability,
+	parseMergeMethod,
 	parseMergeQueueEntry,
+	parseStackEntry,
 	RestAccount,
 	restPaginate,
 } from './utils';
-import { Repository } from '../api/api';
+import { Change, Repository } from '../api/api';
+import { Status } from '../api/api1';
+import { RemoteOnlyRepository } from '../api/remoteOnlyRepository';
 import { COPILOT_ACCOUNTS, DiffSide, IComment, IReviewThread, SubjectType, ViewedState } from '../common/comment';
 import { getGitChangeType, getModifiedContentFromDiffHunk, parseDiff } from '../common/diffHunk';
 import { commands } from '../common/executeCommands';
@@ -89,10 +109,11 @@ import Logger from '../common/logger';
 import { Remote } from '../common/remote';
 import { DEFAULT_MERGE_METHOD, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
-import { ClosedEvent, EventType, ReviewEvent, TimelineEvent } from '../common/timelineEvent';
+import { ClosedEvent, EventType, ReviewEvent, ReviewResolveInfo, TimelineEvent } from '../common/timelineEvent';
 import { resolvePath, Schemes, toGitHubCommitUri, toPRUri, toReviewUri } from '../common/uri';
-import { formatError, isDescendant } from '../common/utils';
+import { formatError, isDescendant, isObject } from '../common/utils';
 import { InMemFileChangeModel, RemoteFileChangeModel } from '../view/fileChangeModel';
+import { getGitHubCommitFileSystemProvider } from '../view/githubFileContentProvider';
 
 interface IPullRequestModel {
 	head: GitHubRef | null;
@@ -120,6 +141,34 @@ export type FileViewedState = { [key: string]: ViewedState };
 type TreeDataMode = '100644' | '100755' | '120000';
 
 const BATCH_SIZE = 50;
+const STACK_MERGE_POLL_INTERVAL_MS = 3000;
+const STACK_MERGE_TIMEOUT_MS = 5 * 60 * 1000;
+
+type AsyncMergeResponse =
+	| { status: 'pending'; details: { uuid: string; message: string } }
+	| { status: 'merged' | 'enqueued' | 'failed'; details: { message: string } };
+
+export type StackMergeOutcome = 'merged' | 'enqueued' | 'pending' | 'cancelled';
+
+function parseAsyncMergeResponse(value: unknown): AsyncMergeResponse {
+	if (!isObject(value)) {
+		throw new Error('GitHub returned an invalid stack merge result.');
+	}
+	const { status, details } = value;
+	if (!isObject(details) || typeof details.message !== 'string') {
+		throw new Error('GitHub returned an invalid stack merge result.');
+	}
+	if (status === 'pending') {
+		if (typeof details.uuid !== 'string' || !details.uuid) {
+			throw new Error('GitHub did not return a stack merge request ID.');
+		}
+		return { status, details: { uuid: details.uuid, message: details.message } };
+	}
+	if (status === 'merged' || status === 'enqueued' || status === 'failed') {
+		return { status, details: { message: details.message } };
+	}
+	throw new Error('GitHub returned an unknown stack merge result.');
+}
 
 export class PullRequestModel extends IssueModel<PullRequest> implements IPullRequestModel {
 	static override ID = 'PullRequestModel';
@@ -132,6 +181,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	public conflicts?: string[];
 	public suggestedReviewers?: ISuggestedReviewer[];
 	public hasChangesSinceLastReview?: boolean;
+	public closingIssues: IssueReference[] = [];
 	private _showChangesSinceReview: boolean;
 	private _hasPendingReview: boolean = false;
 	private _onDidChangePendingReviewState: vscode.EventEmitter<boolean> = this._register(new vscode.EventEmitter<boolean>());
@@ -187,9 +237,10 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		this._reviewThreadsCache = undefined;
 	}
 
-	public async initializeReviewThreadCache(): Promise<void> {
-		await this.getReviewThreads();
+	public async initializeReviewThreadCache(): Promise<IReviewThread[]> {
+		const threads = await this.getReviewThreads();
 		this._reviewThreadsCacheInitialized = true;
+		return threads;
 	}
 
 	public get reviewThreadsCache(): IReviewThread[] {
@@ -252,14 +303,33 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	}
 
 	protected override doUpdate(item: PullRequest): IssueChangeEvent {
+		// REST pull request lists don't include these, so keep the values that are already known.
+		if (item.viewerCanUpdate === undefined) {
+			item.viewerCanUpdate = this.item.viewerCanUpdate;
+		}
+		if (item.mergeable === undefined) {
+			item.mergeable = this.item.mergeable;
+		}
+		if (item.stack === undefined) {
+			item.stack = this.item.stack;
+		}
 		const changes = super.doUpdate(item) as IssueChangeEvent;
 		if (this.isDraft !== item.isDraft) {
 			changes.draft = true;
 			this.isDraft = item.isDraft;
 		}
+		if (this.head && item.head && (this.head.ref !== item.head.ref || this.head.sha !== item.head.sha)) {
+			changes.head = true;
+		}
+		if (this.item.mergeable !== item.mergeable) {
+			changes.mergeability = true;
+		}
+		if (this.base && item.base && (this.base.ref !== item.base.ref || this.base.sha !== item.base.sha)) {
+			changes.base = true;
+		}
 
 		this.suggestedReviewers = item.suggestedReviewers;
-
+		this.closingIssues = item.closingIssues ?? [];
 		if (item.isRemoteHeadDeleted != null) {
 			this.isRemoteHeadDeleted = item.isRemoteHeadDeleted;
 		}
@@ -274,6 +344,11 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 			this.base = new GitHubRef(item.base.ref, item.base!.label, item.base!.sha, item.base!.repo.cloneUrl, item.base.repo.owner, item.base.repo.name, item.base.repo.isInOrganization);
 		}
 		if (item.mergeQueueEntry !== undefined) {
+			if (this.mergeQueueEntry?.position !== item.mergeQueueEntry?.position
+				|| this.mergeQueueEntry?.state !== item.mergeQueueEntry?.state
+				|| this.mergeQueueEntry?.url !== item.mergeQueueEntry?.url) {
+				changes.mergeQueue = true;
+			}
 			this.mergeQueueEntry = item.mergeQueueEntry ?? undefined;
 		}
 		if (item.hasComments !== undefined) {
@@ -310,7 +385,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const openString = vscode.l10n.t('Open on GitHub');
 		vscode.window.showWarningMessage(message, openString).then(action => {
 			if (action && action === openString) {
-				vscode.commands.executeCommand('vscode.open', vscode.Uri.parse(this.html_url));
+				openIssueOrPullRequestOnGitHub(vscode.Uri.parse(this.html_url), 'pullRequest', this._telemetry);
 			}
 		});
 
@@ -330,20 +405,39 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	/**
 	 * Approve the pull request.
 	 * @param message Optional approval comment text.
+	 * @param expectedRemoteHead When the caller just pushed a commit
+	 * themselves (e.g. an attestation commit), pass the sha they expect
+	 * GitHub's PR API to now report as the head. The head check will poll
+	 * briefly for the API to reflect this specific sha before proceeding -
+	 * a third-party push during the same interval will still be caught and
+	 * rejected because GitHub would report *that* sha instead.
 	 */
-	async approve(repository: Repository, message?: string): Promise<ReviewEvent> {
+	async approve(repository: Repository, message?: string, expectedRemoteHead?: string): Promise<ReviewEvent> {
 		// Check that the remote head of the PR branch matches the local head of the PR branch
 		let remoteHead: string | undefined;
 		let localHead: string | undefined;
 		let rejectMessage: string | undefined;
 		if (this.isActive) {
 			localHead = repository.state.HEAD?.commit;
-			remoteHead = (await this.githubRepository.getPullRequest(this.number))?.head?.sha;
+			remoteHead = (await this.githubRepository.getPullRequest(this.number, 'PullRequestModel.approve'))?.head?.sha;
 			rejectMessage = vscode.l10n.t('The remote head of the pull request branch has changed. Please pull the latest changes from the remote branch before approving.');
 		} else {
 			localHead = this.head?.sha;
-			remoteHead = (await this.githubRepository.getPullRequest(this.number))?.head?.sha;
+			remoteHead = (await this.githubRepository.getPullRequest(this.number, 'PullRequestModel.approve'))?.head?.sha;
 			rejectMessage = vscode.l10n.t('The remote head of the pull request branch has changed. Please refresh the pull request before approving.');
+		}
+
+		// If the caller just pushed a commit, GitHub's PR API can briefly lag
+		// behind. Poll for it to catch up to *that specific sha* - never
+		// bypass the check. A concurrent third-party push would leave
+		// `remoteHead` at some other sha and we'd still reject below.
+		if (expectedRemoteHead && remoteHead !== expectedRemoteHead) {
+			const maxAttempts = 5;
+			const delayMs = 750;
+			for (let attempt = 0; attempt < maxAttempts && remoteHead !== expectedRemoteHead; attempt++) {
+				await new Promise(resolve => setTimeout(resolve, delayMs));
+				remoteHead = (await this.githubRepository.getPullRequest(this.number, 'PullRequestModel.approve'))?.head?.sha;
+			}
 		}
 
 		if (!remoteHead || remoteHead !== localHead) {
@@ -392,46 +486,14 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const { mutate, schema } = await this.githubRepository.ensure();
 
 		const workingDirectorySHA = repository.state.HEAD?.commit;
-		const mergingPRSHA = this.head?.sha;
-		const workingDirectoryIsDirty = repository.state.workingTreeChanges.length > 0;
 		let expectedHeadOid: string | undefined = this.head?.sha;
 
 		if (this.isActive) {
 			// We're on the branch of the pr being merged.
 			expectedHeadOid = workingDirectorySHA;
-			if (workingDirectorySHA !== mergingPRSHA) {
-				// We are looking at different commit than what will be merged
-				const { ahead } = repository.state.HEAD!;
-				const pluralMessage = vscode.l10n.t('You have {0} unpushed commits on this pull request branch.\n\nWould you like to proceed anyway?', ahead ?? 'unknown');
-				const singularMessage = vscode.l10n.t('You have 1 unpushed commit on this pull request branch.\n\nWould you like to proceed anyway?');
-				if (ahead &&
-					(await vscode.window.showWarningMessage(
-						ahead > 1 ? pluralMessage : singularMessage,
-						{ modal: true },
-						vscode.l10n.t('Yes'),
-					)) === undefined) {
-
-					return {
-						merged: false,
-						message: vscode.l10n.t('unpushed changes'),
-					};
-				}
-			}
-
-			if (workingDirectoryIsDirty) {
-				// We have made changes to the PR that are not committed
-				if (
-					(await vscode.window.showWarningMessage(
-						vscode.l10n.t('You have uncommitted changes on this pull request branch.\n\n Would you like to proceed anyway?'),
-						{ modal: true },
-						vscode.l10n.t('Yes'),
-					)) === undefined
-				) {
-					return {
-						merged: false,
-						message: vscode.l10n.t('uncommitted changes'),
-					};
-				}
+			const localChangesWarning = await this.confirmLocalChanges(repository);
+			if (localChangesWarning) {
+				return { merged: false, message: localChangesWarning };
 			}
 		}
 		const input: MergePullRequestInput = {
@@ -446,7 +508,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		};
 
 		return mutate<MergePullRequestResponse>({
-			mutation: schema.MergePullRequest,
+			mutation: this.credentialStore.isAuthenticatedWithAdditionalScopes(this.githubRepository.remote.authProviderId) ? schema.MergePullRequestAdditionalScopes : schema.MergePullRequest,
 			variables: {
 				input
 			}
@@ -473,6 +535,117 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 					throw e;
 				}
 			});
+	}
+
+	private async confirmLocalChanges(repository: Repository): Promise<string | undefined> {
+		const localHead = repository.state.HEAD;
+		if (!localHead) {
+			throw new Error('The checked out pull request branch has no HEAD commit.');
+		}
+		if (localHead.commit !== this.head?.sha) {
+			const ahead = localHead.ahead;
+			const pluralMessage = vscode.l10n.t('You have {0} unpushed commits on this pull request branch.\n\nWould you like to proceed anyway?', ahead ?? 'unknown');
+			const singularMessage = vscode.l10n.t('You have 1 unpushed commit on this pull request branch.\n\nWould you like to proceed anyway?');
+			if (ahead && (await vscode.window.showWarningMessage(
+				ahead > 1 ? pluralMessage : singularMessage,
+				{ modal: true },
+				vscode.l10n.t('Yes'),
+			)) === undefined) {
+				return vscode.l10n.t('unpushed changes');
+			}
+		}
+		if (repository.state.workingTreeChanges.length > 0 && (await vscode.window.showWarningMessage(
+			vscode.l10n.t('You have uncommitted changes on this pull request branch.\n\n Would you like to proceed anyway?'),
+			{ modal: true },
+			vscode.l10n.t('Yes'),
+		)) === undefined) {
+			return vscode.l10n.t('uncommitted changes');
+		}
+		return;
+	}
+
+	/**
+	 * Merges this pull request together with the open pull requests below it in its stack.
+	 * @param upTo The pull request at or above this one to merge the stack up to, which GitHub merges together with
+	 * every open pull request below it.
+	 */
+	async mergeStack(repository: Repository, stack: PullRequestStack, method: MergeMethod, mergeAction: 'direct_merge' | 'merge_queue',
+		upTo: number = this.number): Promise<StackMergeOutcome> {
+		const current = stack.pullRequests.find(entry => entry.number === this.number);
+		if (current?.state !== GithubItemStateEnum.Open) {
+			throw new Error(`Pull request #${this.number} is not open in this stack.`);
+		}
+		const top = stack.pullRequests.find(entry => entry.number === upTo);
+		if (!top || top.position < current.position) {
+			throw new Error(`Pull request #${upTo} is not at or above #${this.number} in this stack.`);
+		}
+		if (!isStackMergeable(stack, upTo)) {
+			throw new Error(`Pull request stack for #${this.number} is not ready to merge.`);
+		}
+		const target = upTo === this.number ? this : await this.githubRepository.getPullRequest(upTo, 'mergeStack');
+		const headSha = target?.head?.sha;
+		if (!headSha) {
+			throw new Error(`Missing head commit for pull request #${upTo}.`);
+		}
+		// Any of the pull requests that are merged could be the one that is checked out.
+		const checkedOut = stack.pullRequests
+			.filter(entry => entry.position <= top.position && entry.state === GithubItemStateEnum.Open)
+			.map(entry => entry.number === this.number ? this : entry.number === upTo ? target : this.githubRepository.getExistingPullRequestModel(entry.number))
+			.find(model => model?.isActive);
+		if (checkedOut && await checkedOut.confirmLocalChanges(repository)) {
+			return 'cancelled';
+		}
+
+		const { octokit, remote } = await this.githubRepository.ensure();
+		const route = '/repos/{owner}/{repo}/pulls/{pull_number}/merge-async';
+		const parameters = {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			pull_number: upTo,
+			headers: { 'X-GitHub-Api-Version': '2026-03-10' },
+		};
+		let response: AsyncMergeResponse;
+		try {
+			const result = await octokit.call(() => octokit.api.request(`PUT ${route}`, {
+				...parameters,
+				sha: headSha,
+				merge_action: mergeAction,
+				...(mergeAction === 'direct_merge' ? { merge_method: method } : {}),
+			}));
+			response = parseAsyncMergeResponse(result.data);
+		} catch (error) {
+			if (!isObject(error) || error.status !== 409 || !isObject(error.response)) {
+				throw error;
+			}
+			const pending = parseAsyncMergeResponse(error.response.data);
+			if (pending.status !== 'pending') {
+				throw error;
+			}
+			response = pending;
+		}
+
+		const deadline = Date.now() + STACK_MERGE_TIMEOUT_MS;
+		while (response.status === 'pending') {
+			const uuid = response.details.uuid;
+			if (Date.now() >= deadline) {
+				return 'pending';
+			}
+			await new Promise<void>(resolve => setTimeout(resolve, STACK_MERGE_POLL_INTERVAL_MS));
+			const result = await octokit.call(() => octokit.api.request(`GET ${route}/{uuid}`, {
+				...parameters,
+				uuid,
+			}));
+			response = parseAsyncMergeResponse(result.data);
+		}
+		if (response.status === 'failed') {
+			throw new Error(response.details?.message || 'GitHub could not merge this pull request stack.');
+		}
+		if (response.status !== 'merged' && response.status !== 'enqueued') {
+			throw new Error('GitHub returned an unknown stack merge result.');
+		}
+		Logger.debug(`Stack merge for #${this.number} up to #${upTo}: ${response.status}`, PullRequestModel.ID);
+		this.githubRepository.notifyStackChanged(stack.pullRequests.map(entry => entry.number));
+		return response.status;
 	}
 
 	/**
@@ -598,6 +771,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	async getViewerLatestReviewCommit(): Promise<{ sha: string } | undefined> {
 		Logger.debug(`Fetch viewers latest review commit`, IssueModel.ID);
 		const { query, remote, schema } = await this.githubRepository.ensure();
+		const currentUser = (await this.githubRepository.getAuthenticatedUser()).login;
 
 		try {
 			const { data } = await query<LatestReviewCommitResponse>({
@@ -606,6 +780,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 					owner: remote.owner,
 					name: remote.repositoryName,
 					number: this.number,
+					author: currentUser,
 				},
 			});
 
@@ -613,8 +788,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				Logger.error('Unexpected null repository while getting last review commit', PullRequestModel.ID);
 			}
 
-			return data.repository?.pullRequest.viewerLatestReview ? {
-				sha: data.repository?.pullRequest.viewerLatestReview.commit.oid,
+			const latestReview = data.repository?.pullRequest.reviews.nodes[0];
+			return latestReview ? {
+				sha: latestReview.commit.oid,
 			} : undefined;
 		}
 		catch (e) {
@@ -640,7 +816,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		});
 
 		const { comments, databaseId } = data!.deletePullRequestReview.pullRequestReview;
-		const deletedReviewComments = comments.nodes.map(comment => parseGraphQLComment(comment, false, this.githubRepository));
+		const deletedReviewComments = comments.nodes.map(comment => parseGraphQLComment(comment, false, false, this.githubRepository));
 
 		// Update local state: remove all draft comments (and their threads if emptied) that belonged to the deleted review
 		const deletedCommentIds = new Set(deletedReviewComments.map(c => c.id));
@@ -742,7 +918,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 					pullRequestId: this.graphNodeId,
 					pullRequestReviewId: pendingReviewId,
 					startLine: startLine === endLine ? undefined : startLine,
-					line: (endLine === undefined) ? 0 : endLine,
+					line: endLine,
 					side,
 					subjectType: (startLine === undefined || endLine === undefined) ? SubjectType.FILE : SubjectType.LINE
 				}
@@ -815,7 +991,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 
 		const { comment } = data.addPullRequestReviewComment;
-		const newComment = parseGraphQLComment(comment, false, this.githubRepository);
+		const newComment = parseGraphQLComment(comment, false, false, this.githubRepository);
 
 		if (isSingleComment) {
 			newComment.isDraft = false;
@@ -856,13 +1032,13 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	/**
 	 * Get the timeline events of a pull request, including comments, reviews, commits, merges, deletes, and assigns.
 	 */
-	async getTimelineEvents(): Promise<TimelineEvent[]> {
+	async getTimelineEvents(): Promise<TimelineEvent[] | undefined> {
 		const getTimelineEvents = async () => {
 			Logger.debug(`Fetch timeline events of PR #${this.number} - enter`, PullRequestModel.ID);
 			const { query, remote, schema } = await this.githubRepository.ensure();
 			try {
 				const { data } = await query<TimelineEventsResponse>({
-					query: schema.TimelineEvents,
+					query: this.credentialStore.isAuthenticatedWithAdditionalScopes(this.githubRepository.remote.authProviderId) ? schema.TimelineEventsAdditionalScopes : schema.TimelineEvents,
 					variables: {
 						owner: remote.owner,
 						name: remote.repositoryName,
@@ -900,6 +1076,32 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		return events;
 	}
 
+	async getActivityTimelineEvents(): Promise<TimelineEvent[]> {
+		Logger.debug(`Fetch timeline events of PR #${this.number} - enter`, PullRequestModel.ID);
+		const { query, remote, schema } = await this.githubRepository.ensure();
+		try {
+			const { data } = await query<TimelineEventsResponse>({
+				query: schema.PullRequestActivityTimelineEvents,
+				variables: {
+					owner: remote.owner,
+					name: remote.repositoryName,
+					number: this.number,
+				},
+			});
+
+			if (data.repository === null) {
+				Logger.error('Unexpected null repository when fetching timeline', PullRequestModel.ID);
+			}
+
+			// Await so that a parsing failure is caught here instead of failing the caller's whole batch.
+			return await parseCombinedTimelineEvents(data.repository?.pullRequest.timelineItems.nodes ?? [], [], this.githubRepository);
+		} catch (e) {
+			Logger.error(`Failed to get pull request timeline events: ${e}`, PullRequestModel.ID);
+			console.log(e);
+			return [];
+		}
+	}
+
 	private addReviewTimelineEventComments(events: TimelineEvent[], reviewThreads: IReviewThread[]): void {
 		interface CommentNode extends IComment {
 			childComments?: CommentNode[];
@@ -909,7 +1111,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const reviewComments = reviewThreads.reduce((previous, current) => (previous as IComment[]).concat(current.comments), []);
 
 		const reviewEventsById = reviewEvents.reduce((index, evt) => {
-			index[evt.id] = evt;
+			if (evt.id !== null) {
+				index[evt.id] = evt;
+			}
 			evt.comments = [];
 			return index;
 		}, {} as { [key: number]: ReviewEvent });
@@ -944,13 +1148,20 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				return;
 			}
 			const prReviewThreadEvent = reviewEventsById[thread.prReviewDatabaseId];
-			prReviewThreadEvent.reviewThread = {
+			const resolveInfo: ReviewResolveInfo = {
 				threadId: thread.id,
 				canResolve: thread.viewerCanResolve,
 				canUnresolve: thread.viewerCanUnresolve,
 				isResolved: thread.isResolved
 			};
-
+			// A single review can have comments on multiple threads. Track each
+			// thread's resolve info by its id so the webview can resolve the
+			// correct thread when the user clicks resolve/unresolve on any of
+			// the comment groups within the review.
+			if (!prReviewThreadEvent.reviewThreads) {
+				prReviewThreadEvent.reviewThreads = {};
+			}
+			prReviewThreadEvent.reviewThreads[thread.id] = resolveInfo;
 		});
 
 		const pendingReview = reviewEvents.filter(r => r.state?.toLowerCase() === 'pending')[0];
@@ -992,6 +1203,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const newComment = parseGraphQLComment(
 			data.updatePullRequestReviewComment.pullRequestReviewComment,
 			!!comment.isResolved,
+			!!comment.isOutdated,
 			this.githubRepository
 		);
 		if (threadWithComment) {
@@ -1168,11 +1380,55 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	}
 
 	async updateBranch(model: ConflictResolutionModel): Promise<boolean> {
-		if (this.item.mergeable === PullRequestMergeability.Conflict && (!model.resolvedConflicts || model.resolvedConflicts.size === 0)) {
+		if (!model.resolvedConflicts || model.resolvedConflicts.size === 0) {
 			throw new Error('Pull Request has conflicts but no resolutions were provided.');
 		}
-
 		Logger.debug(`Updating branch ${model.prHeadBranchName} to ${model.prBaseBranchName} - enter`, GitHubRepository.ID);
+		// For Conflict state, use the REST API approach with conflict resolution.
+		// For Unknown or NotMergeable states, the REST API approach will also be used as a fallback,
+		// though these states may fail for other reasons (e.g., blocked by branch protection).
+		return this.updateBranchWithConflictResolution(model);
+	}
+
+	/**
+	 * Update the branch using the GitHub GraphQL API's UpdatePullRequestBranch mutation.
+	 * This is used when there are no conflicts between the head and base branches.
+	 */
+	public async updateBranchWithGraphQL(): Promise<boolean> {
+		Logger.debug(`Updating branch using GraphQL UpdatePullRequestBranch mutation - enter`, GitHubRepository.ID);
+
+		if (!this.head?.sha) {
+			Logger.error(`Cannot update branch: head SHA is not available`, GitHubRepository.ID);
+			return false;
+		}
+
+		try {
+			const { mutate, schema } = await this.githubRepository.ensure();
+
+			await mutate<UpdatePullRequestBranchResponse>({
+				mutation: schema.UpdatePullRequestBranch,
+				variables: {
+					input: {
+						pullRequestId: this.graphNodeId,
+						expectedHeadOid: this.head.sha
+					}
+				}
+			});
+
+			Logger.debug(`Updating branch using GraphQL UpdatePullRequestBranch mutation - done`, GitHubRepository.ID);
+			return true;
+		} catch (e) {
+			Logger.error(`Updating branch using GraphQL UpdatePullRequestBranch mutation failed: ${e}`, GitHubRepository.ID);
+			return false;
+		}
+	}
+
+	/**
+	 * Update the branch with conflict resolution using the REST API.
+	 * This is used when there are conflicts between the head and base branches.
+	 */
+	private async updateBranchWithConflictResolution(model: ConflictResolutionModel): Promise<boolean> {
+		Logger.debug(`Updating branch ${model.prHeadBranchName} with conflict resolution - enter`, GitHubRepository.ID);
 		try {
 			const { octokit } = await this.githubRepository.ensure();
 
@@ -1192,11 +1448,51 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 			await octokit.call(octokit.api.git.updateRef, { owner: model.prHeadOwner, repo: model.repositoryName, ref: `heads/${model.prHeadBranchName}`, sha: newCommitSha });
 
 		} catch (e) {
-			Logger.error(`Updating branch ${model.prHeadBranchName} to ${model.prBaseBranchName} failed: ${e}`, GitHubRepository.ID);
+			Logger.error(`Updating branch ${model.prHeadBranchName} with conflict resolution failed: ${e}`, GitHubRepository.ID);
 			return false;
 		}
-		Logger.debug(`Updating branch ${model.prHeadBranchName} to ${model.prBaseBranchName} - done`, GitHubRepository.ID);
+		Logger.debug(`Updating branch ${model.prHeadBranchName} with conflict resolution - done`, GitHubRepository.ID);
 		return true;
+	}
+
+	/**
+	 * Update the base branch of the pull request.
+	 * @param newBaseBranch The new base branch name
+	 */
+	async updateBaseBranch(newBaseBranch: string): Promise<void> {
+		Logger.debug(`Updating base branch to ${newBaseBranch} - enter`, PullRequestModel.ID);
+		try {
+			const { mutate, schema } = await this.githubRepository.ensure();
+
+			const { data } = await mutate<UpdateIssueResponse>({
+				mutation: schema.UpdatePullRequest,
+				variables: {
+					input: {
+						pullRequestId: this.graphNodeId,
+						baseRefName: newBaseBranch,
+					},
+				},
+			});
+
+			if (data?.updateIssue?.issue) {
+				// Update the local base branch reference by creating a new GitHubRef instance
+				const cloneUrl = this.base.repositoryCloneUrl.toString() || '';
+				this.base = new GitHubRef(
+					newBaseBranch,
+					`${this.base.owner}:${newBaseBranch}`,
+					this.base.sha,
+					cloneUrl,
+					this.base.owner,
+					this.base.name,
+					this.base.isInOrganization
+				);
+				this._onDidChange.fire({ base: true });
+			}
+			Logger.debug(`Updating base branch to ${newBaseBranch} - done`, PullRequestModel.ID);
+		} catch (e) {
+			Logger.error(`Updating base branch to ${newBaseBranch} failed: ${e}`, PullRequestModel.ID);
+			throw e;
+		}
 	}
 
 	/**
@@ -1247,21 +1543,26 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 			input.botIds = reviewers.filter(r => r.accountType === AccountType.Bot).map(r => r.id);
 		}
 
-		const { data } = await mutate<GetReviewRequestsResponse>({
+		const { data } = await mutate<AddReviewsResponse>({
 			mutation: schema.AddReviewers,
 			variables: {
 				input
 			},
 		});
 
-		if (!data?.repository) {
+		if (!data?.requestReviews) {
 			Logger.error('Unexpected null repository while getting review requests', PullRequestModel.ID);
 			return;
 		}
 
-		const newReviewers: (IAccount | ITeam)[] = parseGraphQLReviewers(data, this.githubRepository);
-		if (this.reviewers?.length !== newReviewers.length || (this.reviewers.some(r => !newReviewers.some(rr => rr.id === r.id)))) {
-			this.reviewers = newReviewers;
+		const newReviewers: (IAccount | ITeam)[] = [...reviewers, ...teamReviewers].filter(r => !this.reviewers?.some(rr => rr.id === r.id));
+		if (this.reviewers?.length !== newReviewers.length) {
+			if (!this.reviewers) {
+				this.reviewers = newReviewers;
+			} else {
+				this.reviewers.push(...newReviewers);
+			}
+			this.reviewers = [...this.reviewers, ...newReviewers];
 			this._onDidChange.fire({ reviewers: true });
 		}
 	}
@@ -1319,12 +1620,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	}
 
 	async initializeReviewThreadCacheAndReviewComments(): Promise<void> {
-		const { remote } = await this.githubRepository.ensure();
-		const raw = await this.getRawReviewComments();
+		const threads = await this.initializeReviewThreadCache();
 
-		this.setReviewThreadCacheFromRaw(raw);
-
-		this.comments = raw.map(node => node.comments.nodes.map(comment => parseGraphQLComment(comment, node.isResolved, this.githubRepository), remote))
+		this.comments = threads.map(node => node.comments)
 			.reduce((prev, curr) => prev.concat(curr), [])
 			.sort((a: IComment, b: IComment) => {
 				return a.createdAt > b.createdAt ? 1 : -1;
@@ -1344,25 +1642,45 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 		const { remote, query, schema } = await this.githubRepository.ensure();
 		let after: string | null = null;
-		let hasNextPage = false;
+		let pageSize = 20;
 		const reviewThreads: ReviewThread[] = [];
 		try {
-			do {
-				const { data } = await query<PullRequestCommentsResponse>({
-					query: schema.PullRequestComments,
-					variables: {
-						owner: remote.owner,
-						name: remote.repositoryName,
-						number: this.number,
-						after
-					},
-				}, false, { query: schema.LegacyPullRequestComments });
+			while (reviewThreads.length < 1000) {
+				const variables = {
+					owner: remote.owner,
+					name: remote.repositoryName,
+					number: this.number,
+					first: pageSize,
+					after,
+				};
+				let data: PullRequestCommentsResponse | null;
+				try {
+					({ data } = await query<PullRequestCommentsResponse>({
+						query: schema.PullRequestComments,
+						variables,
+					}, false, { query: schema.LegacyPullRequestComments, variables }));
+				} catch (e) {
+					if (getErrorCode(e) !== '502' || pageSize === 1) {
+						throw e;
+					}
+					// Large review-thread queries can fail with HTTP 502.
+					// Retry the same cursor with 5, then 1 thread, and keep that size.
+					pageSize = Math.max(1, Math.floor(pageSize / 4));
+					Logger.warn(`Retrying review comments for PR #${this.number} with ${pageSize} threads per page after HTTP 502.`, PullRequestModel.ID);
+					continue;
+				}
 
-				reviewThreads.push(...data.repository.pullRequest.reviewThreads.nodes);
+				if (!data?.repository) {
+					throw new Error('Review comments response did not include a repository.');
+				}
+				const page = data.repository.pullRequest.reviewThreads;
+				reviewThreads.push(...page.nodes);
 
-				hasNextPage = data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage;
-				after = data.repository.pullRequest.reviewThreads.pageInfo.endCursor;
-			} while (hasNextPage && reviewThreads.length < 1000);
+				if (!page.pageInfo.hasNextPage) {
+					break;
+				}
+				after = page.pageInfo.endCursor;
+			}
 			Logger.debug(`Fetching review comments for PR #${this.number} - exit`, PullRequestModel.ID);
 
 			return reviewThreads;
@@ -1449,11 +1767,99 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		return this.githubRepository.getStatusChecks(this.number);
 	}
 
+	async getStack(): Promise<PullRequestStack | undefined> {
+		const start = performance.now();
+		const { query, remote, schema } = await this.githubRepository.ensure();
+		let stack: PullRequestStack | undefined;
+		let after: string | null = null;
+		const comparisons = new Map<number, StackBranchComparison>();
+
+		while (true) {
+			let data: PullRequestStackResponse;
+			try {
+				({ data } = await query<PullRequestStackResponse>({
+					query: schema.PullRequestStack,
+					variables: { owner: remote.owner, name: remote.repositoryName, number: this.number, after },
+				}, false, undefined, false));
+			} catch (error) {
+				if (!stack && isStacksUnsupportedError(error)) {
+					Logger.debug('Pull request stacks are not supported by this GitHub server.', PullRequestModel.ID);
+					return;
+				}
+				throw error;
+			}
+			const pullRequest = data?.repository?.pullRequest;
+			if (!pullRequest) {
+				throw new Error(`Unable to load stack for pull request #${this.number}.`);
+			}
+			if (!pullRequest.stack) {
+				if (stack) {
+					throw new Error(`Stack changed while loading pull request #${this.number}.`);
+				}
+				return;
+			}
+			if (!pullRequest.stackEntry) {
+				throw new Error(`Missing stack position for pull request #${this.number}.`);
+			}
+
+			stack ??= {
+				position: pullRequest.stackEntry.position,
+				size: pullRequest.stack.size,
+				base: pullRequest.stack.baseRefName,
+				needsUpdate: false,
+				pullRequests: [],
+			};
+			stack.pullRequests.push(...pullRequest.stack.entries.nodes.map(entry => {
+				const pr = entry.pullRequest;
+				if (pr.state === GithubItemStateEnum.Open) {
+					if (!pr.headRepository || !pr.baseRefName || !pr.headRefName) {
+						throw new Error(`Missing branch information for pull request #${pr.number} in this stack.`);
+					}
+					comparisons.set(pr.number, {
+						// A pull request's base branch is always in its own repository.
+						base: pr.baseRefName,
+						head: `${pr.headRepository.owner.login}:${pr.headRefName}`,
+					});
+				}
+				return {
+					...parseStackEntry(entry),
+					isQueued: !!pr.mergeQueueEntry,
+					mergeable: parseMergeability(pr.mergeable, pr.mergeStateStatus),
+				};
+			}));
+
+			const pageInfo = pullRequest.stack.entries.pageInfo;
+			if (!pageInfo.hasNextPage) {
+				stack.pullRequests.sort((a, b) => a.position - b.position);
+				const loaded = performance.now();
+				const { needsUpdate, mergeQueueMethod } = await checkStackBranches(this.githubRepository, stack.pullRequests, comparisons, true, stack.base);
+				stack.needsUpdate = needsUpdate;
+				stack.mergeQueueMethod = mergeQueueMethod;
+				Logger.debug(`Loaded the stack of #${this.number} in ${Math.round(performance.now() - start)}ms (stack: ${Math.round(loaded - start)}ms, branches: ${Math.round(performance.now() - loaded)}ms)`, PullRequestModel.ID);
+				return stack;
+			}
+			if (!pageInfo.endCursor || pageInfo.endCursor === after) {
+				throw new Error(`Missing next page of stack for pull request #${this.number}.`);
+			}
+			after = pageInfo.endCursor;
+		}
+	}
+
 	static async openChanges(folderManager: FolderRepositoryManager, pullRequestModel: PullRequestModel, openToTheSide?: boolean): Promise<void> {
 		const changeModels = await PullRequestModel.getChangeModels(folderManager, pullRequestModel);
 		const args: [vscode.Uri, vscode.Uri | undefined, vscode.Uri | undefined][] = [];
-		for (const changeModel of changeModels) {
-			args.push([changeModel.filePath, changeModel.parentFilePath, changeModel.filePath]);
+		if (!this.canResolvePRUris(folderManager, pullRequestModel)) {
+			const headCommit = this.prepareGitHubCommitDiff(pullRequestModel);
+			for (const changeModel of changeModels) {
+				// Submodule `pr:` URIs carry their content, so they don't need a repository.
+				args.push(changeModel.submoduleChange
+					? [changeModel.filePath, changeModel.parentFilePath, changeModel.filePath]
+					: this.toGitHubCommitMultiDiffEntry(pullRequestModel.githubRepository, changeModel.change, changeModel.change.baseCommit, headCommit));
+			}
+		} else {
+			for (const changeModel of changeModels) {
+				args.push([changeModel.filePath, changeModel.parentFilePath, changeModel.filePath]);
+			}
 		}
 
 		/* __GDPR__
@@ -1470,6 +1876,150 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 
 		return vscode.commands.executeCommand('vscode.changes', vscode.l10n.t('Changes in Pull Request #{0}', pullRequestModel.number), args);
+	}
+
+	static async openReadonlyChanges(folderManager: FolderRepositoryManager, pullRequestModel: PullRequestModel, title: string): Promise<void> {
+		const headCommit = pullRequestModel.head?.sha;
+		if (!headCommit) {
+			throw new Error(`Pull request #${pullRequestModel.number} has no head commit.`);
+		}
+
+		let startCommit = pullRequestModel.item.merged
+			? pullRequestModel.base.sha
+			: await this.getLocalMergeBase(folderManager.repository, pullRequestModel.base.sha, headCommit);
+		let localChanges: Change[] | undefined;
+		if (startCommit && await this.commitsExistLocally(folderManager.repository, startCommit, headCommit)) {
+			localChanges = await folderManager.repository.diffBetween(startCommit, headCommit);
+		}
+
+		let remoteChanges: (InMemFileChange | SlimFileChange)[] | undefined;
+		if (!localChanges) {
+			const allChanges = await pullRequestModel.getAllFileChangesInfo();
+			remoteChanges = allChanges.changes;
+			startCommit = allChanges.mergeBase;
+			if (await this.commitsExistLocally(folderManager.repository, startCommit, headCommit)) {
+				localChanges = await folderManager.repository.diffBetween(startCommit, headCommit);
+			}
+		}
+
+		if (!startCommit) {
+			throw new Error(`Pull request #${pullRequestModel.number} has no base commit.`);
+		}
+
+		let args: [vscode.Uri, vscode.Uri | undefined, vscode.Uri | undefined][];
+		if (localChanges) {
+			args = localChanges.map(change => this.localChangeToMultiDiffEntry(change, startCommit, headCommit));
+		} else {
+			if (!remoteChanges) {
+				throw new Error(`Pull request #${pullRequestModel.number} has no file changes.`);
+			}
+			args = remoteChanges.map(change => this.toGitHubCommitMultiDiffEntry(pullRequestModel.githubRepository, change, startCommit, headCommit));
+		}
+
+		/* __GDPR__
+			"pr.viewChanges" : {
+				"source" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" }
+			}
+		*/
+		folderManager.telemetry.sendTelemetryEvent('pr.viewChanges', { source: localChanges ? 'git' : 'github' });
+		return vscode.commands.executeCommand('vscode.changes', title, args);
+	}
+
+	private static async getLocalMergeBase(repository: Repository, baseCommit: string, headCommit: string): Promise<string | undefined> {
+		if (!await this.commitsExistLocally(repository, baseCommit, headCommit)) {
+			return;
+		}
+		try {
+			return await repository.getMergeBase(baseCommit, headCommit);
+		} catch (error) {
+			Logger.debug(`Using GitHub to determine the pull request merge base: ${formatError(error)}`, PullRequestModel.ID);
+			return;
+		}
+	}
+
+	private static async commitsExistLocally(repository: Repository, startCommit: string, endCommit: string): Promise<boolean> {
+		try {
+			await Promise.all([repository.getCommit(startCommit), repository.getCommit(endCommit)]);
+			return true;
+		} catch (error) {
+			Logger.debug(`Using GitHub content because the pull request commit range is not available locally: ${formatError(error)}`, PullRequestModel.ID);
+			return false;
+		}
+	}
+
+	/**
+	 * `pr:` documents are resolved through the workspace repository that has the pull request's remote.
+	 * A pull request resolved through another manager, such as an overview that started before the
+	 * repository was open, can have a remote that the workspace repository doesn't know.
+	 */
+	private static canResolvePRUris(folderManager: FolderRepositoryManager, pullRequestModel: PullRequestModel): boolean {
+		return !(folderManager.repository instanceof RemoteOnlyRepository)
+			&& !!folderManager.findRepo(repo => repo.equals(pullRequestModel.githubRepository));
+	}
+
+	/**
+	 * Prepares to read the pull request's files from GitHub when `pr:` documents can't be resolved.
+	 * @returns The pull request head commit.
+	 */
+	private static prepareGitHubCommitDiff(pullRequestModel: PullRequestModel): string {
+		const headCommit = pullRequestModel.head?.sha;
+		if (!headCommit) {
+			throw new Error(`Pull request #${pullRequestModel.number} has no head commit.`);
+		}
+		const fileSystemProvider = getGitHubCommitFileSystemProvider();
+		if (!fileSystemProvider) {
+			throw new Error('GitHub commit file system provider is not initialized.');
+		}
+		fileSystemProvider.registerGitHubRepository(pullRequestModel.githubRepository);
+		return headCommit;
+	}
+
+	private static toGitHubCommitUris(githubRepository: GitHubRepository, change: InMemFileChange | SlimFileChange, baseCommit: string, headCommit: string): { leftUri: vscode.Uri, rightUri: vscode.Uri } {
+		const { owner, repositoryName: repo } = githubRepository.remote;
+		const rightUri = toGitHubCommitUri(change.fileName, { commit: headCommit, owner, repo });
+		const parentFileName = change.status === GitChangeType.RENAME ? change.previousFileName ?? change.fileName : change.fileName;
+		const leftUri = toGitHubCommitUri(parentFileName, { commit: baseCommit, owner, repo });
+		return { leftUri, rightUri };
+	}
+
+	private static toGitHubCommitMultiDiffEntry(githubRepository: GitHubRepository, change: InMemFileChange | SlimFileChange, baseCommit: string, headCommit: string): [vscode.Uri, vscode.Uri | undefined, vscode.Uri | undefined] {
+		const { leftUri, rightUri } = this.toGitHubCommitUris(githubRepository, change, baseCommit, headCommit);
+		if (change.status === GitChangeType.ADD) {
+			return [rightUri, undefined, rightUri];
+		} else if (change.status === GitChangeType.DELETE) {
+			return [rightUri, leftUri, undefined];
+		}
+		return [rightUri, leftUri, rightUri];
+	}
+
+	private static localChangeToMultiDiffEntry(change: Change, startCommit: string, endCommit: string): [vscode.Uri, vscode.Uri | undefined, vscode.Uri | undefined] {
+		const rightFileUri = change.renameUri ?? change.uri;
+		const leftFileUri = change.originalUri;
+		const rightUri = this.toGitCommitUri(rightFileUri, endCommit);
+		const leftUri = this.toGitCommitUri(leftFileUri, startCommit);
+
+		switch (change.status) {
+			case Status.INDEX_ADDED:
+			case Status.ADDED_BY_US:
+			case Status.ADDED_BY_THEM:
+			case Status.UNTRACKED:
+			case Status.INTENT_TO_ADD:
+				return [rightUri, undefined, rightUri];
+			case Status.INDEX_DELETED:
+			case Status.DELETED:
+			case Status.DELETED_BY_US:
+			case Status.DELETED_BY_THEM:
+				return [rightUri, leftUri, undefined];
+			default:
+				return [rightUri, leftUri, rightUri];
+		}
+	}
+
+	private static toGitCommitUri(fileUri: vscode.Uri, commit: string): vscode.Uri {
+		return fileUri.with({
+			scheme: Schemes.Git,
+			query: JSON.stringify({ path: fileUri.fsPath, ref: commit }),
+		});
 	}
 
 	static async openCommitChanges(extensionUri: vscode.Uri, githubRepository: GitHubRepository, commitSha: string) {
@@ -1521,7 +2071,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		pullRequestModel: PullRequestModel,
 		comment: IComment,
 	): Promise<void> {
-		const contentChanges = await pullRequestModel.getFileChangesInfo();
+		const contentChanges = await pullRequestModel.getFileChangesInfo(folderManager.repository);
 		const change = contentChanges.find(
 			fileChange => fileChange.fileName === comment.path || fileChange.previousFileName === comment.path,
 		);
@@ -1538,7 +2088,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		folderManager: FolderRepositoryManager,
 		pullRequestModel: PullRequestModel,
 	) {
-		const contentChanges = await pullRequestModel.getFileChangesInfo();
+		const contentChanges = await pullRequestModel.getFileChangesInfo(folderManager.repository);
 		if (!contentChanges.length) {
 			return;
 		}
@@ -1555,7 +2105,13 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		line?: number
 	): Promise<void> {
 		let headUri, baseUri: vscode.Uri;
-		if (!pullRequestModel.equals(folderManager.activePullRequest)) {
+		const isSubmoduleChange = change instanceof InMemFileChange && !!change.submoduleChange;
+		const isActivePullRequest = !isSubmoduleChange && pullRequestModel.equals(folderManager.activePullRequest);
+		if (!isSubmoduleChange && !isActivePullRequest && !this.canResolvePRUris(folderManager, pullRequestModel)) {
+			// Added and deleted files are read as empty on the side where they don't exist.
+			const headCommit = this.prepareGitHubCommitDiff(pullRequestModel);
+			({ leftUri: baseUri, rightUri: headUri } = this.toGitHubCommitUris(pullRequestModel.githubRepository, change, change.baseCommit, headCommit));
+		} else if (!isActivePullRequest) {
 			const headCommit = pullRequestModel.head!.sha;
 			const parentFileName = change.status === GitChangeType.RENAME ? change.previousFileName! : change.fileName;
 			headUri = toPRUri(
@@ -1566,7 +2122,8 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				change.fileName,
 				false,
 				change.status,
-				change.previousFileName
+				change.previousFileName,
+				change instanceof InMemFileChange ? change.submoduleChange?.head : undefined,
 			);
 			baseUri = toPRUri(
 				vscode.Uri.file(resolvePath(folderManager.repository.rootUri, parentFileName)),
@@ -1576,7 +2133,8 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				change.fileName,
 				true,
 				change.status,
-				change.previousFileName
+				change.previousFileName,
+				change instanceof InMemFileChange ? change.submoduleChange?.base : undefined,
 			);
 		} else {
 			const uri = vscode.Uri.file(path.resolve(folderManager.repository.rootUri.fsPath, change.fileName));
@@ -1621,19 +2179,39 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	}
 
 	private _rawFileChangesCache: IRawFileChange[] | undefined;
+	private _changesSinceReviewWarning: string | undefined;
 	get rawFileChanges(): IRawFileChange[] | undefined {
 		return this._rawFileChangesCache;
 	}
 
-	async getFileChangesInfo() {
+	async getFileChangesInfo(repository?: Repository) {
 		this._fileChanges.clear();
-		const data = await this.getRawFileChangesInfo();
+		const data = await this.getRawFileChangesInfo(repository);
 		const mergebase = this.mergeBase || this.base.sha;
 		const parsed = await parseDiff(data, mergebase);
 		parsed.forEach(fileChange => {
 			this._fileChanges.set(fileChange.fileName, fileChange);
 		});
 		return parsed;
+	}
+
+	async getAllFileChangesInfo(): Promise<{ changes: (InMemFileChange | SlimFileChange)[], mergeBase: string }> {
+		const githubRepository = this.githubRepository;
+		const { octokit, remote } = await githubRepository.ensure();
+		if (this.item.merged) {
+			const files = await restPaginate<typeof octokit.api.pulls.listFiles, IRawFileChange>(octokit.api.pulls.listFiles, {
+				repo: remote.repositoryName,
+				owner: remote.owner,
+				pull_number: this.number,
+			});
+			return { changes: await parseDiff(files, this.base.sha), mergeBase: this.base.sha };
+		}
+
+		if (!this.head) {
+			throw new Error(`Pull request #${this.number} has no head commit.`);
+		}
+		const { files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head, this.base.sha, this.number, PullRequestModel.ID);
+		return { changes: await parseDiff(files, mergeBaseSha), mergeBase: mergeBaseSha };
 	}
 
 	async getPatch(): Promise<string> {
@@ -1658,7 +2236,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 	public static async getChangeModels(folderManager: FolderRepositoryManager, pullRequestModel: PullRequestModel): Promise<(RemoteFileChangeModel | InMemFileChangeModel)[]> {
 		const isCurrentPR = folderManager.activePullRequest?.number === pullRequestModel.number;
-		const changes = pullRequestModel.fileChanges.size > 0 ? pullRequestModel.fileChanges.values() : await pullRequestModel.getFileChangesInfo();
+		const changes = pullRequestModel.fileChanges.size > 0 ? pullRequestModel.fileChanges.values() : await pullRequestModel.getFileChangesInfo(folderManager.repository);
 		const changeModels: (RemoteFileChangeModel | InMemFileChangeModel)[] = [];
 		for (const change of changes) {
 			let changeModel;
@@ -1674,8 +2252,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 	/**
 	 * List the changed files in a pull request.
+	 * @param repository The local repository, used to check the changes since the last review exactly and with fewer API calls.
 	 */
-	public async getRawFileChangesInfo(): Promise<IRawFileChange[]> {
+	public async getRawFileChangesInfo(repository?: Repository): Promise<IRawFileChange[]> {
 		Logger.debug(`Fetch file changes, base, head and merge base of PR #${this.number} - enter`, PullRequestModel.ID);
 
 		const githubRepository = this.githubRepository;
@@ -1697,7 +2276,8 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const oldHasChangesSinceReview = this.hasChangesSinceLastReview;
 		this.hasChangesSinceLastReview = latestReview !== undefined && this.head?.sha !== latestReview.sha;
 
-		if (this._showChangesSinceReview && this.hasChangesSinceLastReview && latestReview != undefined) {
+		const isComparingWithReview = this._showChangesSinceReview && this.hasChangesSinceLastReview && latestReview !== undefined;
+		if (isComparingWithReview) {
 			compareWithBaseRef = latestReview.sha;
 		}
 
@@ -1716,7 +2296,24 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 
 		Logger.debug(`Comparing commits for ${remote.owner}/${remote.repositoryName} with base ${this.base.repositoryCloneUrl.owner}:${compareWithBaseRef} and head ${this.head!.repositoryCloneUrl.owner}:${this.head!.sha}`, PullRequestModel.ID);
-		const { files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, compareWithBaseRef, this.number, PullRequestModel.ID);
+		let { files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, compareWithBaseRef, this.number, PullRequestModel.ID);
+		if (isComparingWithReview) {
+			const changesSinceReview = await getChangesSinceReview(files, mergeBaseSha, {
+				remote,
+				octokit,
+				base: this.base,
+				head: this.head!,
+				reviewedSha: compareWithBaseRef,
+				prNumber: this.number,
+				repository,
+			});
+			if (changesSinceReview.kind === 'available') {
+				files = changesSinceReview.files;
+			} else {
+				this.warnChangesSinceReviewUnavailable(changesSinceReview, compareWithBaseRef);
+				({ files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, this.base.sha, this.number, PullRequestModel.ID));
+			}
+		}
 		this.mergeBase = mergeBaseSha;
 
 		if (oldHasChangesSinceReview !== undefined && oldHasChangesSinceReview !== this.hasChangesSinceLastReview && this.hasChangesSinceLastReview && this._showChangesSinceReview) {
@@ -1726,6 +2323,17 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		Logger.debug(`Fetch file changes and merge base of PR #${this.number} - done, total files ${files.length} `, PullRequestModel.ID,);
 		this._rawFileChangesCache = files;
 		return files;
+	}
+
+	private warnChangesSinceReviewUnavailable(changesSinceReview: UnavailableChangesSinceReview, reviewedSha: string) {
+		const warning = `${reviewedSha}:${this.head?.sha}:${changesSinceReview.reason}`;
+		if (this._changesSinceReviewWarning === warning) {
+			return;
+		}
+		this._changesSinceReviewWarning = warning;
+		const message = getChangesSinceReviewUnavailableMessage(changesSinceReview, this.number);
+		Logger.warn(message, PullRequestModel.ID);
+		vscode.window.showWarningMessage(message);
 	}
 
 	get autoMerge(): boolean {
@@ -1755,7 +2363,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	/**
 	 * Get the current mergeability of the pull request.
 	 */
-	async getMergeability(): Promise<{ mergeability: PullRequestMergeability, conflicts?: string[] }> {
+	async getMergeability(): Promise<PullRequestMergeabilityResult> {
 		try {
 			Logger.debug(`Fetch pull request mergeability ${this.number} - enter`, PullRequestModel.ID);
 			const { query, remote, schema } = await this.githubRepository.ensure();
@@ -1787,10 +2395,24 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 			Logger.debug(`Fetch pull request mergeability ${this.number} - done`, PullRequestModel.ID);
 			const mergeability = parseMergeability(data.repository?.pullRequest.mergeable, data.repository?.pullRequest.mergeStateStatus);
+			const previousMergeability = this.item.mergeable;
 			this.item.mergeable = mergeability;
+			const viewerCanUpdate = data.repository?.pullRequest.viewerCanUpdate;
+			if (viewerCanUpdate !== undefined) {
+				this.item.viewerCanUpdate = viewerCanUpdate;
+			}
+			// Whether auto-merge can be enabled changes with the merge state, so it is refreshed with it.
+			const viewerCanEnableAutoMerge = data.repository?.pullRequest.viewerCanEnableAutoMerge;
+			const viewerCanDisableAutoMerge = data.repository?.pullRequest.viewerCanDisableAutoMerge;
+			if (viewerCanEnableAutoMerge !== undefined || viewerCanDisableAutoMerge !== undefined) {
+				this.item.allowAutoMerge = !!viewerCanEnableAutoMerge || !!viewerCanDisableAutoMerge;
+			}
 			this.conflicts = data.repository?.pullRequest.mergeRequirements?.conditions.find(condition => condition.__typename === 'PullRequestMergeConflictStateCondition')?.conflicts;
 			this.update(this.item);
-			return { mergeability, conflicts: this.conflicts };
+			if (previousMergeability !== mergeability) {
+				this._onDidChange.fire({ mergeability: true });
+			}
+			return { mergeability, conflicts: this.conflicts, allowAutoMerge: this.allowAutoMerge };
 		} catch (e) {
 			Logger.error(`Unable to fetch PR Mergeability: ${e}`, PullRequestModel.ID);
 			return { mergeability: PullRequestMergeability.Unknown };
@@ -1804,7 +2426,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		try {
 			const { mutate, schema } = await this.githubRepository.ensure();
 
-			const { data } = await mutate<MarkPullRequestReadyForReviewResponse>({
+			const { data, errors } = await mutate<MarkPullRequestReadyForReviewResponse>({
 				mutation: schema.ReadyForReview,
 				variables: {
 					input: {
@@ -1813,16 +2435,22 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				},
 			});
 
+			const pullRequest = data?.markPullRequestReadyForReview?.pullRequest;
+			if (!pullRequest) {
+				throw new Error(errors?.map(error => error.message).join(', ') || vscode.l10n.t('GitHub did not return the updated pull request. Please try again.'));
+			}
+
 			/* __GDPR__
 				"pr.readyForReview.success" : {}
 			*/
 			this._telemetry.sendTelemetryEvent('pr.readyForReview.success');
 
 			const result: ReadyForReview = {
-				isDraft: data!.markPullRequestReadyForReview.pullRequest.isDraft,
-				mergeable: parseMergeability(data!.markPullRequestReadyForReview.pullRequest.mergeable, data!.markPullRequestReadyForReview.pullRequest.mergeStateStatus),
-				allowAutoMerge: data!.markPullRequestReadyForReview.pullRequest.viewerCanEnableAutoMerge || data!.markPullRequestReadyForReview.pullRequest.viewerCanDisableAutoMerge
+				isDraft: pullRequest.isDraft,
+				mergeable: parseMergeability(pullRequest.mergeable, pullRequest.mergeStateStatus),
+				allowAutoMerge: pullRequest.viewerCanEnableAutoMerge || pullRequest.viewerCanDisableAutoMerge
 			};
+			this.isDraft = result.isDraft;
 			this.item.isDraft = result.isDraft;
 			this.item.mergeable = result.mergeable;
 			this.item.allowAutoMerge = result.allowAutoMerge;
@@ -1833,6 +2461,50 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				"pr.readyForReview.failure" : {}
 			*/
 			this._telemetry.sendTelemetryErrorEvent('pr.readyForReview.failure');
+			throw e;
+		}
+	}
+
+	/**
+	 * Convert a pull request to draft.
+	 */
+	async convertToDraft(): Promise<ConvertToDraft> {
+		try {
+			const { mutate, schema } = await this.githubRepository.ensure();
+
+			const { data, errors } = await mutate<ConvertPullRequestToDraftResponse>({
+				mutation: schema.ConvertToDraft,
+				variables: {
+					input: {
+						pullRequestId: this.graphNodeId,
+					},
+				},
+			});
+
+			const pullRequest = data?.convertPullRequestToDraft?.pullRequest;
+			if (!pullRequest) {
+				throw new Error(errors?.map(error => error.message).join(', ') || vscode.l10n.t('GitHub did not return the updated pull request. Please try again.'));
+			}
+
+			/* __GDPR__
+				"pr.convertToDraft.success" : {}
+			*/
+			this._telemetry.sendTelemetryEvent('pr.convertToDraft.success');
+
+			const result: ConvertToDraft = {
+				isDraft: pullRequest.isDraft,
+				mergeable: parseMergeability(pullRequest.mergeable, pullRequest.mergeStateStatus),
+			};
+			this.isDraft = result.isDraft;
+			this.item.isDraft = result.isDraft;
+			this.item.mergeable = result.mergeable;
+			this._onDidChange.fire({ draft: true });
+			return result;
+		} catch (e) {
+			/* __GDPR__
+				"pr.convertToDraft.failure" : {}
+			*/
+			this._telemetry.sendTelemetryErrorEvent('pr.convertToDraft.failure');
 			throw e;
 		}
 	}
@@ -2000,7 +2672,11 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 	}
 
-	async enableAutoMerge(mergeMethod: MergeMethod): Promise<void> {
+	/**
+	 * @param includeStack Whether to enable auto-merge for this pull request together with the unmerged pull requests below
+	 * it in its stack.
+	 */
+	async enableAutoMerge(mergeMethod: MergeMethod, includeStack: boolean = false): Promise<void> {
 		try {
 			const { mutate, schema } = await this.githubRepository.ensure();
 			const { data } = await mutate({
@@ -2008,7 +2684,8 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				variables: {
 					input: {
 						mergeMethod: mergeMethod.toUpperCase(),
-						pullRequestId: this.graphNodeId
+						pullRequestId: this.graphNodeId,
+						...(includeStack ? { includeStack } : {}),
 					}
 				}
 			});
@@ -2018,6 +2695,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 			}
 			this.item.autoMerge = true;
 			this.item.autoMergeMethod = mergeMethod;
+			if (includeStack) {
+				this.githubRepository.notifyStackChanged([this.number]);
+			}
 		} catch (e) {
 			if (e.message === 'GraphQL error: ["Pull request Pull request is in clean status"]') {
 				vscode.window.showWarningMessage(vscode.l10n.t('Unable to enable auto-merge. Pull request status checks are already green.'));
@@ -2027,14 +2707,19 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 	}
 
-	async disableAutoMerge(): Promise<void> {
+	/**
+	 * @param includeStack Whether to disable the auto-merge request that covers this pull request in its stack, which also
+	 * covers the other pull requests in its range.
+	 */
+	async disableAutoMerge(includeStack: boolean = false): Promise<void> {
 		try {
 			const { mutate, schema } = await this.githubRepository.ensure();
 			const { data } = await mutate({
 				mutation: schema.DisablePullRequestAutoMerge,
 				variables: {
 					input: {
-						pullRequestId: this.graphNodeId
+						pullRequestId: this.graphNodeId,
+						...(includeStack ? { includeStack } : {}),
 					}
 				}
 			});
@@ -2043,6 +2728,9 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				throw new Error('Disable auto-merge failed.');
 			}
 			this.item.autoMerge = false;
+			if (includeStack) {
+				this.githubRepository.notifyStackChanged([this.number]);
+			}
 		} catch (e) {
 			if (e.message === 'GraphQL error: ["Pull request Pull request is in clean status"]') {
 				vscode.window.showWarningMessage(vscode.l10n.t('Unable to enable auto-merge. Pull request status checks are already green.'));
@@ -2050,6 +2738,29 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 				throw e;
 			}
 		}
+	}
+
+	/**
+	 * Gets the auto-merge request that covers this pull request together with the unmerged pull requests below it in its
+	 * stack, and what the viewer can change about it.
+	 */
+	async getStackAutoMerge(): Promise<StackAutoMerge> {
+		const { query, remote, schema } = await this.githubRepository.ensure();
+		const { data } = await query<PullRequestStackAutoMergeResponse>({
+			query: schema.PullRequestStackAutoMerge,
+			variables: { owner: remote.owner, name: remote.repositoryName, number: this.number },
+		}, false, undefined, false);
+		const pullRequest = data?.repository?.pullRequest;
+		if (!pullRequest) {
+			throw new Error(`Unable to load auto-merge for the stack of pull request #${this.number}.`);
+		}
+		const request = pullRequest.autoMergeRequest;
+		return {
+			enabledThrough: request?.pullRequest.number,
+			mergeMethod: parseMergeMethod(request?.mergeMethod),
+			viewerCanEnable: pullRequest.viewerCanEnableAutoMerge,
+			viewerCanDisable: pullRequest.viewerCanDisableAutoMerge,
+		};
 	}
 
 	async dequeuePullRequest(): Promise<boolean> {

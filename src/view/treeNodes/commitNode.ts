@@ -20,7 +20,7 @@ import { LabelOnlyNode, TreeNode, TreeNodeParent } from './treeNode';
 export class CommitNode extends TreeNode implements vscode.TreeItem {
 	public sha: string;
 	public collapsibleState: vscode.TreeItemCollapsibleState;
-	public iconPath: vscode.Uri | undefined;
+	public iconPath: vscode.Uri | vscode.ThemeIcon | undefined;
 	public contextValue?: string;
 
 	constructor(
@@ -35,14 +35,26 @@ export class CommitNode extends TreeNode implements vscode.TreeItem {
 		this.sha = commit.sha;
 		this.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
 		this.contextValue = 'commit';
-		this.description = commit.commit.author?.date ? dateFromNow(commit.commit.author.date) : undefined;
+	}
+
+	private _getDescription(): string | undefined {
+		const date = this.commit.commit.author?.date ? dateFromNow(this.commit.commit.author.date) : undefined;
+		const shortSha = this.sha.substring(0, 7);
+		return date ? `${shortSha} · ${date}` : shortSha;
+
 	}
 
 	async getTreeItem(): Promise<vscode.TreeItem> {
 		if (this.commit.author) {
-			const author: IAccount = { id: this.commit.author.node_id, login: this.commit.author.login, url: this.commit.author.url, avatarUrl: this.commit.author.avatar_url, accountType: this.commit.author.type as AccountType };
-			this.iconPath = (await DataUri.avatarCirclesAsImageDataUris(this.pullRequestManager.context, [author], 16, 16))[0];
+			// For enterprise, use placeholder icon instead of trying to fetch avatar
+			if (!DataUri.isGitHubDotComAvatar(this.commit.author.avatar_url)) {
+				this.iconPath = new vscode.ThemeIcon('github');
+			} else {
+				const author: IAccount = { id: this.commit.author.node_id, login: this.commit.author.login, url: this.commit.author.url, avatarUrl: this.commit.author.avatar_url, accountType: this.commit.author.type as AccountType };
+				this.iconPath = (await DataUri.avatarCirclesAsImageDataUris(this.pullRequestManager.context, [author], 16, 16))[0];
+			}
 		}
+		this.description = this._getDescription();
 		return this;
 	}
 
@@ -89,7 +101,9 @@ export class CommitNode extends TreeNode implements vscode.TreeItem {
 				this.pullRequestManager,
 				this.pullRequest as (PullRequestModel & IResolvedPullRequestModel),
 				changeModel,
-				this.isCurrent
+				this.isCurrent,
+				undefined,
+				false
 			);
 
 			fileChangeNode.useViewChangesCommand();
@@ -101,11 +115,12 @@ export class CommitNode extends TreeNode implements vscode.TreeItem {
 		const layout = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string>(FILE_LIST_LAYOUT);
 		if (layout === 'tree') {
 			// tree view
-			const dirNode = new DirectoryTreeNode(this, '');
+			const dirNode = new DirectoryTreeNode(this, '', false);
 			fileChangeNodes.forEach(f => dirNode.addFile(f));
 			dirNode.finalize();
 			if (dirNode.label === '') {
 				// nothing on the root changed, pull children to parent
+				dirNode._children.forEach(child => { child.parent = this; });
 				result.push(...dirNode._children);
 			} else {
 				result.push(dirNode);

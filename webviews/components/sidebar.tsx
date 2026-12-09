@@ -4,13 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import React, { useContext, useEffect, useRef, useState } from 'react';
-import { closeIcon, copilotIcon, settingsIcon } from './icon';
+import { closeIcon, copilotIcon, issuescon, loadingIcon, passIcon, settingsIcon } from './icon';
 import { Reviewer } from './reviewer';
 import { COPILOT_LOGINS } from '../../src/common/copilot';
 import { gitHubLabelColor } from '../../src/common/utils';
-import { IAccount, IMilestone, IProjectItem, reviewerId, reviewerLabel, ReviewState } from '../../src/github/interface';
-import { PullRequest } from '../../src/github/views';
+import { GithubItemStateEnum, IAccount, IMilestone, IProjectItem, isITeam, IssueReference, reviewerId, reviewerLabel, ReviewState } from '../../src/github/interface';
+import { ChangeReviewersReply, PullRequest } from '../../src/github/views';
 import PullRequestContext from '../common/context';
+import { useBusyAction, usePendingAction } from '../common/hooks';
 import { Label } from '../common/label';
 import { AuthorLink, Avatar } from '../components/user';
 
@@ -53,9 +54,31 @@ function Section({
 	);
 }
 
-export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue, projectItems: projects, milestone, assignees, canAssignCopilot }: PullRequest) {
+const collapsedPullRequestSections = 'Reviewers, Assignees, Labels, Project, and Milestone';
+
+export function SidebarPreview({ isSingleColumnLayout, isIssue }: { isSingleColumnLayout: boolean, isIssue: boolean }) {
+	const sectionTitles = isIssue ? ['Assignees', 'Labels', 'Project', 'Milestone'] : ['Reviewers', 'Assignees', 'Labels', 'Project', 'Milestone'];
+	if (isSingleColumnLayout) {
+		return <div className="collapsible-sidebar overview-preview-sidebar" aria-hidden="true">
+			<div className="collapsible-sidebar-header">
+				<span className="collapsible-sidebar-title"><span className="collapsed-label">{isIssue ? 'Assignees, Labels, Project, and Milestone' : collapsedPullRequestSections}</span></span>
+			</div>
+			<span className="collapsible-label-see-more"><span className="overview-placeholder" /></span>
+		</div>;
+	}
+	return <div id="sidebar" className="overview-preview-sidebar" aria-hidden="true">
+		{sectionTitles.map(title => (
+			<Section key={title} id={`preview-${title.toLowerCase()}`} title={title} hasWritePermission={false}>
+				<div className="section-placeholder"><span className="overview-placeholder" /></div>
+			</Section>
+		))}
+	</div>;
+}
+
+export default function Sidebar({ reviewers, labels, closingIssues = [], hasWritePermission, isIssue, projectItems: projects, milestone, assignees, canAssignCopilot, canRequestCopilotReview }: PullRequest) {
 	const {
 		addReviewers,
+		addReviewerCopilot,
 		addAssignees,
 		addAssigneeYourself,
 		addAssigneeCopilot,
@@ -67,11 +90,16 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 		pr,
 	} = useContext(PullRequestContext);
 
-	const [assigningCopilot, setAssigningCopilot] = useState(false);
+	const [assigningCopilot, runAssignCopilot] = useBusyAction();
+	const [requestingCopilotReview, runRequestCopilotReview] = useBusyAction();
+	const [assigningYourself, runAssignYourself] = useBusyAction();
+	const [removingLabel, runRemoveLabel] = usePendingAction<string>();
 
 	const shouldShowCopilotButton = canAssignCopilot && assignees.every(assignee => !COPILOT_LOGINS.includes(assignee.login));
+	const shouldShowCopilotReviewButton = canRequestCopilotReview && reviewers.every(reviewer => !isITeam(reviewer.reviewer) && !COPILOT_LOGINS.includes(reviewer.reviewer.login));
 
-	const updateProjects = async () => {
+	const updateProjects = async (event?: React.MouseEvent) => {
+		event?.stopPropagation();
 		const newProjects = await changeProjects();
 		updatePR({ ...newProjects });
 	};
@@ -83,10 +111,40 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 					id="reviewers"
 					title="Reviewers"
 					hasWritePermission={hasWritePermission}
-					onHeaderClick={async () => {
+					onHeaderClick={async (e) => {
+						const target = e?.target as HTMLElement;
+						if (target?.closest && target.closest('#request-copilot-review-btn')) {
+							return;
+						}
 						const newReviewers = await addReviewers();
 						updatePR({ reviewers: newReviewers.reviewers });
 					}}
+					iconButtonGroup={hasWritePermission && (
+						<div className="icon-button-group">
+							{shouldShowCopilotReviewButton ? (
+								<button
+									id="request-copilot-review-btn"
+									className="icon-button"
+									title={requestingCopilotReview ? 'Requesting review from Copilot...' : 'Request review from Copilot'}
+									disabled={requestingCopilotReview}
+									onClick={(e) => {
+										e.stopPropagation();
+										return runRequestCopilotReview(async () => {
+											const newReviewers: ChangeReviewersReply = await addReviewerCopilot();
+											updatePR({ reviewers: newReviewers.reviewers });
+										});
+									}}>
+									{requestingCopilotReview ? loadingIcon : copilotIcon}
+								</button>
+							) : null}
+							<button
+								className="icon-button"
+								title="Add Reviewers"
+							>
+								{settingsIcon}
+							</button>
+						</div>
+					)}
 				>
 					{reviewers && reviewers.length ? (
 						reviewers.map(state => (
@@ -94,6 +152,9 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 						))
 					) : (
 						<div className="section-placeholder">None yet</div>
+					)}
+					{!pr!.isDraft && (hasWritePermission || pr!.isAuthor) && (
+						<ConvertToDraft />
 					)}
 				</Section>
 			)}
@@ -116,19 +177,16 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 							<button
 								id="assign-copilot-btn"
 								className="icon-button"
-								title="Assign for Copilot to work on"
+								title={assigningCopilot ? 'Assigning Copilot...' : 'Assign for Copilot to work on'}
 								disabled={assigningCopilot}
-								onClick={async (e) => {
+								onClick={(e) => {
 									e.stopPropagation();
-									setAssigningCopilot(true);
-									try {
+									return runAssignCopilot(async () => {
 										const newAssignees = await addAssigneeCopilot();
 										updatePR({ assignees: newAssignees.assignees, events: newAssignees.events });
-									} finally {
-										setAssigningCopilot(false);
-									}
+									});
 								}}>
-								{copilotIcon}
+								{assigningCopilot ? loadingIcon : copilotIcon}
 							</button>
 						) : null}
 						<button
@@ -157,12 +215,14 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 								&mdash;
 								<a
 									className="assign-yourself"
-									onClick={async () => {
+									style={assigningYourself ? { pointerEvents: 'none', opacity: 0.5 } : undefined}
+									aria-disabled={assigningYourself}
+									onClick={() => runAssignYourself(async () => {
 										const newAssignees = await addAssigneeYourself();
 										updatePR({ assignees: newAssignees.assignees, events: newAssignees.events });
-									}}
+									})}
 								>
-									assign yourself
+									{assigningYourself ? 'assigning yourself...' : 'assign yourself'}
 								</a>
 							</>
 						) : null}
@@ -184,8 +244,13 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 						{labels.map(label => (
 							<Label key={label.name} {...label} canDelete={hasWritePermission} isDarkTheme={pr!.isDarkTheme}>
 								{hasWritePermission ? (
-									<button className="icon-button" onClick={() => removeLabel(label.name)}>
-										{closeIcon}️
+									<button
+										className="icon-button"
+										title={removingLabel === label.name ? 'Removing label...' : 'Remove label'}
+										disabled={removingLabel !== undefined}
+										onClick={() => runRemoveLabel(label.name, () => removeLabel(label.name))}
+									>
+										{removingLabel === label.name ? loadingIcon : closeIcon}️
 									</button>
 								) : null}
 							</Label>
@@ -196,23 +261,21 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 				)}
 			</Section>
 
-			{!pr!.isEnterprise && (
-				<Section
-					id="project"
-					title="Project"
-					hasWritePermission={hasWritePermission}
-					onHeaderClick={updateProjects}
-				>
-					{!projects ?
-						<a onClick={updateProjects}>Sign in with more permissions to see projects</a>
-						: (projects.length > 0)
-							? projects.map(project => (
-								<Project key={project.project.title} {...project} canDelete={hasWritePermission} />
-							)) :
-							<div className="section-placeholder">None yet</div>
-					}
-				</Section>
-			)}
+			<Section
+				id="project"
+				title="Project"
+				hasWritePermission={hasWritePermission}
+				onHeaderClick={updateProjects}
+			>
+				{!projects ?
+					<a onClick={updateProjects}>Sign in with more permissions to see projects</a>
+					: (projects.length > 0)
+						? projects.map(project => (
+							<Project key={project.project.title} {...project} canDelete={hasWritePermission} />
+						)) :
+						<div className="section-placeholder">None yet</div>
+				}
+			</Section>
 
 			<Section
 				id="milestone"
@@ -229,6 +292,18 @@ export default function Sidebar({ reviewers, labels, hasWritePermission, isIssue
 					<div className="section-placeholder">No milestone</div>
 				)}
 			</Section>
+
+			{closingIssues.length > 0 && (
+				<Section
+					id="closingIssues"
+					title="Linked Issues"
+					hasWritePermission={false}
+				>
+					{closingIssues.map(issue => (
+						<IssueItem key={issue.url} issue={issue} />
+					))}
+				</Section>
+			)}
 		</div>
 	);
 }
@@ -419,7 +494,7 @@ function CollapsedLabel(props: PullRequest) {
 	}
 
 	if (!sections.length) {
-		return <span className="collapsed-label">{isIssue ? 'Assignees, Labels, Project, and Milestone' : 'Reviewers, Assignees, Labels, Project, and Milestone'}</span>;
+		return <span className="collapsed-label">{isIssue ? 'Assignees, Labels, Project, and Milestone' : collapsedPullRequestSections}</span>;
 	}
 
 	return (
@@ -442,6 +517,7 @@ function CollapsedLabel(props: PullRequest) {
 
 function Milestone(milestone: IMilestone & { canDelete: boolean }) {
 	const { removeMilestone, updatePR, pr } = useContext(PullRequestContext);
+	const [isRemoving, run] = useBusyAction();
 	const backgroundBadgeColor = getComputedStyle(document.documentElement).getPropertyValue(
 		'--vscode-badge-foreground',
 	);
@@ -461,12 +537,14 @@ function Milestone(milestone: IMilestone & { canDelete: boolean }) {
 				{canDelete ? (
 					<button
 						className="icon-button"
-						onClick={async () => {
+						title={isRemoving ? 'Removing milestone...' : 'Remove milestone'}
+						disabled={isRemoving}
+						onClick={() => run(async () => {
 							await removeMilestone();
 							updatePR({ milestone: undefined });
-						}}
+						})}
 					>
-						{closeIcon}️
+						{isRemoving ? loadingIcon : closeIcon}️
 					</button>
 				) : null}
 			</div>
@@ -476,6 +554,7 @@ function Milestone(milestone: IMilestone & { canDelete: boolean }) {
 
 function Project(project: IProjectItem & { canDelete: boolean }) {
 	const { removeProject, updatePR, pr } = useContext(PullRequestContext);
+	const [isRemoving, run] = useBusyAction();
 	const backgroundBadgeColor = getComputedStyle(document.documentElement).getPropertyValue(
 		'--vscode-badge-foreground',
 	);
@@ -495,15 +574,56 @@ function Project(project: IProjectItem & { canDelete: boolean }) {
 				{canDelete ? (
 					<button
 						className="icon-button"
-						onClick={async () => {
+						title={isRemoving ? 'Removing from project...' : 'Remove from project'}
+						disabled={isRemoving}
+						onClick={() => run(async () => {
 							await removeProject(project);
 							updatePR({ projectItems: pr!.projectItems?.filter(x => x.id !== project.id) });
-						}}
+						})}
 					>
-						{closeIcon}️
+						{isRemoving ? loadingIcon : closeIcon}️
 					</button>
 				) : null}
 			</div>
 		</div>
+	);
+}
+
+function ConvertToDraft() {
+	const { convertToDraft, updatePR, pr } = useContext(PullRequestContext);
+	const [isBusy, run] = useBusyAction();
+
+	const handleConvertToDraft = () => run(async () => {
+		const result = await convertToDraft();
+		updatePR({ isDraft: result.isDraft });
+	});
+
+	return (
+		<div className="section-placeholder" style={{ marginTop: '8px' }}>
+			Still in progress?{' '}
+			<a
+				onClick={handleConvertToDraft}
+				style={{
+					pointerEvents: (isBusy || pr?.busy) ? 'none' : 'auto',
+					opacity: (isBusy || pr?.busy) ? 0.5 : 1,
+					cursor: 'pointer'
+				}}
+				aria-disabled={isBusy || pr?.busy}
+			>
+				{isBusy ? 'Converting to draft...' : 'Convert to draft'}
+			</a>
+		</div>
+	);
+}
+
+function IssueItem({ issue }: { issue: IssueReference }) {
+	const isOpen = issue.state === GithubItemStateEnum.Open;
+	return (
+		<a className="issue-item" href={issue.url} title={`#${issue.number} ${issue.title}`}>
+			<span className={`section-icon ${isOpen ? 'issue-open' : 'issue-closed'}`}>
+				{isOpen ? issuescon : passIcon}
+			</span>
+			<span className="issue-item-text">#{issue.number} {issue.title}</span>
+		</a>
 	);
 }

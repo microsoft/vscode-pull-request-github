@@ -6,13 +6,14 @@
 import * as vscode from 'vscode';
 import { RemoteInfo } from '../../../common/types';
 import { AuthenticationError } from '../../common/authentication';
+import { DEV_MODE, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, URIS } from '../../common/settingKeys';
 import { ITelemetry } from '../../common/telemetry';
 import { toQueryUri } from '../../common/uri';
 import { formatError } from '../../common/utils';
 import { isCopilotQuery } from '../../github/copilotPrWatcher';
-import { CopilotRemoteAgentManager } from '../../github/copilotRemoteAgent';
 import { FolderRepositoryManager, ItemsResponseResult } from '../../github/folderRepositoryManager';
 import { PRType } from '../../github/interface';
+import { isAuthError } from '../../github/loggingOctokit';
 import { PullRequestModel } from '../../github/pullRequestModel';
 import { extractRepoFromQuery } from '../../github/utils';
 import { PrsTreeModel } from '../prsTreeModel';
@@ -30,6 +31,7 @@ export enum PRCategoryActionType {
 	NoRemotes,
 	NoMatchingRemotes,
 	ConfigureRemotes,
+	ConfigureEnterprise,
 }
 
 export class PRCategoryActionNode extends TreeNode implements vscode.TreeItem {
@@ -73,8 +75,8 @@ export class PRCategoryActionNode extends TreeNode implements vscode.TreeItem {
 			case PRCategoryActionType.LoginEnterprise:
 				this.label = vscode.l10n.t('Sign in with GitHub Enterprise...');
 				this.command = {
-					title: 'Sign in',
-					command: 'pr.signinAndRefreshList',
+					title: vscode.l10n.t('Sign in'),
+					command: 'pr.signinenterprise',
 					arguments: [],
 				};
 				break;
@@ -90,6 +92,14 @@ export class PRCategoryActionNode extends TreeNode implements vscode.TreeItem {
 					title: vscode.l10n.t('Configure remotes'),
 					command: 'pr.configureRemotes',
 					arguments: [],
+				};
+				break;
+			case PRCategoryActionType.ConfigureEnterprise:
+				this.label = vscode.l10n.t('Configure GitHub Enterprise...');
+				this.command = {
+					title: vscode.l10n.t('Configure GitHub Enterprise'),
+					command: 'workbench.action.openSettings',
+					arguments: [`${GITHUB_ENTERPRISE}.${URIS}`],
 				};
 				break;
 			default:
@@ -143,7 +153,6 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 		public readonly type: PRType,
 		private _notificationProvider: NotificationsManager,
 		private _prsTreeModel: PrsTreeModel,
-		private _copilotManager: CopilotRemoteAgentManager,
 		_categoryLabel?: string,
 		private _categoryQuery?: string,
 	) {
@@ -169,13 +178,20 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 
 		this.id = parent instanceof TreeNode ? `${parent.id ?? parent.label}/${this.label}` : this.label;
 
-		if ((this._prsTreeModel.expandedQueries === undefined) && (this.type === PRType.All)) {
-			this.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+		// Check if dev mode is enabled to collapse all queries
+		const devMode = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(DEV_MODE, false);
+
+		if (devMode) {
+			this.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
 		} else {
-			this.collapsibleState =
-				this._prsTreeModel.expandedQueries?.has(this.id)
-					? vscode.TreeItemCollapsibleState.Expanded
-					: vscode.TreeItemCollapsibleState.Collapsed;
+			if ((this._prsTreeModel.expandedQueries === undefined) && (this.type === PRType.All)) {
+				this.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+			} else {
+				this.collapsibleState =
+					this._prsTreeModel.expandedQueries?.has(this.id)
+						? vscode.TreeItemCollapsibleState.Expanded
+						: vscode.TreeItemCollapsibleState.Collapsed;
+			}
 		}
 
 		if (this._categoryQuery) {
@@ -291,8 +307,19 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 				hasMorePages = response.hasMorePages;
 				hasUnsearchedRepositories = response.hasUnsearchedRepositories;
 			} catch (e) {
-				if (this.isCopilot && (e.response.status === 422) && e.message.includes('the users do not exist')) {
+				if (this.isCopilot && (e?.response?.status === 422) && e.message?.includes('the users do not exist')) {
 					// Skip it, it's copilot and the repo doesn't have copilot
+				} else if (isAuthError(e)) {
+					// Auth errors (revoked/expired token) are handled centrally by
+					// CredentialStore.handleAuthError (wired up through RateLogger),
+					// which prompts the user to re-authenticate. Showing an additional
+					// "Fetching pull requests failed: Bad credentials" notification
+					// here is redundant and on some platforms (e.g. macOS) the
+					// notification can linger on screen after the user has already
+					// completed the re-authentication flow, making it look like the
+					// sign-in failed even when it succeeded. Just mark the tree as
+					// needing login so the "Sign in" entry is shown.
+					needLogin = true;
 				} else {
 					const error = formatError(e);
 					const actions: string[] = [];

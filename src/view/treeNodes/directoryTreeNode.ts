@@ -13,7 +13,7 @@ export class DirectoryTreeNode extends TreeNode implements vscode.TreeItem {
 	private pathToChild: Map<string, DirectoryTreeNode> = new Map();
 	public checkboxState?: { state: vscode.TreeItemCheckboxState, tooltip: string, accessibilityInformation: vscode.AccessibilityInformation };
 
-	constructor(parent: TreeNodeParent, label: string) {
+	constructor(parent: TreeNodeParent, label: string, private readonly showCheckbox: boolean = true) {
 		super(parent);
 		this.label = label;
 		this.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
@@ -110,7 +110,7 @@ export class DirectoryTreeNode extends TreeNode implements vscode.TreeItem {
 
 		let node = this.pathToChild.get(dir);
 		if (!node) {
-			node = new DirectoryTreeNode(this, dir);
+			node = new DirectoryTreeNode(this, dir, this.showCheckbox);
 			this.pathToChild.set(dir, node);
 			this._children.push(node);
 		}
@@ -118,13 +118,13 @@ export class DirectoryTreeNode extends TreeNode implements vscode.TreeItem {
 		node.addPathRecc(tail, file);
 	}
 
-	public allChildrenViewed(): boolean {
+	private allChildrenViewed(): boolean {
 		for (const child of this._children) {
 			if (child instanceof DirectoryTreeNode) {
 				if (!child.allChildrenViewed()) {
 					return false;
 				}
-			} else if (child.checkboxState.state !== vscode.TreeItemCheckboxState.Checked) {
+			} else if (!child.checkboxState || child.checkboxState.state !== vscode.TreeItemCheckboxState.Checked) {
 				return false;
 			}
 		}
@@ -137,8 +137,16 @@ export class DirectoryTreeNode extends TreeNode implements vscode.TreeItem {
 			{ state: vscode.TreeItemCheckboxState.Unchecked, tooltip: vscode.l10n.t('Mark all files viewed'), accessibilityInformation: { label: vscode.l10n.t('Mark all files in folder {0} as viewed', this.label!) } };
 	}
 
+	public updateCheckboxFromChildren(): void {
+		if (this.showCheckbox) {
+			this.setCheckboxState(this.allChildrenViewed());
+		} else {
+			this.checkboxState = undefined;
+		}
+	}
+
 	getTreeItem(): vscode.TreeItem {
-		this.setCheckboxState(this.allChildrenViewed());
+		this.updateCheckboxFromChildren();
 		return this;
 	}
 }

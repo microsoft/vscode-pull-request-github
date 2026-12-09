@@ -119,6 +119,9 @@ fragment IssueBase on Issue {
 			}
 		}
 	}
+	issueType {
+		name
+	}
 }
 
 fragment IssueFragment on Issue {
@@ -237,6 +240,15 @@ fragment PullRequestFragment on PullRequest {
 		mergeCommitMessage
 		mergeCommitTitle
 	}
+	closingIssuesReferences(first: 50) {
+		nodes {
+			databaseId
+			number
+			title
+			state
+			url
+		}
+	}
 	merged
 	mergeable
 	mergeQueueEntry {
@@ -262,6 +274,7 @@ fragment PullRequestFragment on PullRequest {
 			...Node
 		}
 	}
+	...PullRequestStackSummary
 }
 
 query Issue($owner: String!, $name: String!, $number: Int!) {
@@ -318,6 +331,11 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {
 
 query PullRequestForHead($owner: String!, $name: String!, $headRefName: String!) {
 	repository(owner: $owner, name: $name) {
+		openPullRequests: pullRequests(first: 3, headRefName: $headRefName, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
+			nodes {
+				...PullRequestFragment
+			}
+		}
 		pullRequests(first: 3, headRefName: $headRefName, orderBy: { field: CREATED_AT, direction: DESC }) {
 			nodes {
 				...PullRequestFragment
@@ -804,6 +822,15 @@ mutation EnqueuePullRequest($input: EnqueuePullRequestInput!) {
 	enqueuePullRequest(input: $input) {
 		mergeQueueEntry {
 			...MergeQueueEntryFragment
+		}
+	}
+}
+
+mutation UpdatePullRequestBranch($input: UpdatePullRequestBranchInput!) {
+	updatePullRequestBranch(input: $input) {
+		pullRequest {
+			id
+			headRefOid
 		}
 	}
 }

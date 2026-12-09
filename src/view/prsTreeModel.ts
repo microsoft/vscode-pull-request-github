@@ -9,6 +9,7 @@ import { COPILOT_ACCOUNTS } from '../common/comment';
 import { copilotEventToStatus, CopilotPRStatus } from '../common/copilot';
 import { Disposable, disposeAll } from '../common/lifecycle';
 import Logger from '../common/logger';
+import { DEV_MODE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { getReviewMode } from '../common/settingsUtils';
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
@@ -57,6 +58,8 @@ export class PrsTreeModel extends Disposable {
 
 	private readonly _repoEvents: Map<FolderRepositoryManager, vscode.Disposable[]> = new Map();
 	private _getPullRequestsForQueryLock: Promise<void> = Promise.resolve();
+	private readonly _getAllPullRequestsLocks = new WeakMap<FolderRepositoryManager, Promise<void>>();
+	private _allPullRequestsCacheGeneration: number = 0;
 	private _sentNoRepoTelemetry: boolean = false;
 
 	public readonly copilotStateModel: CopilotStateModel;
@@ -131,6 +134,23 @@ export class PrsTreeModel extends Disposable {
 			if (changed.added) {
 				repoEvents(changed.added);
 				this._onDidChangeData.fire(changed.added);
+			} else {
+				const activeManagers = new Set(this._reposManager.folderManagers);
+
+				for (const [manager, disposables] of this._repoEvents) {
+					if (!activeManagers.has(manager)) {
+						disposeAll(disposables);
+						this._repoEvents.delete(manager);
+					}
+				}
+
+				for (const [manager, disposables] of this._activePRDisposables) {
+					if (!activeManagers.has(manager)) {
+						disposeAll(disposables);
+						this._activePRDisposables.delete(manager);
+					}
+				}
+				this._onDidChangeData.fire();
 			}
 		}));
 
@@ -178,10 +198,13 @@ export class PrsTreeModel extends Disposable {
 		return this._queriedPullRequests.get(identifier);
 	}
 
-	public forceClearCache() {
+	public forceClearCache(silent: boolean = false) {
+		this._allPullRequestsCacheGeneration++;
 		this._cachedPRs.clear();
 		this._allCachedPRs.clear();
-		this._onDidChangeData.fire();
+		if (!silent) {
+			this._onDidChangeData.fire();
+		}
 	}
 
 	public hasPullRequest(pr: PullRequestModel): boolean {
@@ -193,6 +216,7 @@ export class PrsTreeModel extends Disposable {
 			return;
 		}
 
+		this._allPullRequestsCacheGeneration++;
 		// Instead of clearing the entire cache, mark each cached query as requiring refresh.
 		for (const queries of this._cachedPRs.values()) {
 			for (const [, cachedPRs] of queries.entries()) {
@@ -244,9 +268,10 @@ export class PrsTreeModel extends Disposable {
 			}
 
 			if (!check || check.state === CheckState.Unknown) {
-				continue;
-			}
-			if (check.state !== CheckState.Success) {
+				if (newStatus === UnsatisfiedChecks.None) {
+					newStatus |= UnsatisfiedChecks.Unknown;
+				}
+			} else if (check.state !== CheckState.Success) {
 				for (const status of check.statuses) {
 					if (status.state === CheckState.Failure) {
 						newStatus |= UnsatisfiedChecks.CIFailed;
@@ -345,6 +370,7 @@ export class PrsTreeModel extends Disposable {
 		return repo.getMaxPullRequest();
 	}
 
+	// Returns the cumulative query results, including all previously fetched pages.
 	async getPullRequestsForQuery(folderRepoManager: FolderRepositoryManager, fetchNextPage: boolean, query: string, fetchOnePagePerRepo: boolean = false): Promise<ItemsResponseResult<PullRequestModel>> {
 		let release: () => void;
 		const lock = new Promise<void>(resolve => { release = resolve; });
@@ -391,36 +417,58 @@ export class PrsTreeModel extends Disposable {
 			this._getChecks(prs.items);
 			this.hasLoaded = true;
 			return prs;
+		} catch (error) {
+			// Restore all reached pages on retry, including any page whose request failed.
+			this.getFolderCache(folderRepoManager).delete(query);
+			throw error;
 		} finally {
 			release!();
 		}
 	}
 
 	async getAllPullRequests(folderRepoManager: FolderRepositoryManager, fetchNextPage: boolean, update?: boolean): Promise<ItemsResponseResult<PullRequestModel>> {
-		const cache = this.getFolderCache(folderRepoManager);
-		const allCache = cache.get(PRType.All);
-		if (!update && allCache && !allCache.clearRequested && !fetchNextPage) {
-			return allCache.items;
-		}
+		let release: () => void;
+		const lock = new Promise<void>(resolve => { release = resolve; });
+		const prev = this._getAllPullRequestsLocks.get(folderRepoManager) ?? Promise.resolve();
+		const queued = prev.then(() => lock);
+		this._getAllPullRequestsLocks.set(folderRepoManager, queued);
+		await prev;
 
-		const prs = await folderRepoManager.getPullRequests(
-			PRType.All,
-			{ fetchNextPage }
-		);
-		if (fetchNextPage) {
-			prs.items = allCache?.items.items.concat(prs.items) ?? prs.items;
-		}
-		cache.set(PRType.All, { clearRequested: false, items: prs, maxKnownPR: undefined });
-		prs.items.forEach(pr => this._allCachedPRs.add(pr));
+		try {
+			const cacheGeneration = this._allPullRequestsCacheGeneration;
+			const cache = this.getFolderCache(folderRepoManager);
+			const allCache = cache.get(PRType.All);
+			if (!update && allCache && !allCache.clearRequested && !fetchNextPage) {
+				return allCache.items;
+			}
 
-		/* __GDPR__
-			"pr.expand.all" : {}
-		*/
-		this._telemetry.sendTelemetryEvent('pr.expand.all');
-		// Don't await this._getChecks. It fires an event that will be listened to.
-		this._getChecks(prs.items);
-		this.hasLoaded = true;
-		return prs;
+			const prs = await folderRepoManager.getPullRequests(
+				PRType.All,
+				{ fetchNextPage }
+			);
+			if (fetchNextPage) {
+				prs.items = allCache?.items.items.concat(prs.items) ?? prs.items;
+			}
+			// An invalidation during the fetch must not be undone by its response.
+			if (cacheGeneration === this._allPullRequestsCacheGeneration && cache.get(PRType.All) === allCache) {
+				cache.set(PRType.All, { clearRequested: false, items: prs, maxKnownPR: undefined });
+				prs.items.forEach(pr => this._allCachedPRs.add(pr));
+			}
+
+			/* __GDPR__
+				"pr.expand.all" : {}
+			*/
+			this._telemetry.sendTelemetryEvent('pr.expand.all');
+			// Don't await this._getChecks. It fires an event that will be listened to.
+			this._getChecks(prs.items);
+			this.hasLoaded = true;
+			return prs;
+		} finally {
+			release!();
+			if (this._getAllPullRequestsLocks.get(folderRepoManager) === queued) {
+				this._getAllPullRequestsLocks.delete(folderRepoManager);
+			}
+		}
 	}
 
 	private forceClearQueriesContainingPullRequests(pullRequests: PullRequestChangeEvent[]): void {
@@ -495,6 +543,12 @@ export class PrsTreeModel extends Disposable {
 
 	private _getStateChangesPromise: Promise<boolean> | undefined;
 	async refreshCopilotStateChanges(clearCache: boolean = false): Promise<boolean> {
+		// Skip Copilot PR status fetching if dev mode is enabled
+		const devMode = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(DEV_MODE, false);
+		if (devMode) {
+			return false;
+		}
+
 		// Return the existing in-flight promise if one exists
 		if (this._getStateChangesPromise) {
 			return this._getStateChangesPromise;
@@ -516,30 +570,41 @@ export class PrsTreeModel extends Disposable {
 				}
 
 				const changes: CodingAgentPRAndStatus[] = [];
+				const pullRequests = new Map<string, PullRequestModel>();
 				for (const folderManager of this._reposManager.folderManagers) {
 					initialized++;
-					const items: PullRequestModel[] = [];
-					let hasMore = true;
+					let response: ItemsResponseResult<PullRequestModel>;
+					let previousResponse: ItemsResponseResult<PullRequestModel> | undefined;
+					let fetchNextPage = false;
 					do {
-						const prs = await this.getPullRequestsForQuery(folderManager, !this.copilotStateModel.isInitialized, copilotQuery, true);
-						items.push(...prs.items);
-						hasMore = prs.hasMorePages;
-					} while (hasMore);
+						response = await this.getPullRequestsForQuery(folderManager, fetchNextPage, copilotQuery, true);
+						if (previousResponse && (response.hasMorePages || response.hasUnsearchedRepositories)
+							&& (response === previousResponse
+								|| (response.paginationProgress !== undefined && previousResponse.paginationProgress !== undefined
+									&& response.paginationProgress <= previousResponse.paginationProgress))) {
+							throw new Error('Copilot pull request pagination did not advance.');
+						}
+						previousResponse = response;
+						fetchNextPage = true;
+					} while (response.hasMorePages || response.hasUnsearchedRepositories);
 
-					for (const pr of items) {
-						unseenKeys.delete(this.copilotStateModel.makeKey(pr.remote.owner, pr.remote.repositoryName, pr.number));
-						const copilotEvents = await pr.getCopilotTimelineEvents(false, !this.copilotStateModel.isInitialized);
-						let latestEvent = copilotEventToStatus(copilotEvents[copilotEvents.length - 1]);
-						if (latestEvent === CopilotPRStatus.None) {
-							if (!COPILOT_ACCOUNTS[pr.author.login]) {
-								continue;
-							}
-							latestEvent = CopilotPRStatus.Started;
+					for (const pr of response.items) {
+						pullRequests.set(this.copilotStateModel.makeKey(pr.remote.owner, pr.remote.repositoryName, pr.number), pr);
+					}
+				}
+				for (const [key, pr] of pullRequests) {
+					unseenKeys.delete(key);
+					const copilotEvents = await pr.getCopilotTimelineEvents(false, !this.copilotStateModel.isInitialized);
+					let latestEvent = copilotEventToStatus(copilotEvents[copilotEvents.length - 1]);
+					if (latestEvent === CopilotPRStatus.None) {
+						if (!COPILOT_ACCOUNTS[pr.author.login]) {
+							continue;
 						}
-						const lastStatus = this.copilotStateModel.get(pr.remote.owner, pr.remote.repositoryName, pr.number) ?? CopilotPRStatus.None;
-						if (latestEvent !== lastStatus) {
-							changes.push({ item: pr, status: latestEvent });
-						}
+						latestEvent = CopilotPRStatus.Started;
+					}
+					const lastStatus = this.copilotStateModel.get(pr.remote.owner, pr.remote.repositoryName, pr.number) ?? CopilotPRStatus.None;
+					if (latestEvent !== lastStatus) {
+						changes.push({ item: pr, status: latestEvent });
 					}
 				}
 				for (const key of unseenKeys) {

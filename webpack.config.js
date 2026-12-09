@@ -21,7 +21,7 @@ const webpack = require('webpack');
 async function resolveTSConfig(configFile) {
 	const data = await new Promise((resolve, reject) => {
 		execFile(
-			'yarn',
+			'npx',
 			['tsc', `-p ${configFile}`, '--showConfig'],
 			{ cwd: __dirname, encoding: 'utf8', shell: true },
 			function (error, stdout, stderr) {
@@ -236,8 +236,8 @@ async function getExtensionConfig(target, mode, env) {
 		// Add main test runner
 		entry['test/index'] = './src/test/index.ts';
 
-		// Add individual test files as separate entry points
-		const testFiles = glob.sync('src/test/**/*.test.ts', { cwd: __dirname });
+		// CLI script tests run unbundled with test:scripts, not in the extension host.
+		const testFiles = glob.sync('src/test/**/*.test.ts', { cwd: __dirname, ignore: ['src/test/scripts/**'] });
 		testFiles.forEach(testFile => {
 			// Convert src/test/github/utils.test.ts -> test/github/utils.test
 			const entryName = testFile.replace('src/', '').replace('.ts', '');
@@ -347,6 +347,7 @@ async function getExtensionConfig(target, mode, env) {
 					? {
 						'node-fetch': 'cross-fetch',
 						'../env/node/net': path.resolve(__dirname, 'src', 'env', 'browser', 'net'),
+						'../env/node/fs': path.resolve(__dirname, 'src', 'env', 'browser', 'fs'),
 						'../env/node/ssh': path.resolve(__dirname, 'src', 'env', 'browser', 'ssh'),
 						'../../env/node/ssh': path.resolve(__dirname, 'src', 'env', 'browser', 'ssh'),
 						'./env/node/gitProviders/api': path.resolve(
@@ -369,6 +370,7 @@ async function getExtensionConfig(target, mode, env) {
 						path: require.resolve('path-browserify'),
 						stream: require.resolve("stream-browserify"),
 						url: false,
+						vm: false,
 						'assert': require.resolve('assert'),
 						'os': require.resolve('os-browserify/browser'),
 						"constants": require.resolve("constants-browserify"),

@@ -41,6 +41,7 @@ export interface PRUriParams {
 	status: GitChangeType;
 	remoteName: string;
 	previousFileName?: string;
+	submoduleContent?: string;
 }
 
 export function fromPRUri(uri: vscode.Uri): PRUriParams | undefined {
@@ -195,7 +196,7 @@ export async function asTempStorageURI(uri: vscode.Uri, repository: Repository):
 
 		if (ImageMimetypes.indexOf(mimetype) > -1) {
 			const contents = await repository.buffer(ref, absolutePath);
-			return TemporaryState.write(pathUtils.dirname(path), pathUtils.basename(path), contents);
+			return TemporaryState.write(pathUtils.dirname(path), pathUtils.basename(path), contents, false, repository.rootUri);
 		}
 	} catch (err) {
 		return;
@@ -288,6 +289,16 @@ export namespace DataUri {
 </svg>`;
 		const contents = Buffer.from(svgContent);
 		return asImageDataURI(contents);
+	}
+
+	/**
+	 * Checks if an avatar URL is from GitHub.com (as opposed to GitHub Enterprise).
+	 * GitHub.com avatar URLs contain 'githubusercontent.com', while enterprise avatar URLs do not.
+	 * @param avatarUrl The avatar URL to check
+	 * @returns true if the avatar is from GitHub.com, false otherwise
+	 */
+	export function isGitHubDotComAvatar(avatarUrl: string | undefined): boolean {
+		return avatarUrl?.includes('githubusercontent.com') ?? false;
 	}
 
 	export async function avatarCirclesAsImageDataUris(context: vscode.ExtensionContext, users: (IAccount | ITeam)[], height: number, width: number, localOnly?: boolean): Promise<(vscode.Uri | undefined)[]> {
@@ -455,7 +466,8 @@ export function toPRUri(
 	fileName: string,
 	base: boolean,
 	status: GitChangeType,
-	previousFileName?: string
+	previousFileName?: string,
+	submoduleContent?: string,
 ): vscode.Uri {
 	const params: PRUriParams = {
 		baseCommit: baseCommit,
@@ -465,7 +477,8 @@ export function toPRUri(
 		prNumber: pullRequestModel.number,
 		status: status,
 		remoteName: pullRequestModel.githubRepository.remote.remoteName,
-		previousFileName
+		previousFileName,
+		submoduleContent,
 	};
 
 	const path = uri.path;
@@ -639,7 +652,7 @@ export function fromRepoUri(uri: vscode.Uri): RepoUriParams | undefined {
 	} catch (e) { }
 }
 
-const ownerRegex = /^(?!-)(?!.*--)[a-zA-Z0-9-]+(?<!-)$/;
+const ownerRegex = /^(?!-)(?!.*--)[a-zA-Z0-9_-]+(?<!-)$/;
 const repoRegex = /^[a-zA-Z0-9_.-]+$/;
 
 function validateOpenWebviewParams(owner?: string, repo?: string, number?: string): boolean {
@@ -668,7 +681,8 @@ function validateOpenWebviewParams(owner?: string, repo?: string, number?: strin
 export enum UriHandlerPaths {
 	OpenIssueWebview = '/open-issue-webview',
 	OpenPullRequestWebview = '/open-pull-request-webview',
-	CheckoutPullRequest = '/checkout-pull-request'
+	CheckoutPullRequest = '/checkout-pull-request',
+	OpenPullRequestChanges = '/open-pull-request-changes'
 }
 
 export interface OpenIssueWebviewUriParams {
@@ -690,6 +704,27 @@ export function fromOpenIssueWebviewUri(uri: vscode.Uri): OpenIssueWebviewUriPar
 		return;
 	}
 	try {
+		// Check if the query uses the simplified format: uri=https://github.com/owner/repo/issues/number
+		const queryParams = new URLSearchParams(uri.query);
+		const uriParam = queryParams.get('uri');
+		if (uriParam) {
+			const issueUrlRegex = /^https?:\/\/github\.com\/(?<owner>[^\/]+)\/(?<repo>[^\/]+)\/issues\/(?<issueNumber>\d+)$/;
+			const match = issueUrlRegex.exec(uriParam);
+			if (match && match.groups) {
+				const { owner, repo, issueNumber } = match.groups;
+				const params = {
+					owner,
+					repo,
+					issueNumber: parseInt(issueNumber, 10)
+				};
+				if (!validateOpenWebviewParams(params.owner, params.repo, params.issueNumber.toString())) {
+					return;
+				}
+				return params;
+			}
+		}
+
+		// Fall back to the old JSON format for backward compatibility
 		const query = JSON.parse(uri.query.split('&')[0]);
 		if (!validateOpenWebviewParams(query.owner, query.repo, query.issueNumber)) {
 			return;
@@ -709,11 +744,16 @@ export async function toOpenPullRequestWebviewUri(params: OpenPullRequestWebview
 	return vscode.env.asExternalUri(vscode.Uri.from({ scheme: vscode.env.uriScheme, authority: EXTENSION_ID, path: UriHandlerPaths.OpenPullRequestWebview, query }));
 }
 
+export async function toOpenPullRequestChangesUri(params: OpenPullRequestWebviewUriParams): Promise<vscode.Uri> {
+	const query = JSON.stringify(params);
+	return vscode.env.asExternalUri(vscode.Uri.from({ scheme: vscode.env.uriScheme, authority: EXTENSION_ID, path: UriHandlerPaths.OpenPullRequestChanges, query }));
+}
+
 export function fromOpenOrCheckoutPullRequestWebviewUri(uri: vscode.Uri): OpenPullRequestWebviewUriParams | undefined {
 	if (compareIgnoreCase(uri.authority, EXTENSION_ID) !== 0) {
 		return;
 	}
-	if (uri.path !== UriHandlerPaths.OpenPullRequestWebview && uri.path !== UriHandlerPaths.CheckoutPullRequest) {
+	if (uri.path !== UriHandlerPaths.OpenPullRequestWebview && uri.path !== UriHandlerPaths.CheckoutPullRequest && uri.path !== UriHandlerPaths.OpenPullRequestChanges) {
 		return;
 	}
 	try {
@@ -783,7 +823,8 @@ export enum Schemes {
 	Git = 'git', // File content from the git extension
 	PRQuery = 'prquery', // PR query tree item
 	GitHubCommit = 'githubcommit', // file content from GitHub for a commit
-	CommitsNode = 'commitsnode' // Commits tree node, for decorations
+	CommitsNode = 'commitsnode', // Commits tree node, for decorations
+	CheckRunLog = 'checkrunlog' // Check run log content
 }
 
 export function resolvePath(from: vscode.Uri, to: string) {

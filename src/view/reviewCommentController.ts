@@ -9,7 +9,7 @@ import * as vscode from 'vscode';
 import { Repository } from '../api/api';
 import { GitApiImpl } from '../api/api1';
 import { CommentHandler, registerCommentHandler, unregisterCommentHandler } from '../commentHandlerResolver';
-import { CommentControllerBase } from './commentControllBase';
+import { CommentControllerBase, COPILOT_COMMENT_MENTION } from './commentControllBase';
 import { RemoteFileChangeModel } from './fileChangeModel';
 import { ReviewManager } from './reviewManager';
 import { ReviewModel } from './reviewModel';
@@ -49,7 +49,7 @@ export interface SuggestionInformation {
 
 export class ReviewCommentController extends CommentControllerBase implements CommentHandler, vscode.CommentingRangeProvider2, CommentReactionHandler {
 	private static readonly ID = 'ReviewCommentController';
-	private static readonly PREFIX = 'github-review';
+	static readonly PREFIX = 'github-review';
 	private _commentHandlerId: string;
 
 	// Note: marked as protected so that tests can verify caches have been updated correctly without breaking type safety
@@ -74,7 +74,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 		super(folderRepoManager, telemetry);
 		this._context = this._folderRepoManager.context;
 		this._commentController = this._register(vscode.comments.createCommentController(
-			`${ReviewCommentController.PREFIX}-${folderRepoManager.activePullRequest?.remote.owner}-${folderRepoManager.activePullRequest?.remote.owner}-${folderRepoManager.activePullRequest!.number}`,
+			`${ReviewCommentController.PREFIX}-${folderRepoManager.activePullRequest!.remote.owner}-${folderRepoManager.activePullRequest!.remote.repositoryName}-${folderRepoManager.activePullRequest!.number}`,
 			vscode.l10n.t('Pull Request ({0})', folderRepoManager.activePullRequest!.title),
 		));
 		this._commentController.commentingRangeProvider = this as vscode.CommentingRangeProvider;
@@ -194,7 +194,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 
 		const threadsByPath = groupBy(reviewThreads, thread => thread.path);
 
-		Object.keys(threadsByPath).forEach(path => {
+		await Promise.all(Object.keys(threadsByPath).map(async path => {
 			const threads = threadsByPath[path];
 			const firstThread = threads[0];
 			if (firstThread) {
@@ -217,13 +217,12 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 					}
 				});
 
-				Promise.all(threadPromises);
-
 				this._workspaceFileChangeCommentThreads[path] = rightSideCommentThreads;
 				this._reviewSchemeFileChangeCommentThreads[path] = leftSideThreads;
 				this._obsoleteFileChangeCommentThreads[path] = outdatedCommentThreads;
+				await Promise.all(threadPromises);
 			}
-		});
+		}));
 		this.updateResourcesWithCommentingRanges();
 	}
 
@@ -280,6 +279,17 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 				for (const thread of e.added) {
 					const { path } = thread;
 
+					// Defensive: if a comment thread for this review thread id already exists in any of the
+					// thread maps (e.g. because doInitializeCommentThreads already created it from the cache
+					// before this event was processed), update it in place instead of creating a duplicate
+					// VS Code comment thread.
+					const existingMatch = this._findMatchingThread(thread);
+					if (existingMatch.index > -1) {
+						const matchingThread = existingMatch.threadMap[thread.path][existingMatch.index];
+						updateThread(this._context, matchingThread, thread, githubRepositories);
+						continue;
+					}
+
 					const index = await arrayFindIndexAsync(this._pendingCommentThreadAdds, async t => {
 						const fileName = this._folderRepoManager.gitRelativeRootPath(t.uri.path);
 						if (fileName !== thread.path) {
@@ -297,7 +307,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 						newThread = this._pendingCommentThreadAdds[index];
 						newThread.gitHubThreadId = thread.id;
 						newThread.comments = thread.comments.map(c => new GHPRComment(this._context, c, newThread, githubRepositories));
-						updateThreadWithRange(this._context, newThread, thread, githubRepositories);
+						updateThreadWithRange(this._context, newThread, thread, githubRepositories, undefined, true);
 						this._pendingCommentThreadAdds.splice(index, 1);
 					} else {
 						const fullPath = nodePath.join(this._repository.rootUri.path, path).replace(/\\/g, '/');
@@ -358,13 +368,16 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 		let index = threadMap[thread.path]?.findIndex(t => t.gitHubThreadId === thread.id) ?? -1;
 		if ((index === -1) && thread.isOutdated) {
 			// The thread has become outdated and needs to be moved to the obsolete threads.
-			index = this._workspaceFileChangeCommentThreads[thread.path]?.findIndex(t => t.gitHubThreadId === thread.id) ?? -1;
-			if (index > -1) {
-				const matchingThread = this._workspaceFileChangeCommentThreads[thread.path]!.splice(index, 1)[0];
+			const workspaceIndex = this._workspaceFileChangeCommentThreads[thread.path]?.findIndex(t => t.gitHubThreadId === thread.id) ?? -1;
+			if (workspaceIndex > -1) {
+				const matchingThread = this._workspaceFileChangeCommentThreads[thread.path]!.splice(workspaceIndex, 1)[0];
 				if (!this._obsoleteFileChangeCommentThreads[thread.path]) {
 					this._obsoleteFileChangeCommentThreads[thread.path] = [];
 				}
 				this._obsoleteFileChangeCommentThreads[thread.path]!.push(matchingThread);
+				// `threadMap` already references `_obsoleteFileChangeCommentThreads`; the matching
+				// thread is now the last element of the obsolete array for this path.
+				index = this._obsoleteFileChangeCommentThreads[thread.path]!.length - 1;
 			}
 		}
 		return { threadMap, index };
@@ -723,7 +736,10 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 
 	public async openReview(): Promise<void> {
 		await this._reviewManager.openDescription();
-		PullRequestOverviewPanel.scrollToReview();
+		const pr = this._folderRepoManager.activePullRequest;
+		if (pr) {
+			PullRequestOverviewPanel.scrollToReview(pr.remote.owner, pr.remote.repositoryName, pr.number);
+		}
 	}
 
 	// #endregion
@@ -765,7 +781,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 		input: string,
 		isSingleComment: boolean,
 		inDraft?: boolean,
-	): Promise<void> {
+	): Promise<boolean> {
 		if (!this._folderRepoManager.activePullRequest) {
 			throw new Error('Cannot create comment without an active pull request.');
 		}
@@ -814,11 +830,16 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 			} else {
 				const comment = thread.comments[0];
 				if (comment instanceof GHPRComment) {
-					await this._folderRepoManager.activePullRequest.createCommentReply(
+					// The model has already warned the user if the reply couldn't be created.
+					const reply = await this._folderRepoManager.activePullRequest.createCommentReply(
 						input,
 						comment.rawComment.graphNodeId,
 						isSingleComment,
 					);
+					if (!reply) {
+						this.reopenTemporaryComment(thread, temporaryCommentId);
+						return false;
+					}
 				} else {
 					throw new Error('Cannot reply to temporary comment');
 				}
@@ -827,6 +848,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 			if (isSingleComment) {
 				await this._folderRepoManager.activePullRequest.submitReview();
 			}
+			return true;
 		} catch (e) {
 			if (e.graphQLErrors?.length && e.graphQLErrors[0].type === 'NOT_FOUND') {
 				vscode.window.showWarningMessage('The comment that you\'re replying to was deleted. Refresh to update.', 'Refresh').then(result => {
@@ -838,13 +860,8 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 				vscode.window.showErrorMessage(`Creating comment failed: ${e}`);
 			}
 
-			thread.comments = thread.comments.map(c => {
-				if (c instanceof TemporaryComment && c.id === temporaryCommentId) {
-					c.mode = vscode.CommentMode.Editing;
-				}
-
-				return c;
-			});
+			this.reopenTemporaryComment(thread, temporaryCommentId);
+			return false;
 		}
 	}
 
@@ -868,18 +885,18 @@ ${suggestionInformation.suggestionContent}
 		);
 	}
 
-	private async createCommentOnResolve(thread: GHPRCommentThread, input: string): Promise<void> {
+	private async createCommentOnResolve(thread: GHPRCommentThread, input: string): Promise<boolean> {
 		if (!this._folderRepoManager.activePullRequest) {
 			throw new Error('Cannot create comment on resolve without an active pull request.');
 		}
 		const pendingReviewId = await this._folderRepoManager.activePullRequest.getPendingReviewId();
-		await this.createOrReplyComment(thread, input, !pendingReviewId);
+		return this.createOrReplyComment(thread, input, !pendingReviewId);
 	}
 
 	async resolveReviewThread(thread: GHPRCommentThread, input?: string): Promise<void> {
 		try {
-			if (input) {
-				await this.createCommentOnResolve(thread, input);
+			if (input && !await this.createCommentOnResolve(thread, input)) {
+				return;
 			}
 
 			await this._folderRepoManager.activePullRequest!.resolveReviewThread(thread.gitHubThreadId);
@@ -890,8 +907,8 @@ ${suggestionInformation.suggestionContent}
 
 	async unresolveReviewThread(thread: GHPRCommentThread, input?: string): Promise<void> {
 		try {
-			if (input) {
-				await this.createCommentOnResolve(thread, input);
+			if (input && !await this.createCommentOnResolve(thread, input)) {
+				return;
 			}
 
 			await this._folderRepoManager.activePullRequest!.unresolveReviewThread(thread.gitHubThreadId);
@@ -985,7 +1002,14 @@ ${suggestionInformation.suggestionContent}
 				);
 			}
 		} catch (e) {
-			throw new Error(formatError(e));
+			// Ignore permission errors when removing reactions due to race conditions
+			// See: https://github.com/microsoft/vscode/issues/69321
+			const errorMessage = formatError(e);
+			if (errorMessage.includes('does not have the correct permissions to execute `RemoveReaction`')) {
+				// Silently ignore this error - it occurs when quickly toggling reactions
+				return;
+			}
+			throw new Error(errorMessage);
 		}
 	}
 
@@ -1004,6 +1028,24 @@ ${suggestionInformation.suggestionContent}
 		}
 		await editor.edit(builder => {
 			builder.replace(range.with(undefined, editor.document.lineAt(range.end.line).range.end), suggestion);
+		});
+	}
+
+	/**
+	 * Returns true when a file-comment widget for this controller has unsaved draft text.
+	 * Used to warn before disposing the controller (e.g. when a PR is merged).
+	 */
+	public hasUnsavedCommentDrafts(): boolean {
+		const controllerId = this._commentController.id;
+		const autoMention = COPILOT_COMMENT_MENTION.trim();
+		return vscode.workspace.textDocuments.some(document => {
+			// Comment input URIs use the controller id as the authority, exactly.
+			if (document.uri.scheme !== Schemes.Comment || document.uri.authority !== controllerId) {
+				return false;
+			}
+			const text = document.getText().trim();
+			// tryAddCopilotMention inserts this into empty boxes; it is not a user draft.
+			return text.length > 0 && text !== autoMention;
 		});
 	}
 

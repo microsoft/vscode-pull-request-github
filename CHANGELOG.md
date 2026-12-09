@@ -6,6 +6,546 @@
 
 - Customizable PR checkout branch names with the `githubPullRequests.pullRequestCheckoutBranchTitle` setting. This allows you to configure the branch name pattern when checking out pull requests, similar to the existing `githubIssues.issueBranchTitle` setting for issues. Supported variables include `${owner}`, `${number}`, `${title}`, and `${sanitizedLowercaseTitle}`. The default value is `pr/${owner}/${number}`.
 
+## 0.186.0
+
+### Changes
+
+- Projects can now be viewed and edited on GitHub Enterprise Server pull requests and issues. The minimum supported GitHub Enterprise Server version is now 3.15.
+- Opening a GitHub pull request or issue link to the side (for example with Alt+click or Alt+Enter in Quick Open) now opens or reveals the overview beside the active editor.
+- Dismissed reviews in the pull request overview timeline now show their state before dismissal (such as "previously approved" or "previously requested changes").
+- The merge section of the pull request overview uses warning icons when merging is only waiting for approvals or required checks, reserving error icons for failed checks or requested changes.
+
+### Fixes
+
+- GitHub Issues and Pull Requests attachment pickers in the Agents window intermittently show only "Go back". https://github.com/microsoft/vscode-pull-request-github/issues/9259
+- Repeated stack eligibility warning when creating pull requests from a fork with a different name. https://github.com/microsoft/vscode-pull-request-github/issues/9099
+- Notifications can use the wrong account when signed in to both GitHub.com and GitHub Enterprise. https://github.com/microsoft/vscode-pull-request-github/pull/9258
+- Bottom corners are clipped on empty review headers, pending review forms, and collapsed review threads in the pull request overview. https://github.com/microsoft/vscode-pull-request-github/pull/9249
+
+## 0.184.0
+
+### Changes
+
+- The merge section of the pull request overview starts with a summary of whether the pull request can be merged and, if it can't, what's blocking it.
+- The description in the pull request and issue overviews can be collapsed. Whether it's collapsed is remembered for the next pull request or issue you open.
+- Buttons and other actions in the pull request and issue overviews and the sidebar are disabled and show progress while they run.
+
+### Fixes
+
+- Rendering bugs in the checks section of the pull request overview, such as a doubled bottom border. https://github.com/microsoft/vscode-pull-request-github/issues/9216
+- The Metadata tab of the tabbed pull request overview is missing dividers. https://github.com/microsoft/vscode-pull-request-github/issues/9217
+
+## 0.182.0
+
+### Changes
+
+- The experimental tabbed pull request overview can now be enabled everywhere with `githubPullRequests.experimental.overviewTabs` set to `true`, or only in the Agents window with `"agents"`. This replaces `githubPullRequests.experimental.agentsOverviewTabs`.
+- The tabbed pull request overview offers actions to prefill chat with a request to address unresolved review comments or fix failed checks.
+
+## 0.180.0
+
+### Changes
+
+- When GitHub Actions workflows are waiting for a maintainer's approval, such as for a pull request from a first-time contributor, the checks section of the pull request overview has an "Approve workflows to run" button.
+- Comments and other timeline items in the pull request overview use the full width once they're below the sidebar, and the overview switches to a single column below 1000px wide instead of 768px.
+- The pull request overview in the Agents window doesn't show the checkout button.
+- In the Agents window, the pull request overview can be split into Timeline, Checks/Merge, and Metadata tabs with the experimental setting `"githubPullRequests.experimental.agentsOverviewTabs"`. The Timeline tab shows the number of unresolved conversations, and the Checks/Merge tab shows whether the pull request is ready to merge.
+
+### Fixes
+
+- Pull requests fail to open when a review comment's commit is null: "Cannot read properties of null (reading 'oid')". https://github.com/microsoft/vscode-pull-request-github/issues/9159
+- Opening a comment's file from the pull request overview in the Agents window fails. https://github.com/microsoft/vscode-pull-request-github/pull/9186
+
+**_Thank You_**
+
+* [@hungud (Uong Dong Hung)](https://github.com/hungud): Handle null review comment commit in parseGraphQLComment [PR #9168](https://github.com/microsoft/vscode-pull-request-github/pull/9168)
+
+## 0.178.0
+
+### Changes
+
+- "Changes since last review" no longer includes changes from merge commits, matching GitHub's web view.
+- Branch names in the pull request overview header are shorter: the owner is only shown for pull requests from forks, and the repository name is only shown in workspaces with multiple GitHub repositories.
+
+### Fixes
+
+- Headings, lists, and inline code in pull request descriptions and comments don't match GitHub's markdown styles. https://github.com/microsoft/vscode-pull-request-github/pull/9171
+- Opening all changes of a pull request fails for repositories that aren't open in the workspace. https://github.com/microsoft/vscode-pull-request-github/pull/9163
+- The branch deletion dialog after merging makes "Delete All" look like it deletes the repository, and deleting both branches without "Delete All" takes two trips through the dialog. https://github.com/microsoft/vscode-pull-request-github/issues/9060
+- There's no guidance when a repository can't be accessed because the workspace uses the wrong one of multiple signed-in GitHub accounts. https://github.com/microsoft/vscode-pull-request-github/issues/7745
+
+## 0.176.1
+
+### Fixes
+
+- [github.dev] 0.176.0: Pull Requests view missing and PR info fails to open (0.174.0 works). https://github.com/microsoft/vscode-pull-request-github/issues/9162
+
+## 0.176.0
+
+### Changes
+
+- The pull request overview timeline shows more events, including label, milestone, and title changes, review requests and dismissals, draft and ready-for-review changes, force pushes, branch restores, auto-merge changes, and merge queue updates.
+- Pull request description templates support issue variables such as `${issueTitle}`, `${issueNumber}`, and `${issueNumberLabel}`, filled in from the issue associated with the branch by "Start Working on Issue".
+- Add a "Comment and Resolve" button to review comment threads.
+- Queries in the Pull Requests view can refresh automatically. Set `"githubPullRequests.autoRefreshQueries"` to the refresh interval in seconds.
+- SAML error dialogs include a "Reauthenticate" button.
+- When you stack pull requests, you're prompted to disable auto-merge on any pull request in the stack that has it enabled.
+- Local pull request discovery reads Git config once instead of once per branch.
+
+### Fixes
+
+- The stack suggestion banner's close button doesn't stay in the upper right when resized. https://github.com/microsoft/vscode-pull-request-github/issues/9111
+- The stack suggestion banner can cause the pull request overview to flicker or jump vertically. https://github.com/microsoft/vscode-pull-request-github/issues/9102
+- The "Merge stack" action shows even when it won't merge the entire stack. https://github.com/microsoft/vscode-pull-request-github/issues/9101
+- "Open original file" isn't available for deleted files. https://github.com/microsoft/vscode-pull-request-github/issues/9030
+- Checkout Pull Request in Worktree fails for pull requests from forks. https://github.com/microsoft/vscode-pull-request-github/issues/8983
+- Opening a submodule bump in the pull request changes view fails with "Unable to read file ... that is actually a directory". https://github.com/microsoft/vscode-pull-request-github/issues/8981
+- The `activePullRequest` tool misses the open pull request for the current checked-out branch. https://github.com/microsoft/vscode-pull-request-github/issues/8965
+- Unable to convert pull request to draft: "Cannot read properties of null (reading 'pullRequest')". https://github.com/microsoft/vscode-pull-request-github/issues/8961
+- Signing out triggers a sign-in request in each window. https://github.com/microsoft/vscode-pull-request-github/issues/8951
+- GitHub search tool returns zero matching issues despite there being many. https://github.com/microsoft/vscode-pull-request-github/issues/8930
+- GitHub Enterprise sign-in prompt is missing when the repository has a GitHub-style remote but `github-enterprise.uri` is unset. https://github.com/microsoft/vscode-pull-request-github/issues/8874
+- Continuously trying to push changes when creating a pull request. https://github.com/microsoft/vscode-pull-request-github/issues/8748
+- Branches are associated with stale closed pull requests through their tracked upstream branch. https://github.com/microsoft/vscode-pull-request-github/issues/8676
+- In-progress comments are lost when review mode is cleared after a pull request is merged. https://github.com/microsoft/vscode-pull-request-github/issues/7556
+- Files in a pull request are opened by absolute path and not treated as the same file as the one in the workspace. https://github.com/microsoft/vscode-pull-request-github/issues/6712
+- "Start Working on Issue" doesn't use the right remote when checking out the topic branch. https://github.com/microsoft/vscode-pull-request-github/issues/6661
+- Copilot pull request information shows on queries that exclude Copilot, such as those using `-author:copilot`, in the Pull Requests view.
+- Orphaned stack update worktrees aren't cleaned up on macOS.
+
+**_Thank You_**
+
+* [@diptomistry (Diptajoy Mistry)](https://github.com/diptomistry): Warn before clearing review mode when unsaved comment drafts exist [PR #9043](https://github.com/microsoft/vscode-pull-request-github/pull/9043)
+* [@kinqsradio (Anh Dang)](https://github.com/kinqsradio): Fix orphan stack worktree cleanup through macOS path aliases [PR #9100](https://github.com/microsoft/vscode-pull-request-github/pull/9100)
+* [@tamird (Tamir Duberstein)](https://github.com/tamird): Batch Git config reads for branch operations [PR #8978](https://github.com/microsoft/vscode-pull-request-github/pull/8978)
+
+## 0.174.0
+
+### Changes
+
+- The "Update stack" action now uses the GitHub API to update a stacked pull request when possible, so you no longer need to have a pull request from the stack checked out.
+- The pull request overview shows a banner offering to create a stack when the pull request's branches line up with other open pull requests that aren't stacked yet.
+![PR can be stacked](./documentation/changelog/0.174.0/pull_can_stack_banner.png)
+- Polished the "Unstack", "Hide", and "Update stack" buttons in the pull request overview.
+- The changes editor opened from the pull request overview now uses the same title as the overview tab.
+- Hide redundant tools and skills in the Agents window.
+
+### Fixes
+
+- Plugin no longer gives access to GitHub issues while using personal account. https://github.com/microsoft/vscode-pull-request-github/issues/9064
+- Re-requesting a review from Copilot doesn't work. https://github.com/microsoft/vscode-pull-request-github/pull/9089
+- Checkout button doesn't work in a restored pull request overview. https://github.com/microsoft/vscode-pull-request-github/pull/9088
+- The "Update stack" button doesn't show in the pull request overview until it's refreshed. https://github.com/microsoft/vscode-pull-request-github/pull/9086
+- Comment button isn't disabled while an attestation commit is being added during approval. https://github.com/microsoft/vscode-pull-request-github/pull/9078
+
+## 0.172.0
+
+### Changes
+
+- The "Update stack" action now handles merge conflicts in stacked pull requests. When a rebase hits a conflict, you're guided to resolve it in the Source Control view, then continue or abort the rebase.
+
+### Fixes
+
+- Asked to delete remote branch manually after merging a pull request. https://github.com/microsoft/vscode-pull-request-github/issues/8966
+- Webview message reply callbacks are retained for the lifetime of the webview instead of being released when each request completes.
+
+## 0.170.0
+
+### Changes
+
+- Add an "Update stack" action to the pull request overview, which rebases the branches in a stacked pull request onto their updated bases and pushes them. Requires that one of the PRs in the stack be checked out, and is still limited only to stacks that don't contain merge conflicts.
+
+### Fixes
+
+- Copilot pull request state polling throws `RangeError: Invalid array length` while accumulating paginated results. https://github.com/microsoft/vscode-pull-request-github/issues/9023
+- Issue links in overview HTML are emitted with an extra quote in href. https://github.com/microsoft/vscode-pull-request-github/issues/9022
+- Issue links wait on redundant serial GraphQL queries. https://github.com/microsoft/vscode-pull-request-github/issues/8979
+- Clicking the pull request number opens two GitHub tabs since 0.166.0. https://github.com/microsoft/vscode-pull-request-github/issues/8955
+- Pull request overview remains stuck checking mergeability after an `UNKNOWN` response. https://github.com/microsoft/vscode-pull-request-github/issues/8953
+
+**_Thank You_**
+
+* [@L4XB (Lukas)](https://github.com/L4XB): Don't open two browser tabs when clicking the pull request number [PR #8962](https://github.com/microsoft/vscode-pull-request-github/pull/8962)
+* [@strawberry-little-bear](https://github.com/strawberry-little-bear): Fix malformed issue links in overview HTML [PR #9025](https://github.com/microsoft/vscode-pull-request-github/pull/9025)
+* [@vsharha (Viktor Sharha)](https://github.com/vsharha): Fix mergeability polling in pull request overview [PR #8954](https://github.com/microsoft/vscode-pull-request-github/pull/8954)
+
+## 0.168.0
+
+### Changes
+
+- Add support for stacked pull requests. Set `githubPullRequests.experimental.stacks` to `true` to enable this feature.
+
+![Add existing pull requests to stack](./documentation/changelog/0.168.0/add-prs-to-stack.png)
+
+![Stack shows in pull request webview](./documentation/changelog/0.168.0/show-pr-stack-in-webview.png)
+
+![Unstack all pull requests in a stack](./documentation/changelog/0.168.0/unstack-a-stack.png)
+
+- Show branch deletion options in a modal dialog after merging a pull request.
+- Support configuring and selecting between multiple GitHub Enterprise instances.
+
+### Fixes
+
+- Multiple accounts don't work for any but the first account added. https://github.com/microsoft/vscode-pull-request-github/issues/8789
+
+## 0.166.1
+
+### Fixes
+
+- Fall back to the browser when a GitHub link cannot be resolved. https://github.com/microsoft/vscode-pull-request-github/issues/8959
+
+## 0.166.0
+
+### Changes
+
+- Speed up opening pull request webviews.
+- Always show abbreviated commit SHAs in the pull request commits tree.
+- Open canonical GitHub pull request and issue URLs in the Pull Requests extension. Can be toggled with `githubPullRequests.openPullLinks`.
+
+### Fixes
+
+- Pressing a pull request link in the Agents window doesn't open the browser. https://github.com/microsoft/vscode-pull-request-github/issues/8934
+- Renamed file with no content changes is shown as a 100% new file in the pull request diff. https://github.com/microsoft/vscode-pull-request-github/issues/8893
+- No prompt to delete the local branch and switch back when GitHub automatically deletes a merged pull request's remote branch. https://github.com/microsoft/vscode-pull-request-github/issues/8892
+- Fix review comment loading when falling back to legacy GraphQL queries.
+- Retry loading review comments with smaller page sizes when GitHub returns an HTTP 502 response.
+
+**_Thank You_**
+
+* [@jameswilmiller (James Miller)](https://github.com/jameswilmiller): Always show abbreviated commit SHAs in the pull request commits tree. [PR #8840](https://github.com/microsoft/vscode-pull-request-github/pull/8840)
+* [@tamird (Tamir Duberstein)](https://github.com/tamird): Fix review comment loading when falling back to legacy GraphQL queries. [PR #8889](https://github.com/microsoft/vscode-pull-request-github/pull/8889)
+* [@tamird (Tamir Duberstein)](https://github.com/tamird): Retry loading review comments with smaller page sizes when GitHub returns an HTTP 502 response. [PR #8890](https://github.com/microsoft/vscode-pull-request-github/pull/8890)
+
+## 0.164.0
+
+### Fixes
+
+- "Checkout Pull Request" creates a `pr/<author>/<number>` branch when the local branch is only behind the remote. https://github.com/microsoft/vscode-pull-request-github/issues/8900
+- Blame hover and PR-defaults polling fail with "is not a GitHub repo" when a branch upstream is a local sibling branch. https://github.com/microsoft/vscode-pull-request-github/issues/8888
+- "Checkout Pull Request by Number" should match the exact PR number. https://github.com/microsoft/vscode-pull-request-github/issues/8881
+- Unable to add comments on diff files in workspaces with more than one PR in review. https://github.com/microsoft/vscode-pull-request-github/issues/8861
+- Code review summary content lost. https://github.com/microsoft/vscode-pull-request-github/issues/3931
+- Dead or inaccessible repositories in multi-folder workspaces cause endless 404 retries and exhaust the internal API call limit. https://github.com/microsoft/vscode-pull-request-github/issues/8883
+- `.git/config` accumulates duplicate `github-pr-owner-number` and `github-pr-base-branch` entries instead of replacing them. https://github.com/microsoft/vscode-pull-request-github/issues/8871
+- GHE.com data residency repository queries use the GitHub.com provider, causing the PR panel to show no pull requests. https://github.com/microsoft/vscode-pull-request-github/issues/8868
+- GitHub Pull Requests icon keeps disappearing from the VS Code activity bar. https://github.com/microsoft/vscode-pull-request-github/issues/8830
+
+## 0.162.0
+
+### Changes
+
+- Confirm before discarding pull request creation with unsaved changes. This can be disabled with the `"githubPullRequests.showCreatePullRequestCancelConfirmation"` setting.
+
+**_Thank You_**
+
+* [@Eiji-Kudo (Eiji)](https://github.com/Eiji-Kudo): Fix the Files node parent in the pull request changes tree. [PR #8846](https://github.com/microsoft/vscode-pull-request-github/pull/8846)
+
+## 0.160.0
+
+### Changes
+
+- Added a `"githubIssues.issueCompletionFormatEditor"` setting to control the format of issue completions in the editor, mirroring the existing `"githubIssues.issueCompletionFormatScm"` setting. It defaults to `${issueNumberLabel}`, which inserts only the issue number (e.g. `#421`) so that GitHub's auto-close references keep working.
+
+### Fixes
+
+- "Delete local branches" is showing branches that have already been deleted. https://github.com/microsoft/vscode-pull-request-github/issues/8815
+
+## 0.158.0
+
+### Changes
+
+- Display verified badges for commits in the pull request timeline.
+- Adopt the updated chat context API.
+
+### Fixes
+
+- Correctly account for required approving reviews when determining whether a pull request is ready to merge.
+
+## 0.156.0
+
+### Fixes
+
+- Attestation commit shows poorly on web. https://github.com/microsoft/vscode-pull-request-github/issues/8816
+- PR shows green checkmark for ready to commit even though branch protection policy is not met yet (review pending). https://github.com/microsoft/vscode-pull-request-github/issues/8813
+- Link to an issue doesn't work. https://github.com/microsoft/vscode-pull-request-github/issues/8774
+
+**_Thank You_**
+
+* [@kamil-gwozdz (kamil-gwozdz)](https://github.com/kamil-gwozdz): Remove the `rateLimit` selection from the MaxPullRequest GraphQL query. [PR #8812](https://github.com/microsoft/vscode-pull-request-github/pull/8812)
+
+## 0.154.0
+
+### Changes
+
+- Back off polling for pull request updates when no changes are found, reducing unnecessary requests.
+
+## 0.152.0
+
+### Fixes
+
+- Upload file renders on top of text in the input. https://github.com/microsoft/vscode-pull-request-github/issues/8776
+
+## 0.150.0
+
+### Fixes
+
+- New PR title doesn't match behavior on github.com. https://github.com/microsoft/vscode-pull-request-github/issues/8771
+- PRs not shown in panel when workspace folder is a manually-created git worktree. https://github.com/microsoft/vscode-pull-request-github/issues/8756
+
+## 0.148.0
+
+### Changes
+
+- Contribute YAML schema validation for GitHub issue template files under `.github/ISSUE_TEMPLATE/`.
+
+### Fixes
+
+- Comments panel discards `<img>` alt attribute, renders "Image: image". https://github.com/microsoft/vscode-pull-request-github/issues/8760
+- Merge button shows a separator even when there are no extra options. https://github.com/microsoft/vscode-pull-request-github/issues/8759
+- URI handler rejects PR URLs with underscores in the owner name. https://github.com/microsoft/vscode-pull-request-github/issues/8758
+- PR description is reset if the branch push fails. https://github.com/microsoft/vscode-pull-request-github/issues/8678
+
+**_Thank You_**
+
+* [@Malix-Labs](https://github.com/Malix-Labs): Contribute YAML schema validation for GitHub issue templates [PR #8761](https://github.com/microsoft/vscode-pull-request-github/pull/8761)
+
+## 0.146.0
+
+### Changes
+
+- Trim `Co-authored-by` lines from the default PR description.
+
+### Fixes
+
+- "Bad credentials" error persists even after re-authenticating via browser. https://github.com/microsoft/vscode-pull-request-github/issues/8738
+- Comment shows twice in diff editor. https://github.com/microsoft/vscode-pull-request-github/issues/8736
+- Upload button overlays cursor / text in comment editor. https://github.com/microsoft/vscode-pull-request-github/issues/8735
+- Branches tracking a shared upstream incorrectly associated with stale closed PRs. https://github.com/microsoft/vscode-pull-request-github/issues/8676
+
+## 0.144.0
+
+### Changes
+
+- Support uploading images to pull requests with a button and with paste.
+
+![Use paste to upload an image](./documentation/changelog/0.144.0/upload-an-image.gif)
+
+- Use a more descriptive folder name when checking out pull requests in a worktree.
+- `"githubIssues.issueBranchTitle"` now supports the `${issueType}` template variable.
+
+### Fixes
+
+- VS Code hangs with "the upstream ref origin/master for branch master is not a github repo". https://github.com/microsoft/vscode-pull-request-github/issues/8729
+- `getAssignableUsers` and `getMentionableUsers` bypass `globalState` cache when fetch promise already exists. https://github.com/microsoft/vscode-pull-request-github/issues/8669
+- Bad Credentials error. https://github.com/microsoft/vscode-pull-request-github/issues/8603
+
+**_Thank You_**
+
+* [@MaxDNG](https://github.com/MaxDNG): Re-parent pulled-up directory children to ensure proper checkbox refresh [PR #8679](https://github.com/microsoft/vscode-pull-request-github/pull/8679)
+
+## 0.142.0
+
+### Changes
+
+- Display linked issue(s) in the Pull Request Overview.
+- Clean up GitHub API usage to reduce unnecessary calls, errors, and generally reduce load on GitHub.
+
+### Fixes
+
+- Issue sorting has different behavior for CLI created issues. https://github.com/microsoft/vscode-pull-request-github/issues/8703
+- Checked checkboxes (- [x]) are visually indistinguishable from unchecked ones. https://github.com/microsoft/vscode-pull-request-github/issues/8671
+
+**_Thank You_**
+
+* [@mohamedamara1](https://github.com/mohamedamara1): Display linked issue(s) from the PR Overview [PR #6835](https://github.com/microsoft/vscode-pull-request-github/pull/6835)
+
+## 0.140.0
+
+### Changes
+
+- New "Checkout Pull Request in Worktree" option added to the Pull Requests view context menu and the PR description view.
+
+### Fixes
+
+- `hasBranch` called with repository name (`pr.base.name`) instead of branch name (`pr.base.ref`) in `reviewManager.ts`. https://github.com/microsoft/vscode-pull-request-github/issues/8668
+
+**_Thank You_**
+
+* [@Will-hxw](https://github.com/Will-hxw): Use `pr.base.ref` instead of `pr.base.name` in `hasBranch` call [PR #8698](https://github.com/microsoft/vscode-pull-request-github/pull/8698)
+
+## 0.138.0
+
+### Fixes
+
+- Extension does not show all PR checks. https://github.com/microsoft/vscode-pull-request-github/issues/8640
+- File-scoped comment fails with "Error: File has been deleted". https://github.com/microsoft/vscode-pull-request-github/issues/8641
+- PR made without the UI is not linked to the existing branch. https://github.com/microsoft/vscode-pull-request-github/issues/8643
+
+## 0.136.0
+
+### Changes
+
+- Add tool to create pull requests.
+- Add tool to resolve review comments.
+- Offer to delete worktrees from the clean up command.
+- Include line numbers in "Apply suggestion using AI" context for code review comments.
+
+### Fixes
+
+- Resolving comments doesn't update state on server. https://github.com/microsoft/vscode-pull-request-github/issues/8649
+- PR description filled differently than on github.com. https://github.com/microsoft/vscode-pull-request-github/issues/8630
+- Can't checkout PR locally when already on the same branch. https://github.com/microsoft/vscode-pull-request-github/issues/8624
+- Parent folder checkbox not auto-checked when all children are marked as viewed. https://github.com/microsoft/vscode-pull-request-github/issues/8584
+- Escape file names in processed links.
+
+## 0.134.0
+
+### Changes
+
+- Branch names in the create PR view are now cached for faster target branch loading.
+- GitHub permalink links in PR and issue overview webviews now open the corresponding local file when the file exists in the workspace.
+
+### Fixes
+
+- Selecting a target branch when creating a PR is sometimes broken. https://github.com/microsoft/vscode-pull-request-github/issues/8627
+- "Apply suggestion using AI" for code comment reviews results in a redundant disclaimer suffix. https://github.com/microsoft/vscode-pull-request-github/issues/8605
+
+**_Thank You_**
+
+* [@Daniel-Aaron-Bloom](https://github.com/Daniel-Aaron-Bloom): Link to local file for permalinks in webview [PR #8583](https://github.com/microsoft/vscode-pull-request-github/pull/8583)
+
+## 0.132.2
+
+### Fixes
+
+- Button missing rounded corners on one side. https://github.com/microsoft/vscode-pull-request-github/issues/8609
+
+## 0.132.1
+
+### Fixes
+
+- Can't add multiline GitHub PR Comment because Inline Chat button covers Comment button. https://github.com/microsoft/vscode-pull-request-github/issues/8504
+- Deleting a worktree after merging a PR mixes the main branch with the worktree. https://github.com/microsoft/vscode-pull-request-github/issues/8519
+- Missing issue webview icon.
+
+## 0.132.0
+
+### Changes
+
+- When `"githubPullRequests.pullRequestDescription"` is set to `"branchName"`, the branch name is now "title-ized" (dashes and underscores replaced with spaces, words capitalized) to match the behavior on github.com.
+- Pull requests in the sidebar views can now show icons representing their status (open, closed, merged, draft) with the setting `"githubPullRequests.pullRequestAvatarDisplay"`.
+
+### Fixes
+
+- Update with merge commit feature not working. https://github.com/microsoft/vscode-pull-request-github/issues/8553
+- Avatar doesn't show in comment widget with GitHub Enterprise. https://github.com/microsoft/vscode-pull-request-github/issues/8550
+- Can't easily open PR to the right. https://github.com/microsoft/vscode-pull-request-github/issues/8537
+- Stale worktree repo entry persists in PR sidebar after worktree removal. https://github.com/microsoft/vscode-pull-request-github/issues/8525
+- Wrong list of files when creating PR. https://github.com/microsoft/vscode-pull-request-github/issues/8457
+- Element with id All Open (URL) is already registered. https://github.com/microsoft/vscode-pull-request-github/issues/8073
+
+## 0.130.0
+
+### Changes
+
+- Multiple PR and issue descriptions can be open at once.
+- Repositories without matching issues are now hidden in the Issues view.
+- The setting `githubPullRequests.autoRepositoryDetection` can be set to `true` to include repositories that are outside of the workspace.
+
+### Fixes
+
+- GitHub Pull Requests: Refresh Chat Sessions command remains available with disableAIFeature set to true. https://github.com/microsoft/vscode-pull-request-github/issues/8376
+- Share permalink as markdown on tab should use filename for link text. https://github.com/microsoft/vscode-pull-request-github/issues/4663
+- "Branch does not exist locally" while rebasing. https://github.com/microsoft/vscode-pull-request-github/issues/8487
+- Coding Agent UI: Closed pull requests are not detected as closed. https://github.com/microsoft/vscode-pull-request-github/issues/8482
+- The "Refresh Pull Request Comments" command does not work. https://github.com/microsoft/vscode-pull-request-github/issues/8445
+- Popup "delegate to agent" unremovable. https://github.com/microsoft/vscode-pull-request-github/issues/8496
+- There is no indicator of what repository the PR relates to. https://github.com/microsoft/vscode-pull-request-github/issues/8174
+- PR titles cropped unnecessarily. https://github.com/microsoft/vscode-pull-request-github/issues/8453
+- PR tool descriptions are not user-oriented. https://github.com/microsoft/vscode-pull-request-github/issues/8510
+- New "check out PR by number" is confusing. https://github.com/microsoft/vscode-pull-request-github/issues/8455
+- Refreshing PR does not refresh rerun status checks. https://github.com/microsoft/vscode-pull-request-github/issues/8449
+- Improve commit line break unwrapping. https://github.com/microsoft/vscode-pull-request-github/issues/8345
+
+**_Thank You_**
+
+* [@gvilums (Georgijs)](https://github.com/gvilums): Fix PR tree reveal errors for flat file layout [PR #8522](https://github.com/microsoft/vscode-pull-request-github/pull/8522)
+
+## 0.128.0
+
+### Changes
+
+- "Apply Suggestion with Copilot" is now available from the "Comments" view, in addition to the comment widget in the editor. When run from this context, it will open the Chat view.
+- When a PR branch is automatically deleted after merge, a notification is shown to inform you that the branch was deleted and you were switched to another branch.
+- The issue URL in the issue webview is now copyable via the right-click context menu.
+- The "Pull Request" status bar item reflects the currently selected repo when using `"scm.repositories.selectionMode": "single"`.
+
+### Fixes
+
+- timelineItem nodes can be null. https://github.com/microsoft/vscode-pull-request-github/issues/8447
+- Branch auto delete does not work with merge queues. https://github.com/microsoft/vscode-pull-request-github/issues/8435
+- Error: we couldn't find commit. https://github.com/microsoft/vscode-pull-request-github/issues/8401
+- Multi-diff button for current pull request is gone. https://github.com/microsoft/vscode-pull-request-github/issues/8387
+- Do not create notifications for copilot PRs which are in progress. https://github.com/microsoft/vscode-pull-request-github/issues/8380
+- Error viewing PR descriptions in ghe. https://github.com/microsoft/vscode-pull-request-github/issues/8378
+- Marking a file as viewed on an older commit marks the file as viewed for all versions of the file. https://github.com/microsoft/vscode-pull-request-github/issues/8313
+- Use the GH GraphQL API UpdatePullRequestBranch for pulling in updates when there are no conflicts. https://github.com/microsoft/vscode-pull-request-github/issues/8231
+- "Copilot started work" should not be the same message for CCA and CCR. https://github.com/microsoft/vscode-pull-request-github/issues/8211
+- "Edit Description" button does nothing when using the Create Issue From Selection command. https://github.com/microsoft/vscode-pull-request-github/issues/8184
+- Avatar does not show in PR details page. https://github.com/microsoft/vscode-pull-request-github/issues/8152
+
+## 0.126.0
+
+### Changes
+
+- A multi-diff editor can be opened for a pull request by URI. For example, `vscode-insiders://github.vscode-pull-request-github/open-pull-request-changes?uri=https://github.com/microsoft/vscode-css-languageservice/pull/460`.
+- There's an option to "Checkout on Codespace" from the pull request description webview.
+- ctrl/cmd + R when the pull request description webview is focused will refresh the webview.
+- You can "Reveal in Explorer" from files in the "Changes in Pull Request" view and the "Pull Requests" views.
+- Commit SHAs in PR file comments will be linkified.
+- Set `"githubPullRequests.pullRequestDescription": "branchName"` to have the pull request title pre-filled with the branch name when creating a new pull request.
+- The command "GitHub Issues: Open Issue on GitHub" can be used when your cursor is in an issue reference (e.g., `#1234`) in a text file to open the issue on GitHub.
+- Set `"githubPullRequests.commentExpandState": "collapsePreexisting"` to have pre-existing comments collapsed by default when opening a pull request description webview, while new comments remain expanded.
+- Choose which PR template to use when creating a new pull request (requires that `"githubPullRequests.pullRequestDescription": "template"` is set).
+
+![Button to change pull request template](./documentation/changelog/0.126.0/change-pr-template.png)
+
+- Metadata from issue templates (e.g., `assignees`, `labels`) is now applied when creating a new issue from a template.
+- Issues created from `TODO` comments are assigned to the current user by default.
+- `"githubPullRequests.createOnPublishBranch"` can be set to `"always"` to always create a pull request when publishing a branch.
+- Open pull requests can be converted to drafts from the pull request description webview.
+
+![Convert to draft](./documentation/changelog/0.126.0/convert-to-draft.png)
+
+- We attempt to unwrap shortened commit lines in the pull request description webview to improve readability.
+- Copilot can generate descriptions for existing pull requests. "Edit" the description then use the sparkle icon to have Copilot generate a description.
+
+![Generate description for an existing pull request](./documentation/changelog/0.126.0/generate-existing-description.png)
+
+- Instead of checking out the default branch when you're done with a PR, you can configure that the PR base branch is checked out with `"githubPullRequests.postDone": "checkoutPullRequestBaseBranch"`.
+- You can change the base branch of a PR from the pull request description webview.
+
+![Change base branch](./documentation/changelog/0.126.0/change-base-branch.png)
+
+- PR branches can be configured to be automatically deleted when the PR is merged from this extension with the setting `"githubPullRequests.deleteBranchAfterMerge": true`.
+- When opening a folder for the first time, existing PR branches will be discovered and added to the "Local Pull Request Branches" view.
+
+### Fixes
+
+- Switch branch quick pick is not showing all branches. https://github.com/microsoft/vscode-pull-request-github/issues/8351
+- Auto-merge options aren't properly updated when base repo changes. https://github.com/microsoft/vscode-pull-request-github/issues/8195
+- Required check item renders strangely. https://github.com/microsoft/vscode-pull-request-github/issues/8176
+- Request review from Copilot. https://github.com/microsoft/vscode-pull-request-github/issues/6830
+- Make clear in which repo a pull request is stored. https://github.com/microsoft/vscode-pull-request-github/issues/6674
+- Show Changes Since Last Review should not consider pending reviews as "Last Review". https://github.com/microsoft/vscode-pull-request-github/issues/6226
+- Extension mistakenly thinks I'm using GH Enterprise with global "url aliasing". https://github.com/microsoft/vscode-pull-request-github/issues/4551
+
+## 0.124.1
+
+### Fixes
+
+- Want links to repo from recent agent sessions in empty workspace. https://github.com/microsoft/vscode/issues/281345
+
 ## 0.124.0
 
 ### Changes

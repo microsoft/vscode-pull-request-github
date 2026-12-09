@@ -4,18 +4,22 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { openPullRequestOnGitHub } from '../commands';
+import { openItemOnGitHub } from '../commands';
+import { addAttestationCommit, isAttestationCommitsEnabled } from './attestationCommit';
 import { FolderRepositoryManager } from './folderRepositoryManager';
-import { GithubItemStateEnum, IAccount, MergeMethod, ReviewEventEnum, ReviewState } from './interface';
+import { GithubItemStateEnum, IAccount, MergeMethod, PullRequestStack, ReviewEventEnum, ReviewState } from './interface';
 import { isCopilotOnMyBehalf, PullRequestModel } from './pullRequestModel';
 import { getDefaultMergeMethod } from './pullRequestOverview';
 import { PullRequestReviewCommon, ReviewContext } from './pullRequestReviewCommon';
+import { canUpdateStack, findStackRepository, getCheckedOutPullRequestNumber, getStackUpdateEligibility, updatePullRequestStack } from './pullRequestStackUpdate';
 import { isInCodespaces, parseReviewers } from './utils';
-import { MergeArguments, PullRequest, ReviewType } from './views';
+import { MergeArguments, PullRequest, ReviewType, SubmitReviewArgs } from './views';
 import { IComment } from '../common/comment';
 import { emojify, ensureEmojis } from '../common/emoji';
 import { disposeAll } from '../common/lifecycle';
-import { ReviewEvent } from '../common/timelineEvent';
+import Logger from '../common/logger';
+import { CHECKOUT_DEFAULT_BRANCH, CHECKOUT_PULL_REQUEST_BASE_BRANCH, POST_DONE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
+import { ReviewEvent, TimelineEvent } from '../common/timelineEvent';
 import { formatError } from '../common/utils';
 import { generateUuid } from '../common/uuid';
 import { IRequestMessage, WebviewViewBase } from '../common/webview';
@@ -24,12 +28,14 @@ import { ReviewManager } from '../view/reviewManager';
 export class PullRequestViewProvider extends WebviewViewBase implements vscode.WebviewViewProvider {
 	public override readonly viewType = 'github:activePullRequest';
 	private _existingReviewers: ReviewState[] = [];
-	private _isUpdating: boolean = false;
+	private _updatingPromise: Promise<unknown> | undefined;
+	private _stackUpdateSequence = 0;
+	private _hasWritePermission = false;
 
 	constructor(
 		extensionUri: vscode.Uri,
 		private readonly _folderRepositoryManager: FolderRepositoryManager,
-		private readonly _reviewManager: ReviewManager,
+		private readonly _reviewManager: Pick<ReviewManager, 'createPullRequest'>,
 		private _item: PullRequestModel,
 	) {
 		super(extensionUri);
@@ -40,14 +46,14 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		this._register(vscode.commands.registerCommand('pr.readyForReviewAndMerge', async (context: { mergeMethod: MergeMethod }) => {
 			return this.readyForReviewAndMergeCommand(context);
 		}));
-		this._register(vscode.commands.registerCommand('review.approve', (e: { body: string }) => this.approvePullRequestCommand(e)));
+		this._register(vscode.commands.registerCommand('review.approve', (e: SubmitReviewArgs) => this.approvePullRequestCommand(e)));
 		this._register(vscode.commands.registerCommand('review.comment', (e: { body: string }) => this.submitReviewCommand(e)));
 		this._register(vscode.commands.registerCommand('review.requestChanges', (e: { body: string }) => this.requestChangesCommand(e)));
 		this._register(vscode.commands.registerCommand('review.approveOnDotCom', () => {
-			return openPullRequestOnGitHub(this._item, this._folderRepositoryManager.telemetry);
+			return openItemOnGitHub(this._item, this._folderRepositoryManager.telemetry);
 		}));
 		this._register(vscode.commands.registerCommand('review.requestChangesOnDotCom', () => {
-			return openPullRequestOnGitHub(this._item, this._folderRepositoryManager.telemetry);
+			return openItemOnGitHub(this._item, this._folderRepositoryManager.telemetry);
 		}));
 	}
 
@@ -70,6 +76,23 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		);
 	}
 
+	private updateStack(message: IRequestMessage<undefined>): Promise<void> {
+		return updatePullRequestStack({
+			item: this._item,
+			folderRepositoryManager: this._folderRepositoryManager,
+			replyMessage: (request, response) => this._replyMessage(request, response),
+			throwError: (request, error) => this._throwError(request, error),
+			getCheckedOutPullRequestNumber: () => getCheckedOutPullRequestNumber([this._folderRepositoryManager], this._item),
+			getStackRepository: () => findStackRepository([this._folderRepositoryManager], this._folderRepositoryManager, this._item),
+		}, message);
+	}
+
+	private canUpdateStack(stack: PullRequestStack | undefined): boolean {
+		const managers = [this._folderRepositoryManager];
+		return canUpdateStack(getStackUpdateEligibility(stack), getCheckedOutPullRequestNumber(managers, this._item),
+			this._hasWritePermission, () => !!findStackRepository(managers, this._folderRepositoryManager, this._item));
+	}
+
 	protected override async _onDidReceiveMessage(message: IRequestMessage<any>) {
 		const result = await super._onDidReceiveMessage(message);
 		if (result !== this.MESSAGE_UNHANDLED) {
@@ -86,6 +109,10 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				return this.createComment(message);
 			case 'pr.merge':
 				return this.mergePullRequest(message);
+			case 'pr.merge-stack':
+				return PullRequestReviewCommon.mergeStack(this.getReviewContext(), message);
+			case 'pr.update-stack':
+				return this.updateStack(message);
 			case 'pr.open-create':
 				return this.create();
 			case 'pr.deleteBranch':
@@ -99,13 +126,21 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 			case 'pr.submit':
 				return this.submitReviewMessage(message);
 			case 'pr.openOnGitHub':
-				return openPullRequestOnGitHub(this._item, this._folderRepositoryManager.telemetry);
+				return openItemOnGitHub(this._item, this._folderRepositoryManager.telemetry);
 			case 'pr.checkout-default-branch':
 				return this.checkoutDefaultBranch(message);
 			case 'pr.update-branch':
 				return this.updateBranch(message);
 			case 'pr.re-request-review':
 				return this.reRequestReview(message);
+			case 'pr.enqueue':
+				return PullRequestReviewCommon.enqueue(this.getReviewContext(), message);
+			case 'pr.dequeue':
+				return PullRequestReviewCommon.dequeue(this.getReviewContext(), message);
+			case 'pr.open-check-details':
+				return PullRequestReviewCommon.openCheckDetails(this.getReviewContext(), message);
+			case 'pr.add-attestation-commit':
+				return this.addAttestationCommitMessage(message);
 		}
 	}
 
@@ -113,8 +148,13 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		return PullRequestReviewCommon.checkoutDefaultBranch(this.getReviewContext(), message);
 	}
 
-	private reRequestReview(message: IRequestMessage<string>): void {
+	private reRequestReview(message: IRequestMessage<string>): Promise<void> {
 		return PullRequestReviewCommon.reRequestReview(this.getReviewContext(), message);
+	}
+
+	private async addAttestationCommitMessage(message: IRequestMessage<void>): Promise<void> {
+		const result = await addAttestationCommit(this._folderRepositoryManager, this._item);
+		this._replyMessage(message, { success: !!result, sha: result?.sha });
 	}
 
 	public async refresh(): Promise<void> {
@@ -150,21 +190,73 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		}
 		this._prDisposables = [];
 		this._prDisposables.push(pullRequestModel.onDidChange(e => {
-			if ((e.state || e.comments || e.reviewers) && !this._isUpdating) {
+			if ((e.state || e.comments || e.reviewers) && !this._updatingPromise) {
 				this.updatePullRequest(pullRequestModel);
 			}
 		}));
 		this._prDisposables.push(pullRequestModel.onDidChangePendingReviewState(() => this.updatePullRequest(pullRequestModel)));
+		this._prDisposables.push(pullRequestModel.githubRepository.onDidChangeStack(numbers => {
+			if (numbers.includes(this._item.number)) {
+				void this.refreshStack();
+			}
+		}));
+	}
+
+	public override dispose(): void {
+		disposeAll(this._prDisposables ?? []);
+		this._updatePendingVisibility?.dispose();
+		super.dispose();
+	}
+
+	private async refreshStack(): Promise<void> {
+		const updateSequence = ++this._stackUpdateSequence;
+		const pullRequest = this._item;
+		if (this.isDisposed || !this._view) {
+			return;
+		}
+		try {
+			// Without a stack, the pull request merges into its own base, so that branch's merge queue is looked up at the same time.
+			const [stack, baseMergeQueueMethod] = await Promise.all([
+				pullRequest.getStack(),
+				this._folderRepositoryManager.mergeQueueMethodForBranch(pullRequest.base.ref, pullRequest.remote.owner, pullRequest.remote.repositoryName),
+			]);
+			if (this.isDisposed || updateSequence !== this._stackUpdateSequence) {
+				return;
+			}
+			const mergeQueueMethod = stack ? stack.mergeQueueMethod : baseMergeQueueMethod;
+			await this._postMessage({
+				command: 'pr.update',
+				pullrequest: {
+					stack: stack ?? null,
+					stackLoaded: true,
+					stackLoadError: false,
+					canUpdateStack: this.canUpdateStack(stack),
+					mergeQueueMethod: mergeQueueMethod ?? null,
+				} satisfies Partial<PullRequest>,
+			});
+		} catch (error) {
+			Logger.error(`Failed to load active pull request stack: ${formatError(error)}`, PullRequestViewProvider.name);
+			if (!this.isDisposed && updateSequence === this._stackUpdateSequence) {
+				void this._postMessage({ command: 'pr.update', pullrequest: { stackLoadError: true, canUpdateStack: false } satisfies Partial<PullRequest> });
+			}
+		}
 	}
 
 	private _updatePendingVisibility: vscode.Disposable | undefined = undefined;
 	public async updatePullRequest(pullRequestModel: PullRequestModel): Promise<void> {
-		if (this._isUpdating) {
-			throw new Error('Already updating pull request view');
+		const isSamePullRequest = pullRequestModel.equals(this._item);
+		if (this._updatingPromise && isSamePullRequest) {
+			Logger.error('Already updating pull request view', PullRequestViewProvider.name);
+			return;
+		} else if (this._updatingPromise && !isSamePullRequest) {
+			this._item = pullRequestModel;
+			await this._updatingPromise;
+		} else {
+			this._item = pullRequestModel;
 		}
-		this._isUpdating = true;
 
 		try {
+			this._stackUpdateSequence++;
 			if (this._view && !this._view.visible) {
 				this._updatePendingVisibility?.dispose();
 				this._updatePendingVisibility = this._view.onDidChangeVisibility(async () => {
@@ -173,11 +265,11 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				});
 			}
 
-			if ((this._prDisposables === undefined) || (pullRequestModel.number !== this._item.number)) {
+			if ((this._prDisposables === undefined) || !isSamePullRequest) {
 				this.registerPrSpecificListeners(pullRequestModel);
 			}
 			this._item = pullRequestModel;
-			const [pullRequest, repositoryAccess, timelineEvents, requestedReviewers, branchInfo, defaultBranch, currentUser, viewerCanEdit, hasReviewDraft, coAuthors] = await Promise.all([
+			const updatingPromise = Promise.all([
 				this._folderRepositoryManager.resolvePullRequest(
 					pullRequestModel.remote.owner,
 					pullRequestModel.remote.repositoryName,
@@ -192,13 +284,25 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				pullRequestModel.canEdit(),
 				pullRequestModel.validateDraftMode(),
 				pullRequestModel.getCoAuthors(),
-				ensureEmojis(this._folderRepositoryManager.context)
+				this._folderRepositoryManager.mergeQueueMethodForBranch(pullRequestModel.base.ref, pullRequestModel.remote.owner, pullRequestModel.remote.repositoryName),
+				ensureEmojis(this._folderRepositoryManager.context),
 			]);
+			const clearingPromise = updatingPromise.finally(() => {
+				if (this._updatingPromise === clearingPromise) {
+					this._updatingPromise = undefined;
+				}
+			});
+			this._updatingPromise = clearingPromise;
+			const [pullRequest, repositoryAccess, timelineEvents, requestedReviewers, branchInfo, defaultBranch, currentUser, viewerCanEdit, hasReviewDraft, coAuthors, mergeQueueMethod] = await updatingPromise;
 
 			if (!pullRequest) {
 				throw new Error(
 					`Fail to resolve Pull Request #${pullRequestModel.number} in ${pullRequestModel.remote.owner}/${pullRequestModel.remote.repositoryName}`,
 				);
+			}
+
+			if (!this._item.equals(pullRequestModel)) {
+				return;
 			}
 
 			this._item = pullRequest;
@@ -215,6 +319,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 
 			const isCurrentlyCheckedOut = pullRequestModel.equals(this._folderRepositoryManager.activePullRequest);
 			const hasWritePermission = repositoryAccess!.hasWritePermission;
+			this._hasWritePermission = hasWritePermission;
 			const mergeMethodsAvailability = repositoryAccess!.mergeMethodsAvailability;
 			const canEdit = hasWritePermission || viewerCanEdit;
 			const defaultMergeMethod = getDefaultMergeMethod(mergeMethodsAvailability);
@@ -231,6 +336,12 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 
 			const continueOnGitHub = !!(isCrossRepository && isInCodespaces());
 			const reviewState = this.getCurrentUserReviewState(this._existingReviewers, currentUser);
+
+			const postDoneAction = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string>(POST_DONE, CHECKOUT_DEFAULT_BRANCH);
+			const doneCheckoutBranch = postDoneAction.startsWith(CHECKOUT_PULL_REQUEST_BASE_BRANCH)
+				? pullRequest.base.ref
+				: defaultBranch;
+			const head = pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.head.name}:${pullRequest.head.ref}` : '';
 
 			const context: Partial<PullRequest> = {
 				number: pullRequest.number,
@@ -252,21 +363,28 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				state: pullRequest.state,
 				isCurrentlyCheckedOut: isCurrentlyCheckedOut,
 				isRemoteBaseDeleted: pullRequest.isRemoteBaseDeleted,
-				base: pullRequest.base.label,
+				base: `${pullRequest.base.owner}/${pullRequest.base.name}:${pullRequest.base.ref}`,
 				isRemoteHeadDeleted: pullRequest.isRemoteHeadDeleted,
 				isLocalHeadDeleted: !branchInfo,
-				head: pullRequest.head?.label ?? '',
+				head,
+				qualifiedHead: head,
 				canEdit: canEdit,
 				hasWritePermission,
 				mergeable: pullRequest.item.mergeable,
 				isDraft: pullRequest.isDraft,
 				status: null,
 				reviewRequirement: null,
-				canUpdateBranch: pullRequest.item.viewerCanUpdate,
+				canUpdateBranch: !!pullRequest.item.viewerCanUpdate,
 				events: timelineEvents,
 				mergeMethodsAvailability,
 				defaultMergeMethod,
+				mergeQueueMethod,
+				mergeQueueEntry: pullRequest.mergeQueueEntry,
+				stack: pullRequest.item.stack,
+				stackLoaded: false,
+				stackLoadError: false,
 				repositoryDefaultBranch: defaultBranch,
+				doneCheckoutBranch,
 				isIssue: false,
 				isAuthor: currentUser.login === pullRequest.author.login,
 				reviewers: this._existingReviewers,
@@ -275,18 +393,18 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				isEnterprise: pullRequest.githubRepository.remote.isEnterprise,
 				hasReviewDraft,
 				currentUserReviewState: reviewState,
-				isCopilotOnMyBehalf: await isCopilotOnMyBehalf(pullRequest, currentUser, coAuthors)
+				isCopilotOnMyBehalf: await isCopilotOnMyBehalf(pullRequest, currentUser, coAuthors),
+				attestationCommitsEnabled: isAttestationCommitsEnabled()
 			};
 
 			this._postMessage({
 				command: 'pr.initialize',
 				pullrequest: context,
 			});
+			void this.refreshStack();
 
 		} catch (e) {
 			vscode.window.showErrorMessage(`Error updating active pull request view: ${formatError(e)}`);
-		} finally {
-			this._isUpdating = false;
 		}
 	}
 
@@ -313,35 +431,78 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 	}
 
 
-	private async doReviewCommand(context: { body: string }, reviewType: ReviewType, action: (body: string) => Promise<ReviewEvent>) {
+	private async doReviewCommand(context: { body: string }, reviewType: ReviewType, action: (body: string) => Promise<ReviewEvent>, additionalEvents?: TimelineEvent[]) {
 		return PullRequestReviewCommon.doReviewCommand(
 			this.getReviewContext(),
 			context,
 			reviewType,
 			false,
-			action
+			action,
+			additionalEvents,
 		);
 	}
 
-	private async doReviewMessage(message: IRequestMessage<string>, action: (body) => Promise<ReviewEvent>) {
+	private async doReviewMessage(message: IRequestMessage<string>, action: (body) => Promise<ReviewEvent>, needsTimelineRefresh: boolean = false, additionalEvents?: TimelineEvent[]) {
 		return PullRequestReviewCommon.doReviewMessage(
 			this.getReviewContext(),
 			message,
-			false,
-			action
+			needsTimelineRefresh,
+			action,
+			additionalEvents,
 		);
 	}
 
-	private approvePullRequest(body: string): Promise<ReviewEvent> {
-		return this._item.approve(this._folderRepositoryManager.repository, body);
+	/**
+	 * Handles a review-submission message that may include a request to first
+	 * push a signed attestation commit. If attestation fails, the review is
+	 * NOT submitted.
+	 */
+	private async doReviewMessageWithAttestation(
+		message: IRequestMessage<SubmitReviewArgs>,
+		action: (body: string, expectedRemoteHead: string | undefined) => Promise<ReviewEvent>,
+	): Promise<void> {
+		const { body, addAttestation } = message.args ?? { body: '' };
+		let attestationEvent: TimelineEvent | undefined;
+		let attestationSha: string | undefined;
+		if (addAttestation) {
+			const result = await addAttestationCommit(this._folderRepositoryManager, this._item);
+			if (!result) {
+				this._throwError(message, 'Attestation commit failed; review was not submitted.');
+				return;
+			}
+			attestationEvent = result.event;
+			attestationSha = result.sha;
+		}
+		const forwarded: IRequestMessage<string> = { req: message.req, command: message.command, args: body };
+		// Skip the timeline refetch when we have the attestation commit locally;
+		// splice it into the webview state via `additionalEvents` instead.
+		// Pass the attestation sha as the expected remote head so the approve
+		// check waits for GitHub's PR API to catch up to *our* commit (a
+		// concurrent third-party push would still be rejected).
+		await this.doReviewMessage(forwarded, (b) => action(b, attestationSha), false, attestationEvent ? [attestationEvent] : undefined);
 	}
 
-	private async approvePullRequestMessage(message: IRequestMessage<string>): Promise<void> {
-		await this.doReviewMessage(message, (body) => this.approvePullRequest(body));
+	private approvePullRequest(body: string, expectedRemoteHead?: string): Promise<ReviewEvent> {
+		return this._item.approve(this._folderRepositoryManager.repository, body, expectedRemoteHead);
 	}
 
-	private async approvePullRequestCommand(context: { body: string }): Promise<void> {
-		await this.doReviewCommand(context, ReviewType.Approve, (body) => this.approvePullRequest(body));
+	private async approvePullRequestMessage(message: IRequestMessage<SubmitReviewArgs>): Promise<void> {
+		await this.doReviewMessageWithAttestation(message, (body, expectedRemoteHead) => this.approvePullRequest(body, expectedRemoteHead));
+	}
+
+	private async approvePullRequestCommand(context: SubmitReviewArgs): Promise<void> {
+		const result = context.addAttestation
+			? await PullRequestReviewCommon.addAttestationForReviewCommand(this.getReviewContext(), ReviewType.Approve)
+			: undefined;
+		if (context.addAttestation && !result) {
+			return;
+		}
+		await this.doReviewCommand(
+			context,
+			ReviewType.Approve,
+			(body) => this.approvePullRequest(body, result?.sha),
+			result ? [result.event] : undefined,
+		);
 	}
 
 	private requestChanges(body: string): Promise<ReviewEvent> {
@@ -352,8 +513,8 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		await this.doReviewCommand(context, ReviewType.RequestChanges, (body) => this.requestChanges(body));
 	}
 
-	private async requestChangesMessage(message: IRequestMessage<string>): Promise<void> {
-		await this.doReviewMessage(message, (body) => this.requestChanges(body));
+	private async requestChangesMessage(message: IRequestMessage<SubmitReviewArgs>): Promise<void> {
+		await this.doReviewMessageWithAttestation(message, (body) => this.requestChanges(body));
 	}
 
 	private submitReview(body: string): Promise<ReviewEvent> {
@@ -364,17 +525,13 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		return this.doReviewCommand(context, ReviewType.Comment, (body) => this.submitReview(body));
 	}
 
-	private submitReviewMessage(message: IRequestMessage<string>) {
-		return this.doReviewMessage(message, (body) => this.submitReview(body));
+	private submitReviewMessage(message: IRequestMessage<SubmitReviewArgs>) {
+		return this.doReviewMessageWithAttestation(message, (body) => this.submitReview(body));
 	}
 
 	private async deleteBranch(message: IRequestMessage<any>) {
 		const result = await PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, this._item);
-		if (result.isReply) {
-			this._replyMessage(message, result.message);
-		} else {
-			this._postMessage(result.message);
-		}
+		await this._replyMessage(message, result.message);
 	}
 
 	private async setReadyForReview(message: IRequestMessage<Record<string, unknown>>): Promise<void> {
@@ -414,6 +571,12 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 			this._replyMessage(message, {
 				state: result.merged ? GithubItemStateEnum.Merged : GithubItemStateEnum.Open,
 			});
+			if (result.merged) {
+				const branchDeletionMessage = await PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, this._item);
+				if (branchDeletionMessage) {
+					this._postMessage(branchDeletionMessage);
+				}
+			}
 
 		} catch (e) {
 			vscode.window.showErrorMessage(vscode.l10n.t('Unable to merge pull request. {0}', formatError(e)));

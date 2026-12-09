@@ -12,7 +12,7 @@ import { sanitizeIssueTitle } from './utils';
 import { Branch, Repository } from '../api/api';
 import Logger from '../common/logger';
 import { Protocol } from '../common/protocol';
-import { parseRepositoryRemotes, Remote } from '../common/remote';
+import { parseRepositoryRemotesAsync, Remote } from '../common/remote';
 import { PR_SETTINGS_NAMESPACE, PULL_PR_BRANCH_BEFORE_CHECKOUT, PULL_REQUEST_CHECKOUT_BRANCH_TITLE, PullPRBranchVariants } from '../common/settingKeys';
 
 const PullRequestRemoteMetadataKey = 'github-pr-remote';
@@ -34,8 +34,17 @@ export interface BaseBranchMetadata {
 	branch: string;
 }
 
+export type BranchInfo = {
+	branch: string;
+	remote?: string;
+	createdForPullRequest?: boolean;
+	remoteInUse?: boolean;
+};
+
 export class PullRequestGitHelper {
 	static ID = 'PullRequestGitHelper';
+	private static readonly configUpdates = new WeakMap<Repository, Map<string, Promise<void>>>();
+
 	static async checkoutFromFork(
 		repository: Repository,
 		pullRequest: PullRequestModel & IResolvedPullRequestModel,
@@ -102,8 +111,25 @@ export class PullRequestGitHelper {
 
 		try {
 			branch = await repository.getBranch(localBranchName);
+			const refsHeadsPrefix = 'refs/heads/';
+			const isCheckedOutInAnotherWorktree = repository.state.worktrees?.some(worktree => {
+				if (worktree.main || worktree.detached) {
+					return false;
+				}
+
+				const worktreeBranch = worktree.ref.startsWith(refsHeadsPrefix)
+					? worktree.ref.substring(refsHeadsPrefix.length)
+					: worktree.ref;
+				return worktreeBranch === localBranchName;
+			}) ?? false;
+			const canFastForward = !isCheckedOutInAnotherWorktree
+				&& branch.behind !== undefined
+				&& branch.behind > 0
+				&& branch.ahead === 0
+				&& branch.upstream?.remote === remoteName
+				&& branch.upstream?.name === originalBranchName;
 			// Check if local branch is pointing to the same commit as the remote
-			if (branch.commit !== trackedBranch.commit) {
+			if (branch.commit !== trackedBranch.commit && !canFastForward) {
 				Logger.appendLine(`Local branch ${localBranchName} commit ${branch.commit} differs from remote commit ${trackedBranch.commit}. Creating new branch to avoid overwriting user's work.`, PullRequestGitHelper.ID);
 				// Instead of deleting the user's branch, create a unique branch name to avoid conflicts
 				const uniqueBranchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
@@ -119,19 +145,18 @@ export class PullRequestGitHelper {
 			// Make sure we aren't already on this branch
 			if (repository.state.HEAD?.name === branch.name) {
 				Logger.appendLine(`Tried to checkout ${localBranchName}, but branch is already checked out.`, PullRequestGitHelper.ID);
-				return;
+			} else {
+				Logger.debug(`Checkout ${localBranchName}`, PullRequestGitHelper.ID);
+				progress.report({ message: vscode.l10n.t('Checking out {0}', localBranchName) });
+				await repository.checkout(localBranchName);
+
+				if (!branch.upstream) {
+					// this branch is not associated with upstream yet
+					await repository.setBranchUpstream(localBranchName, trackedBranchName);
+				}
 			}
 
-			Logger.debug(`Checkout ${localBranchName}`, PullRequestGitHelper.ID);
-			progress.report({ message: vscode.l10n.t('Checking out {0}', localBranchName) });
-			await repository.checkout(localBranchName);
-
-			if (!branch.upstream) {
-				// this branch is not associated with upstream yet
-				await repository.setBranchUpstream(localBranchName, trackedBranchName);
-			}
-
-			if (branch.behind !== undefined && branch.behind > 0 && branch.ahead === 0) {
+			if (canFastForward) {
 				Logger.debug(`Pull from upstream`, PullRequestGitHelper.ID);
 				progress.report({ message: vscode.l10n.t('Pulling {0}', localBranchName) });
 				await repository.pull();
@@ -203,12 +228,7 @@ export class PullRequestGitHelper {
 	static async getBranchNRemoteForPullRequest(
 		repository: Repository,
 		pullRequest: PullRequestModel,
-	): Promise<{
-		branch: string;
-		remote?: string;
-		createdForPullRequest?: boolean;
-		remoteInUse?: boolean;
-	} | null> {
+	): Promise<BranchInfo | null> {
 		let branchName: string | null = null;
 		try {
 			const key = PullRequestGitHelper.buildPullRequestMetadata(pullRequest);
@@ -305,6 +325,38 @@ export class PullRequestGitHelper {
 		return `${owner}#${repository}#${baseBranch}`;
 	}
 
+	private static async setConfig(repository: Repository, key: string, value: string): Promise<void> {
+		let repositoryUpdates = PullRequestGitHelper.configUpdates.get(repository);
+		if (!repositoryUpdates) {
+			repositoryUpdates = new Map();
+			PullRequestGitHelper.configUpdates.set(repository, repositoryUpdates);
+		}
+
+		const previousUpdate = repositoryUpdates.get(key);
+		const update = (previousUpdate ? previousUpdate.catch(() => undefined) : Promise.resolve()).then(async () => {
+			const existingConfigs = (await repository.getConfigs()).filter(config => config.key === key);
+			if (existingConfigs.some(config => config.value === value)) {
+				return;
+			}
+			if (existingConfigs.length === 1 && repository.unsetConfig) {
+				await repository.unsetConfig(key);
+			}
+			await repository.setConfig(key, value);
+		});
+		repositoryUpdates.set(key, update);
+
+		try {
+			await update;
+		} finally {
+			if (repositoryUpdates.get(key) === update) {
+				repositoryUpdates.delete(key);
+				if (!repositoryUpdates.size) {
+					PullRequestGitHelper.configUpdates.delete(repository);
+				}
+			}
+		}
+	}
+
 	static parsePullRequestMetadata(value: string): PullRequestMetadata | undefined {
 		if (value) {
 			const matches = /(.*)#(.*)#(.*)/g.exec(value);
@@ -324,31 +376,54 @@ export class PullRequestGitHelper {
 		return `branch.${branchName}.${PullRequestMetadataKey}`;
 	}
 
-	static async getMatchingPullRequestMetadataForBranch(
+	static async getMatchingPullRequestMetadataForBranches(
 		repository: Repository,
-		branchName: string,
-	): Promise<PullRequestMetadata | undefined> {
-		try {
-			const configKey = this.getMetadataKeyForBranch(branchName);
-			const allConfigs = await repository.getConfigs();
-			const matchingConfigs = allConfigs.filter(config => config.key === configKey).sort((a, b) => b.value < a.value ? 1 : -1);
-			return PullRequestGitHelper.parsePullRequestMetadata(matchingConfigs[0].value);
-		} catch (_) {
-			return;
+		branchNames: readonly string[],
+	): Promise<Map<string, PullRequestMetadata>> {
+		const matchingMetadata = new Map<string, PullRequestMetadata>();
+		if (!branchNames.length) {
+			return matchingMetadata;
 		}
+
+		let configs: { key: string; value: string }[];
+		try {
+			configs = await repository.getConfigs();
+		} catch (_) {
+			return matchingMetadata;
+		}
+
+		const requestedBranches = new Map(branchNames.map(branchName => [this.getMetadataKeyForBranch(branchName), branchName]));
+		for (const config of configs) {
+			const branchName = requestedBranches.get(config.key);
+			if (branchName === undefined) {
+				continue;
+			}
+
+			const metadata = this.parsePullRequestMetadata(config.value);
+			if (!metadata || !Number.isFinite(metadata.prNumber)) {
+				continue;
+			}
+
+			// Prefer the highest PR number; retain the first entry for ties.
+			const previous = matchingMetadata.get(branchName);
+			if (!previous || metadata.prNumber > previous.prNumber) {
+				matchingMetadata.set(branchName, metadata);
+			}
+		}
+		return matchingMetadata;
 	}
 
 	static async createRemote(repository: Repository, baseRemote: Remote, cloneUrl: Protocol) {
 		Logger.appendLine(`create remote for ${cloneUrl}.`, PullRequestGitHelper.ID);
 
-		const remotes = parseRepositoryRemotes(repository);
+		const remotes = await parseRepositoryRemotesAsync(repository);
 		for (const remote of remotes) {
 			if (new Protocol(remote.url).equals(cloneUrl)) {
 				return remote.remoteName;
 			}
 		}
 
-		const remoteName = PullRequestGitHelper.getUniqueRemoteName(repository, cloneUrl.owner);
+		const remoteName = await PullRequestGitHelper.getUniqueRemoteName(repository, cloneUrl.owner);
 		cloneUrl.update({
 			type: baseRemote.gitProtocol.type,
 		});
@@ -418,10 +493,10 @@ export class PullRequestGitHelper {
 		return result;
 	}
 
-	static getUniqueRemoteName(repository: Repository, name: string) {
+	static async getUniqueRemoteName(repository: Repository, name: string) {
 		let uniqueName = name;
 		let number = 1;
-		const remotes = parseRepositoryRemotes(repository);
+		const remotes = await parseRepositoryRemotesAsync(repository);
 
 		// eslint-disable-next-line no-loop-func
 		while (remotes.find(e => e.remoteName === uniqueName)) {
@@ -451,7 +526,7 @@ export class PullRequestGitHelper {
 			}
 			const prConfigKey = `branch.${branchName}.${PullRequestMetadataKey}`;
 			if (pullRequest) {
-				await repository.setConfig(prConfigKey, PullRequestGitHelper.buildPullRequestMetadata(pullRequest));
+				await PullRequestGitHelper.setConfig(repository, prConfigKey, PullRequestGitHelper.buildPullRequestMetadata(pullRequest));
 			} else if (repository.unsetConfig) {
 				await repository.unsetConfig(prConfigKey);
 			}
@@ -475,7 +550,7 @@ export class PullRequestGitHelper {
 			const prConfigKey = `branch.${branch}.${BaseBranchMetadataKey}`;
 			if (base) {
 				Logger.appendLine(`associate ${branch} with base branch ${base.owner}/${base.repo}#${base.branch}`, PullRequestGitHelper.ID);
-				await repository.setConfig(prConfigKey, PullRequestGitHelper.buildBaseBranchMetadata(base.owner, base.repo, base.branch));
+				await PullRequestGitHelper.setConfig(repository, prConfigKey, PullRequestGitHelper.buildBaseBranchMetadata(base.owner, base.repo, base.branch));
 			} else if (repository.unsetConfig) {
 				await repository.unsetConfig(prConfigKey);
 				const vscodeBaseBranchConfigKey = `branch.${branch}.${VscodeBaseBranchMetadataKey}`;

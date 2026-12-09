@@ -4,114 +4,135 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { GitApiImpl } from '../api/api1';
+import { getFolderManagersInScope, getIssueOrPullRequestKey, hasNoWorkspaceFolder, IssueOrPullRequestReference, searchInvolvingCurrentUser } from './chatContextScope';
 import { Disposable } from '../common/lifecycle';
-import { onceEvent } from '../common/utils';
+import Logger from '../common/logger';
+import { formatError } from '../common/utils';
+import { CredentialStore } from '../github/credentials';
+import { FolderRepositoryManagerResolver } from '../github/folderRepositoryManagerResolver';
+import { issueMarkdown } from '../github/markdownUtils';
 import { PullRequestModel } from '../github/pullRequestModel';
 import { PullRequestOverviewPanel } from '../github/pullRequestOverview';
 import { RepositoriesManager } from '../github/repositoriesManager';
 import { PrsTreeModel } from '../view/prsTreeModel';
 
-interface PRChatContextItem extends vscode.ChatContextItem {
+const ID = 'PullRequestContextProvider';
+
+export interface PRChatContextItem extends vscode.ChatContextItem {
 	pr?: PullRequestModel;
+	/** A pull request found by search, which is fetched when it is attached. */
+	reference?: IssueOrPullRequestReference;
 }
 
-export class PullRequestContextProvider extends Disposable implements vscode.ChatContextProvider {
-	private readonly _onDidChangeWorkspaceChatContext = new vscode.EventEmitter<void>();
-	readonly onDidChangeWorkspaceChatContext = this._onDidChangeWorkspaceChatContext.event;
+export namespace PRChatContextItem {
+	export function is(item: unknown): item is PRChatContextItem {
+		return (item as PRChatContextItem).pr !== undefined;
+	}
+}
 
+export class PullRequestContextProvider extends Disposable implements vscode.ChatAttachContextProvider<PRChatContextItem>, vscode.ChatTabContextProvider<PRChatContextItem> {
 	constructor(private readonly _prsTreeModel: PrsTreeModel,
 		private readonly _reposManager: RepositoriesManager,
-		private readonly _git: GitApiImpl
+		private readonly _folderRepositoryManagerResolver: FolderRepositoryManagerResolver,
+		private readonly _credentialStore: CredentialStore,
+		private readonly _context: vscode.ExtensionContext
 	) {
 		super();
 	}
 
-	/**
-	 * Do this setup in the initialize method so that it can be called after the provider is registered.
-	 */
-	async initialize() {
-		if (this._git.state === 'uninitialized') {
-			await new Promise<void>(resolve => {
-				this._register(onceEvent(this._git.onDidChangeState)(() => resolve()));
-			});
+	async provideAttachChatContext(_token: vscode.CancellationToken): Promise<PRChatContextItem[]> {
+		const folderManagers = getFolderManagersInScope(this._reposManager);
+		if (folderManagers.length === 0) {
+			if (!hasNoWorkspaceFolder()) {
+				return [];
+			}
+			const references = await searchInvolvingCurrentUser(this._credentialStore, 'pr');
+			return references.map(reference => this._referenceToUnresolvedContext(reference));
 		}
-		this._reposManager.folderManagers.forEach(folderManager => {
-			this._register(folderManager.onDidChangeActivePullRequest(() => {
-				this._onDidChangeWorkspaceChatContext.fire();
-			}));
-		});
-		this._register(this._reposManager.onDidChangeFolderRepositories(e => {
-			if (!e.added) {
+
+		const results = await Promise.allSettled(folderManagers.map(folderManager => this._prsTreeModel.getAllPullRequests(folderManager, false)));
+		const contextItems: PRChatContextItem[] = [];
+		const seenPullRequests = new Set<string>();
+		results.forEach((result, index) => {
+			if (result.status === 'rejected') {
+				Logger.error(`Failed to load the pull requests of ${folderManagers[index].repository.rootUri.fsPath}: ${formatError(result.reason)}`, ID);
 				return;
 			}
-			this._register(e.added.onDidChangeActivePullRequest(() => {
-				this._onDidChangeWorkspaceChatContext.fire();
-			}));
-			this._onDidChangeWorkspaceChatContext.fire();
-		}));
-		this._register(this._reposManager.onDidChangeAnyGitHubRepository(() => {
-			this._onDidChangeWorkspaceChatContext.fire();
-		}));
-		this._onDidChangeWorkspaceChatContext.fire();
+			for (const pr of result.value.items) {
+				const key = getIssueOrPullRequestKey(pr);
+				if (!seenPullRequests.has(key)) {
+					seenPullRequests.add(key);
+					contextItems.push(this._prToUnresolvedContext(pr));
+				}
+			}
+		});
+		return contextItems;
 	}
 
-	async provideWorkspaceChatContext(_token: vscode.CancellationToken): Promise<vscode.ChatContextItem[]> {
-		const modelDescription = this._reposManager.folderManagers.length > 1 ? 'Information about one of the current repositories. You can use this information when you need to calculate diffs or compare changes with the default branch' : 'Information about the current repository. You can use this information when you need to calculate diffs or compare changes with the default branch';
-		const contexts: vscode.ChatContextItem[] = [];
-		for (const folderManager of this._reposManager.folderManagers) {
-			if (folderManager.gitHubRepositories.length === 0) {
-				continue;
-			}
-			const defaults = await folderManager.getPullRequestDefaults();
-
-			let value = `Repository name: ${defaults.repo}
-Owner: ${defaults.owner}
-Current branch: ${folderManager.repository.state.HEAD?.name ?? 'unknown'}
-Default branch: ${defaults.base}`;
-			if (folderManager.activePullRequest) {
-				value = `${value}
-Active pull request (may not be the same as open pull request): ${folderManager.activePullRequest.title} ${folderManager.activePullRequest.html_url}`;
-			}
-			contexts.push({
-				icon: new vscode.ThemeIcon('github-alt'),
-				label: `${defaults.owner}/${defaults.repo}`,
-				modelDescription,
-				value
-			});
-		}
-		return contexts;
-	}
-
-	async provideChatContextForResource(_options: { resource: vscode.Uri }, _token: vscode.CancellationToken): Promise<PRChatContextItem | undefined> {
-		const item = PullRequestOverviewPanel.currentPanel?.getCurrentItem();
+	async provideChatTabContext(_options: { tab: vscode.Tab; }, _token: vscode.CancellationToken): Promise<PRChatContextItem | undefined> {
+		const item = PullRequestOverviewPanel.getActivePanel()?.getCurrentItem();
 		if (item) {
 			return this._prToUnresolvedContext(item);
 		}
 	}
 
-	async resolveChatContext(context: PRChatContextItem, _token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
+	async resolveAttachChatContext(context: PRChatContextItem, token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
+		return this._resolveChatContext(context, token);
+	}
+
+	async resolveChatTabContext(context: PRChatContextItem, token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
+		return this._resolveChatContext(context, token);
+	}
+
+	private async _resolveChatContext(context: PRChatContextItem, _token: vscode.CancellationToken): Promise<vscode.ChatContextItem> {
+		if (!context.pr && context.reference) {
+			const { owner, repo, number } = context.reference;
+			// The reference is from a search of GitHub.com. The remote-only manager only has GitHub.com repositories,
+			// whereas an open repository with the same owner and name can be on GitHub Enterprise.
+			context.pr = await this._folderRepositoryManagerResolver.getRemoteOnlyManager().resolvePullRequest(owner, repo, number);
+			if (!context.pr) {
+				// An attachment without a value isn't sent, so none is added. VS Code doesn't show why.
+				const message = vscode.l10n.t('Could not load pull request {0}/{1}#{2}.', owner, repo, number);
+				void vscode.window.showErrorMessage(message);
+				throw new Error(message);
+			}
+		}
 		if (!context.pr) {
 			return context;
 		}
 		context.value = await this._resolvedPrValue(context.pr);
 		context.modelDescription = 'All the information about the GitHub pull request the user is viewing, including comments, review threads, and changes.';
+		context.tooltip = await issueMarkdown(context.pr, this._context, this._reposManager);
 		return context;
-	}
-
-	async provideChatContextExplicit(_token: vscode.CancellationToken): Promise<PRChatContextItem[] | undefined> {
-		const prs = await this._prsTreeModel.getAllPullRequests(this._reposManager.folderManagers[0], false);
-		return prs.items.map(pr => {
-			return this._prToUnresolvedContext(pr);
-		});
 	}
 
 	private _prToUnresolvedContext(pr: PullRequestModel): PRChatContextItem {
 		return {
-			icon: new vscode.ThemeIcon('git-pull-request'),
+			iconPath: new vscode.ThemeIcon('git-pull-request'),
 			label: `#${pr.number} ${pr.title}`,
 			modelDescription: 'The GitHub pull request the user is viewing.',
+			tooltip: new vscode.MarkdownString(`#${pr.number} ${pr.title}`),
 			pr,
+			command: {
+				command: 'pr.openDescription',
+				title: vscode.l10n.t('Open Pull Request')
+			}
+		};
+	}
+
+	private _referenceToUnresolvedContext(reference: IssueOrPullRequestReference): PRChatContextItem {
+		// Pull requests from search can be from any repository, so the repository is part of the label.
+		const label = `${reference.owner}/${reference.repo}#${reference.number} ${reference.title}`;
+		return {
+			iconPath: new vscode.ThemeIcon('git-pull-request'),
+			label,
+			modelDescription: 'The GitHub pull request the user is viewing.',
+			tooltip: new vscode.MarkdownString().appendText(label),
+			reference,
+			command: {
+				command: 'pr.openDescription',
+				title: vscode.l10n.t('Open Pull Request')
+			}
 		};
 	}
 
