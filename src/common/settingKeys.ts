@@ -27,6 +27,7 @@ export const POST_DONE = 'postDone';
 export const CHECKOUT_PULL_REQUEST_BASE_BRANCH = 'checkoutPullRequestBaseBranch';
 export const CHECKOUT_DEFAULT_BRANCH = 'checkoutDefaultBranch';
 export const QUERIES = 'queries';
+export const AUTO_REFRESH_QUERIES = 'autoRefreshQueries';
 export const PULL_REQUEST_LABELS = 'labelCreated';
 export const FOCUSED_MODE = 'focusedMode';
 export const CREATE_DRAFT = 'createDraft';
@@ -75,6 +76,7 @@ export const EXPERIMENTAL_CHAT = 'experimental.chat';
 export const EXPERIMENTAL_USE_QUICK_CHAT = 'experimental.useQuickChat';
 export const EXPERIMENTAL_NOTIFICATIONS_PAGE_SIZE = 'experimental.notificationsViewPageSize';
 export const EXPERIMENTAL_NOTIFICATIONS_SCORE = 'experimental.notificationsScore';
+export const EXPERIMENTAL_OVERVIEW_TABS = 'experimental.overviewTabs';
 export const WEBVIEW_REFRESH_INTERVAL = 'webviewRefreshInterval';
 export const DEV_MODE = 'devMode';
 
@@ -90,6 +92,10 @@ export const SHOW_INLINE_OPEN_FILE_ACTION = 'showInlineOpenFileAction';
 export const AUTO_STASH = 'autoStash';
 export const BRANCH_WHITESPACE_CHAR = 'branchWhitespaceChar';
 export const BRANCH_RANDOM_NAME_DICTIONARY = 'branchRandomName.dictionary';
+
+// Source Control
+export const SCM = 'scm';
+export const STRUCTURAL_DIFF_ENABLED = 'structuralDiff.enabled';
 
 // GitHub Enterprise
 export const GITHUB_ENTERPRISE = 'github-enterprise';

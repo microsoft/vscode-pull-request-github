@@ -46,6 +46,13 @@ interface IssuesState {
 	branches: Record<string, { owner: string; repositoryName: string; number: number }>;
 }
 
+export async function getIssueForBranch(folderManager: FolderRepositoryManager, branchName: string): Promise<IssueModel | undefined> {
+	const stateString = folderManager.context.workspaceState.get<string>(ISSUES_KEY);
+	const state: IssuesState | undefined = stateString ? JSON.parse(stateString) : undefined;
+	const issue = state?.branches && Object.prototype.hasOwnProperty.call(state.branches, branchName) ? state.branches[branchName] : undefined;
+	return issue ? folderManager.resolveIssue(issue.owner, issue.repositoryName, issue.number) : undefined;
+}
+
 // eslint-disable-next-line no-template-curly-in-string
 const DEFAULT_QUERY_CONFIGURATION_VALUE: { label: string, query: string, groupBy: QueryGroup[] }[] = [{ label: vscode.l10n.t('My Issues'), query: 'is:open assignee:@me repo:${owner}/${repository}', groupBy: ['milestone'] }];
 
@@ -83,6 +90,7 @@ export class StateManager {
 	public readonly onDidChangeCurrentIssue: vscode.Event<void> = this._onDidChangeCurrentIssue.event;
 	private initializePromise: Promise<void> | undefined;
 	private statusBarItem?: vscode.StatusBarItem;
+	private readonly _foldersRefreshingWhenRepositoriesAdded = new WeakSet<FolderRepositoryManager>();
 
 	getIssueCollection(uri: vscode.Uri): Map<string, Promise<IssueQueryResult>> {
 		let collection = this._singleRepoStates.get(uri.path)?.issueCollection;
@@ -259,16 +267,15 @@ export class StateManager {
 			}),
 		);
 
-		for (const folderManager of this.manager.folderManagers) {
-			this.context.subscriptions.push(folderManager.onDidChangeRepositories(async (e) => {
-				if (e.added) {
-					const state = this.getOrCreateSingleRepoState(folderManager.repository.rootUri);
+		// Repositories can also be opened after initialization, such as when the agents window shows the folder of another session.
+		this.context.subscriptions.push(this.manager.onDidChangeFolderRepositories(e => {
+			if (e.added) {
+				this.refreshWhenRepositoriesAdded(e.added);
+			}
+		}));
 
-					if (state && ((state.issueCollection.size === 0) || (await Promise.all(state.issueCollection.values())).some(collection => collection.issues === undefined))) {
-						this.refresh(folderManager);
-					}
-				}
-			}));
+		for (const folderManager of this.manager.folderManagers) {
+			this.refreshWhenRepositoriesAdded(folderManager);
 
 			const singleRepoState: SingleRepoState | undefined = this.getOrCreateSingleRepoState(
 				folderManager.repository.rootUri,
@@ -286,6 +293,23 @@ export class StateManager {
 				await this.setCurrentIssueFromBranch(singleRepoState, branch, true);
 			}
 		}
+	}
+
+	/** Refreshes the issues of a folder once its GitHub repositories are added, if they were queried before. */
+	private refreshWhenRepositoriesAdded(folderManager: FolderRepositoryManager) {
+		if (this._foldersRefreshingWhenRepositoriesAdded.has(folderManager)) {
+			return;
+		}
+		this._foldersRefreshingWhenRepositoriesAdded.add(folderManager);
+		this.context.subscriptions.push(folderManager.onDidChangeRepositories(async (e) => {
+			if (e.added) {
+				const state = this.getOrCreateSingleRepoState(folderManager.repository.rootUri);
+
+				if (state && ((state.issueCollection.size === 0) || (await Promise.all(state.issueCollection.values())).some(collection => collection.issues === undefined))) {
+					this.refresh(folderManager);
+				}
+			}
+		}));
 	}
 
 	private cleanIssueState() {
@@ -407,24 +431,14 @@ export class StateManager {
 			return;
 		}
 
-		const state: IssuesState = this.getSavedState();
-		for (const branch in state.branches) {
-			if (branch === branchName) {
-				const issueModel = await singleRepoState.folderManager.resolveIssue(
-					state.branches[branch].owner,
-					state.branches[branch].repositoryName,
-					state.branches[branch].number,
-				);
-				if (issueModel) {
-					await this.setCurrentIssue(
-						singleRepoState,
-						new CurrentIssue(issueModel, singleRepoState.folderManager, this),
-						false,
-						silent
-					);
-				}
-				return;
-			}
+		const issueModel = await getIssueForBranch(singleRepoState.folderManager, branchName);
+		if (issueModel) {
+			await this.setCurrentIssue(
+				singleRepoState,
+				new CurrentIssue(issueModel, singleRepoState.folderManager, this),
+				false,
+				silent
+			);
 		}
 	}
 

@@ -14,18 +14,18 @@ import { commands, contexts } from '../common/executeCommands';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { Remote } from '../common/remote';
-import { FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, QUERIES, REMOTES, SHOW_PULL_REQUEST_NUMBER_IN_TREE, URI, URIS } from '../common/settingKeys';
+import { AUTO_REFRESH_QUERIES, FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, QUERIES, REMOTES, SCM, SHOW_PULL_REQUEST_NUMBER_IN_TREE, STRUCTURAL_DIFF_ENABLED, URI, URIS } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
 import { formatError } from '../common/utils';
 import { EXTENSION_ID } from '../constants';
 import { FolderRepositoryManager, ReposManagerState } from '../github/folderRepositoryManager';
 import { PullRequestChangeEvent } from '../github/githubRepository';
-import { PRType } from '../github/interface';
+import { MergeMethod, PRType } from '../github/interface';
 import { escapeMarkdownText, issueMarkdown } from '../github/markdownUtils';
 import { PullRequestModel } from '../github/pullRequestModel';
 import { PullRequestOverviewPanel } from '../github/pullRequestOverview';
-import { addPullRequestsToStack, getStackAutoMergeWarning, getStackCandidateForPullRequests, orderStackablePullRequests, refreshPullRequestsForStack } from '../github/pullRequestStack';
+import { addPullRequestsToStack, getStackAutoMergeOffer, getStackCandidateForPullRequests, orderStackablePullRequests, refreshPullRequestsForStack } from '../github/pullRequestStack';
 import { RepositoriesManager } from '../github/repositoriesManager';
 import { CategoryTreeNode, PRCategoryActionNode, PRCategoryActionType } from './treeNodes/categoryNode';
 import { InMemFileChangeNode } from './treeNodes/fileChangeNode';
@@ -53,6 +53,15 @@ export function getEnterpriseAuthenticationMessage(remotes: readonly Remote[], i
 	return messages.length ? messages.join('\n\n') : undefined;
 }
 
+function hasConfiguredEnterpriseInstances(): boolean {
+	try {
+		return getEnterpriseUris().length > 0;
+	} catch {
+		// Invalid configuration also has to be fixed in the settings.
+		return true;
+	}
+}
+
 function enterpriseSettingsMessage(text: string | undefined, actions: { github: boolean; githubEnterprise: boolean; configure: boolean }): vscode.MarkdownString | undefined {
 	if (!text) {
 		return undefined;
@@ -72,8 +81,12 @@ function enterpriseSettingsMessage(text: string | undefined, actions: { github: 
 	return message;
 }
 
+/**
+ * @returns The action that stacks the pull requests and, when some have auto-merge enabled, `autoMergeAction`, which also
+ * enables auto-merge for the entire stack with `stackAutoMergeMethod`, as the detail describes. `action` then disables it.
+ */
 export function getAddToStackConfirmation(ordered: readonly PullRequestModel[], candidate: StackCandidate,
-	autoMerge: readonly PullRequestModel[] = []): { message: string; detail: string; action: string } {
+	autoMerge: readonly PullRequestModel[] = []): { message: string; detail: string; action: string; autoMergeAction?: string; stackAutoMergeMethod?: MergeMethod } {
 	const existing = candidate.stackNumber !== undefined;
 	const additions = ordered.slice(1);
 	const message = existing
@@ -84,9 +97,15 @@ export function getAddToStackConfirmation(ordered: readonly PullRequestModel[], 
 	const pullRequests = existing
 		? vscode.l10n.t('Adding {0}\nto #{1}', [additions.map(pr => `#${pr.number} ${pr.title}`).join('\n'), `${ordered[0].number} ${ordered[0].title}`])
 		: ordered.map(pr => `#${pr.number} ${pr.title}`).join('\n');
-	const autoMergeWarning = getStackAutoMergeWarning(autoMerge);
-	const detail = autoMergeWarning ? `${pullRequests}\n\n${autoMergeWarning}` : pullRequests;
-	return { message, detail, action: existing ? vscode.l10n.t('Add to Stack') : vscode.l10n.t('Create Stack') };
+	const autoMergeOffer = getStackAutoMergeOffer(autoMerge);
+	if (autoMergeOffer) {
+		const detail = `${pullRequests}\n\n${autoMergeOffer.warning}`;
+		const stackAutoMergeMethod = autoMergeOffer.method;
+		return existing
+			? { message, detail, action: vscode.l10n.t('Add to Stack without Auto-Merge'), autoMergeAction: vscode.l10n.t('Add to Stack with Auto-Merge'), stackAutoMergeMethod }
+			: { message, detail, action: vscode.l10n.t('Create Stack without Auto-Merge'), autoMergeAction: vscode.l10n.t('Create Stack with Auto-Merge'), stackAutoMergeMethod };
+	}
+	return { message, detail: pullRequests, action: existing ? vscode.l10n.t('Add to Stack') : vscode.l10n.t('Create Stack') };
 }
 
 export class PullRequestsTreeDataProvider extends Disposable implements vscode.TreeDataProvider<TreeNode>, BaseTreeNode {
@@ -105,6 +124,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 	private _initialized: boolean = false;
 	private _notificationsProvider?: NotificationsManager;
 	private _notificationClearTimeout: NodeJS.Timeout | undefined;
+	private _autoRefreshInterval: ReturnType<typeof setInterval> | undefined;
 
 	get view(): vscode.TreeView<TreeNode> {
 		return this._view;
@@ -165,6 +185,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 
 		this._register({
 			dispose: () => {
+				clearInterval(this._autoRefreshInterval);
 				if (this._notificationClearTimeout) {
 					clearTimeout(this._notificationClearTimeout);
 					this._notificationClearTimeout = undefined;
@@ -220,14 +241,19 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 		}));
 
 		this._register(vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${AUTO_REFRESH_QUERIES}`)) {
+				this.updateAutoRefresh();
+			}
 			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${FILE_LIST_LAYOUT}`)
 				|| e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${SHOW_PULL_REQUEST_NUMBER_IN_TREE}`)
 				|| e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${PULL_REQUEST_AVATAR_DISPLAY}`)
 				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URIS}`)
-				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URI}`)) {
+				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URI}`)
+				|| e.affectsConfiguration(`${SCM}.${STRUCTURAL_DIFF_ENABLED}`)) {
 				this.refreshAll();
 			}
 		}));
+		this.updateAutoRefresh();
 		this._register(vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshAll()));
 
 		this._register(this._view.onDidChangeCheckboxState(e => TreeUtils.processCheckboxUpdates(e, [])));
@@ -238,6 +264,15 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 		this._register(this._view.onDidCollapseElement(collapsed => {
 			this.prsTreeModel.updateExpandedQueries(collapsed.element, false);
 		}));
+	}
+
+	private updateAutoRefresh(): void {
+		clearInterval(this._autoRefreshInterval);
+		this._autoRefreshInterval = undefined;
+		const interval = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<number>(AUTO_REFRESH_QUERIES, 0);
+		if (Number.isFinite(interval) && interval > 0) {
+			this._autoRefreshInterval = setInterval(() => this.prsTreeModel.forceClearCache(), Math.min(interval * 1000, 2147483647));
+		}
 	}
 
 	private async addSelectedPullRequestsToStack(clicked: PRNode, selected: TreeNode[] | undefined): Promise<void> {
@@ -254,17 +289,19 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 				return;
 			}
 			const candidate = await getStackCandidateForPullRequests(ordered);
-			// Pull request lists don't include auto-merge, which stacking disables, so get it before confirming.
+			// Pull request lists don't include auto-merge, which stacking changes, so get it before confirming.
 			const autoMerge = (await refreshPullRequestsForStack(ordered[0].githubRepository, ordered.map(pr => pr.number)))
 				.filter(pr => pr.autoMerge);
 			const confirmation = getAddToStackConfirmation(ordered, candidate, autoMerge);
+			const actions = confirmation.autoMergeAction ? [confirmation.autoMergeAction, confirmation.action] : [confirmation.action];
 			const approved = await vscode.window.showInformationMessage(
-				confirmation.message, { modal: true, detail: confirmation.detail }, confirmation.action,
+				confirmation.message, { modal: true, detail: confirmation.detail }, ...actions,
 			);
-			if (approved !== confirmation.action) {
+			if (approved === undefined || !actions.includes(approved)) {
 				return;
 			}
-			await addPullRequestsToStack(ordered, candidate, autoMerge.map(pr => pr.number));
+			await addPullRequestsToStack(ordered, candidate, autoMerge.map(pr => pr.number),
+				approved === confirmation.autoMergeAction ? confirmation.stackAutoMergeMethod : undefined);
 			this.refreshAll(true);
 			void vscode.window.showInformationMessage(vscode.l10n.t('Pull requests added to the stack.'));
 		} catch (error) {
@@ -650,8 +687,12 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 		}
 
 		const remotesSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string[]>(REMOTES);
+		const folderManagers = this._reposManager?.folderManagers ?? [];
+		// Unrecognized hosts may be GitHub Enterprise instances that have not been configured yet.
+		const hasUnrecognizedRemotes = folderManagers.some(manager => manager.unrecognizedRemotes.length > 0);
+		const onlyUnrecognizedRemotes = hasUnrecognizedRemotes && folderManagers.every(manager => manager.unrecognizedRemotes.length > 0);
 		let actions: PRCategoryActionNode[];
-		if (remotesSetting) {
+		if (remotesSetting && !onlyUnrecognizedRemotes) {
 			actions = [
 				new PRCategoryActionNode(this, PRCategoryActionType.NoMatchingRemotes),
 				new PRCategoryActionNode(this, PRCategoryActionType.ConfigureRemotes),
@@ -661,7 +702,13 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 			actions = [new PRCategoryActionNode(this, PRCategoryActionType.NoRemotes)];
 		}
 
-		if (remotes.some(remote => remote.isEnterprise) && !this._reposManager?.credentialStore.isAuthenticated(AuthProvider.githubEnterprise)) {
+		const enterpriseSignedIn = !!this._reposManager?.credentialStore.isAuthenticated(AuthProvider.githubEnterprise);
+		// Enterprise sign-in only offers to add a host when no instances are configured.
+		const mustConfigureEnterprise = hasUnrecognizedRemotes && (enterpriseSignedIn || hasConfiguredEnterpriseInstances());
+		if (mustConfigureEnterprise) {
+			actions.push(new PRCategoryActionNode(this, PRCategoryActionType.ConfigureEnterprise));
+		}
+		if (!enterpriseSignedIn && ((hasUnrecognizedRemotes && !mustConfigureEnterprise) || remotes.some(remote => remote.isEnterprise))) {
 			actions.push(new PRCategoryActionNode(this, PRCategoryActionType.LoginEnterprise));
 		}
 

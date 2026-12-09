@@ -17,7 +17,7 @@ import { openIssueOrPullRequestOnGitHub } from './openOnGitHub';
 import { getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick } from './quickPicks';
 import type { RepositoriesManager } from './repositoriesManager';
 import { isInCodespaces, processPermalinks, vscodeDevPrLink } from './utils';
-import { ChangeAssigneesReply, DisplayLabel, FileUploadCompletedMessage, Issue, IssuePreview, OverviewItemPreview, ProjectItemsReply, SubmitReviewArgs, SubmitReviewReply, UnresolvedIdentity, UploadFilesReply, UploadPastedFilesArgs } from './views';
+import { ChangeAssigneesReply, DeleteCommentReply, DisplayLabel, FileUploadCompletedMessage, Issue, IssuePreview, OverviewItemPreview, ProjectItemsReply, SubmitReviewArgs, SubmitReviewReply, UnresolvedIdentity, UploadFilesReply, UploadPastedFilesArgs } from './views';
 import { COPILOT_ACCOUNTS, IComment } from '../common/comment';
 import { emojify, ensureEmojis } from '../common/emoji';
 import Logger from '../common/logger';
@@ -27,6 +27,7 @@ import { CommentEvent, EventType, ReviewStateValue, TimelineEvent } from '../com
 import { asPromise, formatError } from '../common/utils';
 import { generateUuid } from '../common/uuid';
 import { IRequestMessage, WebviewBase } from '../common/webview';
+import { ISSUE_DESCRIPTION_COLLAPSED } from '../extensionState';
 
 export function panelKey(owner: string, repo: string, number: number): string {
 	return `${owner}/${repo}#${number}`;
@@ -50,6 +51,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	protected _scrollPosition = { x: 0, y: 0 };
 	private _identityUpdateSequence = 0;
 	protected readonly previewLog = { label: 'Issue', id: IssueOverviewPanel.ID };
+	/** Where whether descriptions are collapsed is remembered, separately for issues and pull requests. */
+	protected readonly descriptionCollapsedKey: string = ISSUE_DESCRIPTION_COLLAPSED;
 
 	protected get _folderRepositoryManager(): FolderRepositoryManager {
 		if (this._localFolderRepositoryManager) {
@@ -79,6 +82,14 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				}
 			},
 		);
+	}
+
+	/**
+	 * Whether the workspace has more than one GitHub repository folder, in which case the repository is shown with branch names.
+	 */
+	protected static isMultiRepoWorkspace(): boolean {
+		const folderManagers = IssueOverviewPanel._repositoriesManager?.folderManagers ?? [];
+		return folderManagers.filter(manager => manager.gitHubRepositories.length > 0).length > 1;
 	}
 
 	protected static _getViewColumn(toTheSide: boolean, panel?: IssueOverviewPanel): number | undefined {
@@ -231,7 +242,6 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		}));
 
 		this._register(this._panel.onDidChangeViewState(e => this.onDidChangeViewState(e)));
-		this.lastRefreshTime = new Date();
 		this.pollForUpdates(true);
 		this._register(vscode.workspace.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${WEBVIEW_REFRESH_INTERVAL}`)) {
@@ -253,7 +263,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	}
 
 	private timeout: NodeJS.Timeout | undefined = undefined;
-	private lastRefreshTime: Date;
+	private lastRefreshTime: Date | undefined;
 	private pollForUpdates(isVisible: boolean, refreshImmediately: boolean = false): void {
 		clearTimeout(this.timeout);
 		if (this.isDisposed) {
@@ -261,19 +271,19 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		}
 		const refresh = async () => {
 			const item = this._item;
-			if (!item || this.isDisposed) {
+			if (!item || !this.lastRefreshTime || this.isDisposed || !this._panel.visible) {
 				return;
 			}
 			try {
 				const previousRefreshTime = this.lastRefreshTime;
 				const lastRefreshTime = await item.getLastUpdateTime(previousRefreshTime);
-				if (this.isDisposed || item !== this._item) {
+				if (this.isDisposed || item !== this._item || !this._panel.visible) {
 					return;
 				}
-				this.lastRefreshTime = lastRefreshTime;
 				if (lastRefreshTime.getTime() > previousRefreshTime.getTime()) {
 					await this.refreshPanel();
 				}
+				this.lastRefreshTime = lastRefreshTime;
 			} catch (error) {
 				Logger.error(`Failed to poll overview updates: ${formatError(error)}`, IssueOverviewPanel.ID);
 			}
@@ -298,6 +308,19 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 
 	protected continueOnGitHub() {
 		return isInCodespaces();
+	}
+
+	/** Whether the description opens collapsed, which is how the last description of this kind was left. */
+	protected isDescriptionCollapsed(): boolean {
+		return this._folderRepositoryManager.context.globalState.get<boolean>(this.descriptionCollapsedKey, false);
+	}
+
+	private async setDescriptionCollapsed(message: IRequestMessage<boolean>): Promise<void> {
+		try {
+			await this._folderRepositoryManager.context.globalState.update(this.descriptionCollapsedKey, message.args === true);
+		} finally {
+			await this._replyMessage(message, {});
+		}
 	}
 
 	protected async getInitializeContext(currentUser: IAccount, issue: IssueModel, timelineEvents: TimelineEvent[], repositoryAccess: RepoAccessAndMergeMethods, viewerCanEdit: boolean, assignableUsers: IAccount[]): Promise<Issue> {
@@ -340,6 +363,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			canRequestCopilotReview: false,
 			reactions: issue.item.reactions,
 			isAuthor: issue.author.login === currentUser.login,
+			isDescriptionCollapsed: this.isDescriptionCollapsed(),
 		};
 
 		return context;
@@ -362,6 +386,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 						state: issueModel.state,
 						stateReason: issueModel.stateReason,
 						isIssue: true,
+						isDescriptionCollapsed: this.isDescriptionCollapsed(),
 					} satisfies IssuePreview,
 				});
 				Logger.debug('Issue overview preview loaded from model', IssueOverviewPanel.ID);
@@ -476,7 +501,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 					}
 					const preview = await this.getPreview(repository, identity.number);
 					if (isLoading()) {
-						await this._postMessage({ command: 'pr.preview', pullrequest: preview });
+						await this._postMessage({ command: 'pr.preview', pullrequest: { ...preview, isDescriptionCollapsed: this.isDescriptionCollapsed() } });
 						Logger.debug(`${this.previewLog.label} overview preview loaded in ${Date.now() - start}ms`, this.previewLog.id);
 					}
 				} catch (error) {
@@ -519,6 +544,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				throw new Error(`Failed to resolve ${this.getItemTypeName()} #${identity.number} in ${identity.owner}/${identity.repo}`);
 			}
 			const resolvedIssueModel = issueModel;
+			// Snapshot before initialization yields: other consumers can update the shared model while the panel is hidden.
+			this.lastRefreshTime ??= new Date(resolvedIssueModel.item.updatedAt);
 			if (progressLocation) {
 				return await vscode.window.withProgress({ location: { viewId: progressLocation } }, () => this.updateItem(resolvedIssueModel));
 			} else {
@@ -555,7 +582,11 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			case 'pr.edit-title':
 				return this.editTitle(message);
 			case 'pr.refresh':
-				this.refreshPanel();
+				try {
+					await this.refreshPanel();
+				} finally {
+					await this._replyMessage(message, {});
+				}
 				return;
 			case 'pr.add-labels':
 				return this.addLabels(message);
@@ -576,7 +607,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			case 'pr.add-assignee-copilot':
 				return this.addAssigneeCopilot(message);
 			case 'pr.copy-prlink':
-				return this.copyItemLink();
+				return this.copyItemLink(message);
 			case 'pr.copy-vscodedevlink':
 				return this.copyVscodeDevLink();
 			case 'pr.openOnGitHub':
@@ -592,6 +623,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				return this.uploadFiles(message);
 			case 'pr.upload-pasted-files':
 				return this.uploadPastedFiles(message);
+			case 'pr.set-description-collapsed':
+				return this.setDescriptionCollapsed(message);
 			default:
 				return this.MESSAGE_UNHANDLED;
 		}
@@ -714,6 +747,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			await this.refreshTimeline();
 		} catch (e) {
 			vscode.window.showErrorMessage(formatError(e));
+			this._throwError(message, formatError(e));
 		}
 	}
 
@@ -976,11 +1010,34 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			await this.refreshTimeline();
 		} catch (e) {
 			vscode.window.showErrorMessage(formatError(e));
+			this._throwError(message, formatError(e));
 		}
 	}
 
 	private async changeProjects(message: IRequestMessage<void>): Promise<void> {
-		return getProjectFromQuickPick(this._folderRepositoryManager, this._item.githubRepository, this._item.item.projectItems?.map(item => item.project), (project) => this.updateProjects(project, message));
+		const repository = this._item.githubRepository;
+		try {
+			if (!(await repository.canGetProjectsNow())) {
+				await repository.ensureAdditionalScopes();
+				if (!(await repository.canGetProjectsNow())) {
+					return this._replyMessage(message, { projectItems: this._item.item.projectItems });
+				}
+				const refreshed = await this.resolveModel(this._identity);
+				if (!refreshed) {
+					throw new Error(vscode.l10n.t('Unable to load current project associations.'));
+				}
+				this._item = refreshed;
+			}
+			const projects = await getProjectFromQuickPick(this._folderRepositoryManager, this._item.githubRepository, this._item.item.projectItems?.map(item => item.project));
+			if (!projects) {
+				return this._replyMessage(message, { projectItems: this._item.item.projectItems });
+			}
+			return await this.updateProjects(projects, message);
+		} catch (error) {
+			const errorMessage = vscode.l10n.t('Unable to load or update projects: {0}', formatError(error));
+			vscode.window.showErrorMessage(errorMessage);
+			return this._throwError(message, errorMessage);
+		}
 	}
 
 	private async updateProjects(projects: IProject[] | undefined, message: IRequestMessage<void>) {
@@ -995,8 +1052,13 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	}
 
 	private async removeProject(message: IRequestMessage<IProjectItem>): Promise<void> {
-		await this._item.removeProjects([message.args]);
-		return this._replyMessage(message, {});
+		try {
+			await this._item.removeProjects([message.args]);
+			return this._replyMessage(message, {});
+		} catch (e) {
+			vscode.window.showErrorMessage(formatError(e));
+			return this._throwError(message, formatError(e));
+		}
 	}
 
 	private async addAssigneeYourself(message: IRequestMessage<void>): Promise<void> {
@@ -1015,6 +1077,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			this._replyMessage(message, reply);
 		} catch (e) {
 			vscode.window.showErrorMessage(formatError(e));
+			this._throwError(message, formatError(e));
 		}
 	}
 
@@ -1033,11 +1096,19 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			this._replyMessage(message, reply);
 		} catch (e) {
 			vscode.window.showErrorMessage(formatError(e));
+			this._throwError(message, formatError(e));
 		}
 	}
 
-	private async copyItemLink(): Promise<void> {
-		return vscode.env.clipboard.writeText(this._item.html_url);
+	/** The webview shows whether the link was copied, so a failure is only logged here. */
+	private async copyItemLink(message: IRequestMessage<void>): Promise<void> {
+		try {
+			await vscode.env.clipboard.writeText(this._item.html_url);
+			return this._replyMessage(message, {});
+		} catch (e) {
+			Logger.error(`Copying the link failed: ${formatError(e)}`, IssueOverviewPanel.ID);
+			return this._throwError(message, formatError(e));
+		}
 	}
 
 	private async copyVscodeDevLink(): Promise<void> {
@@ -1063,21 +1134,20 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		return this._item.deleteIssueComment(comment.id.toString());
 	}
 
-	private deleteComment(message: IRequestMessage<IComment>) {
-		vscode.window
-			.showWarningMessage(vscode.l10n.t('Are you sure you want to delete this comment?'), { modal: true }, 'Delete')
-			.then(value => {
-				if (value === 'Delete') {
-					this.deleteCommentPromise(message.args)
-						.then(_ => {
-							this._replyMessage(message, {});
-						})
-						.catch(e => {
-							this._throwError(message, e);
-							vscode.window.showErrorMessage(formatError(e));
-						});
-				}
-			});
+	private async deleteComment(message: IRequestMessage<IComment>): Promise<void> {
+		const value = await vscode.window.showWarningMessage(vscode.l10n.t('Are you sure you want to delete this comment?'), { modal: true }, 'Delete');
+		if (value !== 'Delete') {
+			const reply: DeleteCommentReply = { deleted: false };
+			return this._replyMessage(message, reply);
+		}
+		try {
+			await this.deleteCommentPromise(message.args);
+			const reply: DeleteCommentReply = { deleted: true };
+			return this._replyMessage(message, reply);
+		} catch (e) {
+			this._throwError(message, e);
+			vscode.window.showErrorMessage(formatError(e));
+		}
 	}
 
 	protected async openLocalFile(message: IRequestMessage<OpenLocalFileArgs>): Promise<void> {
@@ -1104,20 +1174,26 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	}
 
 	protected async close(message: IRequestMessage<string>) {
-		let comment: IComment | undefined;
-		if (message.args) {
-			comment = await this._item.createIssueComment(message.args);
+		try {
+			let comment: IComment | undefined;
+			if (message.args) {
+				comment = await this._item.createIssueComment(message.args);
+			}
+			const closeUpdate = await this._item.close();
+			const result: CloseResult = {
+				state: closeUpdate.item.state.toUpperCase() as GithubItemStateEnum,
+				commentEvent: comment ? {
+					...comment,
+					event: EventType.Commented
+				} : undefined,
+				closeEvent: closeUpdate.closedEvent
+			};
+			this._replyMessage(message, result);
+		} catch (e) {
+			Logger.error(`Closing failed: ${formatError(e)}`, IssueOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Closing failed. {0}', formatError(e)));
+			this._throwError(message, formatError(e));
 		}
-		const closeUpdate = await this._item.close();
-		const result: CloseResult = {
-			state: closeUpdate.item.state.toUpperCase() as GithubItemStateEnum,
-			commentEvent: comment ? {
-				...comment,
-				event: EventType.Commented
-			} : undefined,
-			closeEvent: closeUpdate.closedEvent
-		};
-		this._replyMessage(message, result);
 	}
 
 	protected _removeFromPanels(): void {

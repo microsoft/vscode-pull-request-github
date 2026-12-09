@@ -4,20 +4,26 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import { gql } from 'apollo-boost';
+import { DocumentNode, gql, NetworkStatus } from 'apollo-boost';
 import { Response } from 'cross-fetch';
+import { print } from 'graphql';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 import * as vscode from 'vscode';
 import { GitHubManager } from '../../authentication/githubServer';
 import * as enterpriseConfiguration from '../../authentication/configuration';
 import { AuthenticationError, AuthProvider, GitHubServerType } from '../../common/authentication';
+import Logger from '../../common/logger';
 import { GitHubRemote, parseRemote } from '../../common/remote';
+import { isObject } from '../../common/utils';
 import { GithubRemoteSourceProvider } from '../../gitExtensionIntegration';
 import { CredentialStore, CredentialStoreSessionsChangeEvent, GitHub } from '../../github/credentials';
 import { GitHubRepository } from '../../github/githubRepository';
-import { LoggingOctokit } from '../../github/loggingOctokit';
+import { IssueModel } from '../../github/issueModel';
+import { LoggingApolloClient, LoggingOctokit } from '../../github/loggingOctokit';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import * as utils from '../../github/utils';
+import { PullRequestBuilder as GraphQLPullRequestBuilder } from '../builders/graphql/pullRequestBuilder';
+import { RepositoryBuilder } from '../builders/rest/repoBuilder';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockTelemetry } from '../mocks/mockTelemetry';
 
@@ -147,6 +153,239 @@ describe('authIssuers', function () {
 			assert.strictEqual(showError.called, false);
 		});
 	}
+
+	describe('Enterprise server version warning', function () {
+		for (const [version, unsupported] of [
+			['3.9.9', true],
+			['3.14.9', true],
+			['enterprise-server@3.14.1', true],
+			['3.15.0', false],
+			['enterprise-server@3.20.2', false],
+			['4.0.0', false],
+			['unknown', false],
+			[undefined, false],
+		] as const) {
+			it(`${unsupported ? 'warns' : 'does not warn'} for ${version ?? 'a missing version header'}`, async function () {
+				const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+				apiCall.resolves({
+					data: { login: 'octocat', node_id: 'user', html_url: `${hostB}/octocat`, avatar_url: '', type: 'User' },
+					headers: version ? { 'x-github-enterprise-version': version } : {},
+				});
+				selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+
+				await store.create({ silent: true });
+				await store.getCurrentUser(AuthProvider.githubEnterprise);
+
+				assert.strictEqual(warning.callCount, unsupported ? 1 : 0);
+				if (unsupported) {
+					assert.match(warning.firstCall.args[0], /GitHub Enterprise Server .*host-b\.example.*3\.15 or later/);
+				}
+			});
+		}
+
+		it('warns once per Enterprise server, including after an account refresh', async function () {
+			const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+			apiCall.resolves({
+				data: { login: 'octocat', node_id: 'user', html_url: `${hostB}/octocat`, avatar_url: '', type: 'User' },
+				headers: { 'x-github-enterprise-version': '3.14.0' },
+			});
+			selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+			await store.create({ silent: true });
+			await store.getCurrentUser(AuthProvider.githubEnterprise);
+			await refreshSession(session(`${hostB}/login/oauth`, { accessToken: 'refreshed-token' }));
+			await store.getCurrentUser(AuthProvider.githubEnterprise);
+			await refreshSession(session(`${hostA}/login/oauth`));
+			await store.getCurrentUser(AuthProvider.githubEnterprise);
+
+			assert.strictEqual(warning.callCount, 2);
+			assert.match(warning.firstCall.args[0], /host-b\.example/);
+			assert.match(warning.secondCall.args[0], /host-a\.example/);
+		});
+
+		it('does not warn for a GitHub.com session', async function () {
+			const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+			apiCall.resolves({
+				data: { login: 'octocat', node_id: 'user', html_url: 'https://github.com/octocat', avatar_url: '', type: 'User' },
+				headers: { 'x-github-enterprise-version': '3.14.0' },
+			});
+			selected.set(AuthProvider.github, session());
+			await store.create({ silent: true });
+			await store.getCurrentUser(AuthProvider.github);
+			sinon.assert.notCalled(warning);
+		});
+
+		it('checks metadata when the Enterprise version header is not exposed', async function () {
+			const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+			apiCall.onFirstCall().resolves({
+				data: { login: 'octocat', node_id: 'user', html_url: `${hostB}/octocat`, avatar_url: '', type: 'User' },
+				headers: {},
+			});
+			apiCall.onSecondCall().resolves({ data: { installed_version: '3.14.2' } });
+			selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+
+			await store.create({ silent: true });
+			await store.getCurrentUser(AuthProvider.githubEnterprise);
+			await new Promise<void>(resolve => setImmediate(resolve));
+
+			sinon.assert.calledOnce(warning);
+			assert.match(warning.firstCall.args[0], /3\.14\.2.*3\.15 or later/);
+		});
+
+		it('keeps the user available if the Enterprise metadata request fails', async function () {
+			const warning = sinon.stub(Logger, 'warn');
+			apiCall.onFirstCall().resolves({
+				data: { login: 'octocat', node_id: 'user', html_url: `${hostB}/octocat`, avatar_url: '', type: 'User' },
+				headers: {},
+			});
+			apiCall.onSecondCall().rejects(new Error('Metadata unavailable'));
+			selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+
+			await store.create({ silent: true });
+			assert.strictEqual((await store.getCurrentUser(AuthProvider.githubEnterprise)).login, 'octocat');
+			await new Promise<void>(resolve => setImmediate(resolve));
+
+			assert.ok(warning.calledWithMatch(/Unable to determine GitHub Enterprise version.*Metadata unavailable/));
+		});
+
+		it('does not request metadata for GHE.com hosts when the version header is absent', async function () {
+			const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+			apiCall.resolves({
+				data: { login: 'octocat', node_id: 'user', html_url: 'https://tenant.ghe.com/octocat', avatar_url: '', type: 'User' },
+				headers: {},
+			});
+			selected.set(AuthProvider.githubEnterprise, session('https://tenant.ghe.com/login/oauth'));
+
+			await store.create({ silent: true });
+			await store.getCurrentUser(AuthProvider.githubEnterprise);
+			await new Promise<void>(resolve => setImmediate(resolve));
+
+			sinon.assert.calledOnce(apiCall);
+			sinon.assert.notCalled(warning);
+		});
+	});
+
+	it('loads and updates Enterprise projects after granting additional scopes', async function () {
+		const existing = { id: 'existing-item', project: { id: 'existing-project', title: 'Existing project' } };
+		const replacement = { id: 'new-project', title: 'New project' };
+		const organization = { id: 'org-project', title: 'Organization project' };
+		const source = new GraphQLPullRequestBuilder().build();
+		assert.ok(source.repository);
+		const rawItem = source.repository.pullRequest;
+		const requests: { operationName: string; query: string; variables: Record<string, unknown> }[] = [];
+		const respond = (document: DocumentNode, variables: unknown) => {
+			const operation = document.definitions.find(definition => definition.kind === 'OperationDefinition');
+			assert.ok(operation?.name);
+			assert.ok(isObject(variables));
+			const request = { operationName: operation.name.value, query: print(document), variables };
+			requests.push(request);
+			const item = { ...rawItem, projectItems: request.variables.includeProjects ? { nodes: [existing] } : undefined };
+			switch (request.operationName) {
+				case 'PullRequest':
+					return { repository: { pullRequest: item } };
+				case 'Issue':
+					return { repository: { issue: item } };
+				case 'GetRepoProjects':
+					return { repository: { projectsV2: { nodes: [replacement] } } };
+				case 'GetOrgProjects':
+					return { organization: { projectsV2: { nodes: [organization] } } };
+				case 'RemovePullRequestFromProject':
+					return { deleteProjectV2Item: { deletedItemId: existing.id } };
+				case 'AddPullRequestToProject':
+					return { addProjectV2ItemById: { item: { id: 'new-item' } } };
+				case 'CreatePullRequest':
+					return { createPullRequest: { pullRequest: item } };
+				case 'RevertPullRequest':
+					return { revertPullRequest: { revertPullRequest: item } };
+				default:
+					throw new Error(`Unexpected GraphQL operation ${request.operationName}`);
+			}
+		};
+		sinon.stub(LoggingApolloClient.prototype, 'query').callsFake(async options => ({
+			data: respond(options.query, options.variables), loading: false, networkStatus: NetworkStatus.ready, stale: false,
+		}));
+		sinon.stub(LoggingApolloClient.prototype, 'mutate').callsFake(async options => ({
+			data: respond(options.mutation, options.variables),
+		}));
+		selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+		await store.create({ silent: true });
+		const remote = parseRemote('origin', `${hostB}/owner/repo`);
+		assert.ok(remote);
+		const repo = new GitHubRepository(1, GitHubRemote.remoteAsGitHub(remote, GitHubServerType.Enterprise), context.extensionUri, store, new MockTelemetry(), true);
+		context.subscriptions.push(repo);
+
+		const before = await repo.getPullRequest(1347, 'test', false, false, 'overview');
+		assert.ok(before);
+		assert.strictEqual(before.item.projectItems, undefined);
+		assert.strictEqual(requests[0].variables.includeProjects, false);
+		assert.strictEqual(await repo.canGetProjectsNow(), false);
+		assert.strictEqual(repo.areQueriesLimited, true);
+
+		const revertedWithoutScopes = await repo.revertPullRequest('pr', 'Revert', '', false);
+		assert.strictEqual(revertedWithoutScopes.item.projectItems, undefined);
+		assert.strictEqual(requests[requests.length - 1].variables.includeProjects, false);
+
+		selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`, { id: 'upgraded', scopes: additionalScopes }));
+		await store.getHubEnsureAdditionalScopes(AuthProvider.githubEnterprise);
+		const pullRequest = await repo.getPullRequest(1347, 'test', false, false, 'overview');
+		assert.ok(pullRequest);
+		assert.deepStrictEqual(pullRequest.item.projectItems, [existing]);
+		const upgradedRequest = requests.find(request => request.operationName === 'PullRequest' && request.variables.includeProjects);
+		assert.ok(upgradedRequest);
+		assert.match(upgradedRequest.query, /projectItems/);
+		assert.doesNotMatch(upgradedRequest.query, /stackEntry|assignedActors/);
+		assert.strictEqual(await repo.canGetProjectsNow(), true);
+		assert.deepStrictEqual(await repo.getProjects(), [replacement]);
+		assert.deepStrictEqual(await repo.getOrgProjects(), [organization]);
+
+		sinon.stub(repo, 'getMaxIssue').resolves(1347);
+		sinon.stub(repo, 'getMaxPullRequest').resolves(1347);
+		sinon.stub(IssueModel.prototype, 'getLastUpdateTime').callsFake(async time => time);
+		const issue = await repo.getIssue(1347);
+		assert.deepStrictEqual(issue?.item.projectItems, [existing]);
+		assert.strictEqual(requests.find(request => request.operationName === 'Issue')?.variables.includeProjects, true);
+
+		assert.deepStrictEqual(await pullRequest.updateProjects([replacement]), [{ id: 'new-item', project: replacement }]);
+		assert.deepStrictEqual(requests.slice(-2).map(request => request.operationName), ['RemovePullRequestFromProject', 'AddPullRequestToProject']);
+
+		sinon.stub(repo, 'getMetadata').resolves({ ...new RepositoryBuilder().build(), node_id: 'repository' });
+		const created = await repo.createPullRequest({ owner: 'owner', repo: 'repo', base: 'main', head: 'branch', title: 'New PR' });
+		assert.deepStrictEqual(created.item.projectItems, [existing]);
+		const reverted = await repo.revertPullRequest('pr', 'Revert', '', false);
+		assert.deepStrictEqual(reverted.item.projectItems, [existing]);
+		assert.deepStrictEqual(requests.slice(-2).map(request => [request.operationName, request.variables.includeProjects]), [
+			['CreatePullRequest', true], ['RevertPullRequest', true],
+		]);
+	});
+
+	it('keeps project access when a query falls back to the limited schema', async function () {
+		const requests: { query: string; variables: Record<string, unknown> }[] = [];
+		sinon.stub(LoggingApolloClient.prototype, 'query').callsFake(async options => {
+			assert.ok(isObject(options.variables));
+			requests.push({ query: print(options.query), variables: { ...options.variables } });
+			if (requests.length === 1) {
+				throw Object.assign(new Error('Unsupported field'), {
+					graphQLErrors: [{ extensions: { code: 'undefinedField' } }],
+				});
+			}
+			return { data: { repository: {} }, loading: false, networkStatus: NetworkStatus.ready, stale: false };
+		});
+		selected.set(AuthProvider.github, session(undefined, { scopes: additionalScopes }));
+		await store.create({ silent: true });
+		const remote = parseRemote('origin', 'https://github.com/owner/repo');
+		assert.ok(remote);
+		const repo = new GitHubRepository(1, GitHubRemote.remoteAsGitHub(remote, GitHubServerType.GitHubDotCom), context.extensionUri, store, new MockTelemetry(), true);
+		context.subscriptions.push(repo);
+		await repo.ensure();
+
+		await repo.query({ query: repo.schema.PullRequest, variables: { owner: 'owner', name: 'repo', number: 1 } });
+
+		assert.strictEqual(requests.length, 2);
+		assert.match(requests[0].query, /stackEntry/);
+		assert.doesNotMatch(requests[1].query, /stackEntry/);
+		assert.strictEqual(requests[1].variables.includeProjects, true);
+		assert.strictEqual(repo.areQueriesLimited, true);
+		assert.strictEqual(await repo.canGetProjectsNow(), true);
+	});
 
 	it('preserves public environment-token authentication', async function () {
 		process.env.GITHUB_OAUTH_TOKEN = 'public-test-token';
@@ -332,11 +571,25 @@ describe('authIssuers', function () {
 		selected.set(AuthProvider.githubEnterprise, original);
 		await store.create({ silent: true });
 		getSession.resetHistory();
-		await store.handleAuthError(AuthProvider.githubEnterprise);
-		assert.strictEqual(getSession.firstCall.args[0], AuthProvider.githubEnterprise);
-		assert.deepStrictEqual(getSession.firstCall.args[2].account, original.account);
-		assert.deepStrictEqual(getSession.firstCall.args[2].authorizationServer, original.authorizationServer);
-		assert.ok(getSession.firstCall.args[2].forceNewSession);
+		await store.handleAuthError(AuthProvider.githubEnterprise, enterpriseHub());
+		const forced = getSession.getCalls().filter(call => call.args[2].forceNewSession);
+		assert.strictEqual(forced.length, 1);
+		assert.strictEqual(forced[0].args[0], AuthProvider.githubEnterprise);
+		assert.deepStrictEqual(forced[0].args[2].account, original.account);
+		assert.deepStrictEqual(forced[0].args[2].authorizationServer, original.authorizationServer);
+	});
+
+	it('does not force reauthentication when only the same account on another Enterprise server remains', async function () {
+		selected.set(AuthProvider.githubEnterprise, session(`${hostB}/login/oauth`));
+		await store.create({ silent: true });
+		const hub = enterpriseHub();
+		// The session moved to another server, but the session change event has not been handled yet.
+		selected.set(AuthProvider.githubEnterprise, session(`${hostA}/login/oauth`, { id: 'host-a-session' }));
+		getSession.resetHistory();
+
+		assert.deepStrictEqual(await store.handleAuthError(AuthProvider.githubEnterprise, hub), { canceled: true });
+		assert.ok(getSession.called);
+		assert.ok(getSession.getCalls().every(call => !call.args[2].forceNewSession));
 	});
 
 	it('does not open a picker or guess a host when silent native selection is unavailable', async function () {

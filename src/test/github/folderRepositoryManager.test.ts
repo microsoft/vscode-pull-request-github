@@ -4,13 +4,16 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { default as assert } from 'assert';
+import { Octokit } from '@octokit/rest';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 
 import { FolderRepositoryManager, titleAndBodyFrom } from '../../github/folderRepositoryManager';
 import { MockRepository } from '../mocks/mockRepository';
+import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
 import { MockTelemetry } from '../mocks/mockTelemetry';
 import { MockCommandRegistry } from '../mocks/mockCommandRegistry';
 import { PullRequestModel } from '../../github/pullRequestModel';
+import { PullRequestGitHelper } from '../../github/pullRequestGitHelper';
 import { GitHubRemote, Remote } from '../../common/remote';
 import { Protocol } from '../../common/protocol';
 import { GitHubRepository } from '../../github/githubRepository';
@@ -19,9 +22,9 @@ import { convertRESTPullRequestToRawPullRequest } from '../../github/utils';
 import { IGit, Repository } from '../../api/api';
 import { GitApiImpl, RefType } from '../../api/api1';
 import { CredentialStore } from '../../github/credentials';
-import { LoggingOctokit } from '../../github/loggingOctokit';
+import { LoggingOctokit, RateLogger } from '../../github/loggingOctokit';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
-import { commands, env, EventEmitter, MessageItem, MessageOptions, Uri, window, workspace } from 'vscode';
+import { commands, env, EventEmitter, QuickPickItem, Uri, window, workspace } from 'vscode';
 import { AuthProvider, GitHubServerType } from '../../common/authentication';
 import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
 import { RepositoriesManager } from '../../github/repositoriesManager';
@@ -57,6 +60,49 @@ describe('PullRequestManager', function () {
 
 	afterEach(function () {
 		sinon.restore();
+	});
+
+	describe('project selection', function () {
+		it('loads organization projects after additional permissions are granted', async function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const repo = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			const repositoryProject = { id: 'repo-project', title: 'Repository project' };
+			const organizationProject = { id: 'org-project', title: 'Organization project' };
+			const available = sinon.stub(repo, 'canGetProjectsNow');
+			available.onFirstCall().resolves(false);
+			available.onSecondCall().resolves(true);
+			let resolveProjects!: (projects: typeof repositoryProject[]) => void;
+			sinon.stub(repo, 'getProjects').returns(new Promise(resolve => resolveProjects = resolve));
+			const getOrgProjects = sinon.stub(manager, 'getOrgProjects').resolves({ origin: [organizationProject] });
+
+			try {
+				const projects = manager.getAllProjects(repo);
+				await new Promise(resolve => setImmediate(resolve));
+				sinon.assert.notCalled(getOrgProjects);
+				resolveProjects([repositoryProject]);
+				assert.deepStrictEqual(await projects, [repositoryProject, organizationProject]);
+				assert(getOrgProjects.calledOnceWithExactly(true));
+			} finally {
+				repo.dispose();
+			}
+		});
+
+		it('does not request organization projects when the permissions upgrade is canceled', async function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const repo = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			sinon.stub(repo, 'canGetProjectsNow').resolves(false);
+			sinon.stub(repo, 'getProjects').resolves(undefined);
+			const getOrgProjects = sinon.stub(manager, 'getOrgProjects');
+
+			try {
+				assert.deepStrictEqual(await manager.getAllProjects(repo), []);
+				sinon.assert.notCalled(getOrgProjects);
+			} finally {
+				repo.dispose();
+			}
+		});
 	});
 
 	describe('overview resolution', function () {
@@ -189,6 +235,26 @@ describe('PullRequestManager', function () {
 	});
 
 	describe('updateRepositories', function () {
+		it('offers to reauthenticate after a SAML authorization failure', async function () {
+			await repository.addRemote('origin', 'https://github.com/owner/repo');
+			sinon.stub(manager.credentialStore, 'isAuthenticated').returns(true);
+			sinon.stub(manager.credentialStore, 'isAnyAuthenticated').returns(true);
+			const showSamlMessageAndAuth = sinon.stub(manager.credentialStore, 'showSamlMessageAndAuth').resolves({ canceled: false });
+			const showErrorMessage = sinon.stub(window, 'showErrorMessage').resolves({ title: 'Reauthenticate' });
+			const metadata = { ...new RepositoryBuilder().build(), currentUser: new UserBuilder().build() };
+			sinon.stub(GitHubRepository.prototype, 'getMetadata').resolves(metadata);
+			let resolveRemoteCalls = 0;
+			sinon.stub(GitHubRepository.prototype, 'resolveRemote').callsFake(async () => ++resolveRemoteCalls === 3);
+			sinon.stub(manager, 'getAssignableUsers').resolves({});
+
+			await manager.updateRepositories();
+
+			assert.strictEqual(showSamlMessageAndAuth.calledTwice, true);
+			assert.strictEqual(showErrorMessage.calledOnce, true);
+			assert.deepStrictEqual(showErrorMessage.firstCall.args[2], { title: 'Reauthenticate' });
+			assert.strictEqual(manager.gitHubRepositories.length, 1);
+		});
+
 		it('skips a repository after a 404 without affecting healthy repositories', async function () {
 			const inaccessibleUrl = 'https://github.com/owner/missing';
 			const inaccessibleRemote = new GitHubRemote('origin', inaccessibleUrl, new Protocol(inaccessibleUrl), GitHubServerType.GitHubDotCom);
@@ -324,6 +390,65 @@ describe('PullRequestManager', function () {
 		});
 	});
 
+	describe('account preferences for inaccessible repositories', function () {
+		let request: SinonStub;
+		let preferences: SinonStub;
+
+		beforeEach(function () {
+			const octokit = new LoggingOctokit(new Octokit(), new RateLogger(telemetry, false));
+			sinon.stub(GitHubRepository.prototype, 'ensure').callsFake(async function (this: GitHubRepository) {
+				return this;
+			});
+			sinon.stub(GitHubRepository.prototype, 'hub').get(() => ({ octokit }));
+			request = sinon.stub(LoggingOctokit.prototype, 'call').rejects(Object.assign(new Error('Not Found'), { status: 404 }));
+			sinon.stub(manager.credentialStore, 'isAuthenticated').returns(true);
+			sinon.stub(manager.credentialStore, 'isAnyAuthenticated').returns(true);
+			// Leave the prompt open to ensure callers do not wait for it.
+			preferences = sinon.stub(manager.credentialStore, 'showAccountPreferencesForInaccessibleRepository').returns(new Promise<void>(() => { }));
+		});
+
+		afterEach(function () {
+			for (const repo of manager.gitHubRepositories) {
+				repo.dispose();
+			}
+			manager.dispose();
+			if (manager.context instanceof MockExtensionContext) {
+				manager.context.dispose();
+			}
+		});
+
+		it('offers them when a workspace remote returns 404', async function () {
+			await repository.addRemote('origin', 'https://github.com/owner/missing');
+			sinon.stub(manager, 'getAssignableUsers').resolves({});
+
+			await manager.updateRepositories();
+
+			assert.strictEqual(manager.gitHubRepositories.length, 0);
+			assert.deepStrictEqual(preferences.args, [[AuthProvider.github, 'owner/missing']]);
+		});
+
+		it('does not offer them when the owner-wide pull request template repository is missing', async function () {
+			assert.strictEqual(await manager.getPullRequestTemplateBody('owner'), undefined);
+
+			assert.deepStrictEqual(request.firstCall.args[1], { owner: 'owner', repo: '.github' });
+			assert.strictEqual(preferences.called, false);
+		});
+
+		it('does not offer them when the folder closes while its remotes are resolving', async function () {
+			await repository.addRemote('origin', 'https://github.com/owner/missing');
+			sinon.stub(manager, 'getAssignableUsers').resolves({});
+			request.callsFake(async () => {
+				manager.dispose();
+				throw Object.assign(new Error('Not Found'), { status: 404 });
+			});
+
+			await manager.updateRepositories();
+
+			assert.strictEqual(request.calledOnce, true);
+			assert.strictEqual(preferences.called, false);
+		});
+	});
+
 	describe('getLocalPullRequests', function () {
 		it('reads one fresh config snapshot across branch chunks', async function () {
 			const url = 'https://github.com/owner/repo.git';
@@ -355,6 +480,30 @@ describe('PullRequestManager', function () {
 	});
 
 	describe('getPullRequestDefaults', function () {
+		it('uses the configured GitHub remote when HEAD tracks a non-GitHub remote', async function () {
+			const url = 'https://github.com/owner/repo.git';
+			const remote = new GitHubRemote('github', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const githubRepository = new GitHubRepository(1, remote, repository.rootUri, manager.credentialStore, telemetry);
+			manager.gitHubRepositories.push(githubRepository);
+			await repository.addRemote('origin', 'https://example.com/owner/repo.git');
+			await repository.addRemote('github', url);
+			await repository.createBranch('main', true);
+			await repository.setBranchUpstream('main', 'refs/remotes/origin/main');
+			sinon.stub(manager, 'getAllGitHubRemotes').resolves([remote]);
+			sinon.stub(githubRepository, 'getMetadata').resolves({
+				...new RepositoryBuilder().build(),
+				owner: new UserBuilder().login('owner').build(),
+				name: 'repo',
+				default_branch: 'main',
+			});
+
+			assert.deepStrictEqual(await manager.getPullRequestDefaults(), {
+				owner: 'owner',
+				repo: 'repo',
+				base: 'main',
+			});
+		});
+
 		it('uses a GitHub remote when the branch tracks a local sibling branch', async function () {
 			const url = 'https://github.com/owner/repo.git';
 			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
@@ -380,6 +529,260 @@ describe('PullRequestManager', function () {
 				repo: 'repo',
 				base: 'main',
 			});
+		});
+	});
+
+	describe('getMatchingPullRequestMetadataFromGitHub', function () {
+		// Like `gh pr checkout` of a fork pull request: the branch has no upstream, only a `branch.<name>.remote` URL.
+		const forkUrl = 'git@github.com:contributor/repo.git';
+		let pullRequest: PullRequestModel;
+
+		beforeEach(async function () {
+			await repository.addRemote('origin', 'git@github.com:owner/repo.git');
+			await repository.createBranch('feature', true, 'head-sha');
+			const baseRepository = await manager.createGitHubRepositoryFromOwnerName('owner', 'repo', false);
+			assert.ok(baseRepository);
+			pullRequest = new PullRequestModel(manager.credentialStore, telemetry, baseRepository, baseRepository.remote,
+				convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1347).head(h => h.ref('feature')).build(), baseRepository));
+			const baseMetadata = new RepositoryBuilder().name('repo').owner(o => o.login('owner')).build();
+			const forkMetadata = { ...new RepositoryBuilder().name('repo').owner(o => o.login('contributor')).fork(true).build(), parent: baseMetadata };
+			sinon.stub(GitHubRepository.prototype, 'getMetadata').callsFake(async function (this: GitHubRepository) {
+				return this.remote.owner === 'contributor' ? forkMetadata : baseMetadata;
+			});
+			sinon.stub(GitHubRepository.prototype, 'getPullRequestForBranch').callsFake(async function (this: GitHubRepository, branch: string, headOwner: string) {
+				return (this === baseRepository && branch === 'feature' && headOwner === 'contributor') ? pullRequest : undefined;
+			});
+		});
+
+		afterEach(function () {
+			for (const repo of manager.gitHubRepositories) {
+				repo.dispose();
+			}
+			manager.dispose();
+			if (manager.context instanceof MockExtensionContext) {
+				manager.context.dispose();
+			}
+		});
+
+		it('tracks the head branch of the pull request matching a branch whose remote is a URL', async function () {
+			repository.expectFetch('contributor', 'feature');
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(await repository.getBranch('feature'), undefined, forkUrl, 'feature');
+
+			assert.deepStrictEqual(metadata, { owner: 'owner', repositoryName: 'repo', prNumber: 1347, model: pullRequest });
+			assert.deepStrictEqual(repository.state.HEAD?.upstream, { remote: 'contributor', name: 'feature' });
+		});
+
+		it('still matches the pull request when fetching its head branch fails', async function () {
+			const fetch = sinon.stub(repository, 'fetch').rejects(Object.assign(new Error('Failed to execute git'), {
+				stderr: 'git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.',
+			}));
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(await repository.getBranch('feature'), undefined, forkUrl, 'feature');
+
+			assert.deepStrictEqual(metadata, { owner: 'owner', repositoryName: 'repo', prNumber: 1347, model: pullRequest });
+			assert.deepStrictEqual(fetch.args, [[{ remote: 'contributor', ref: 'feature' }]]);
+			assert.strictEqual(repository.state.HEAD?.upstream, undefined);
+		});
+	});
+
+	describe('getOrigin', function () {
+		let githubRepository: GitHubRepository;
+		let upstreamRemote: GitHubRemote;
+
+		beforeEach(async function () {
+			const url = 'https://github.com/owner/repo.git';
+			const remote = new GitHubRemote('github', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			githubRepository = new GitHubRepository(1, remote, repository.rootUri, manager.credentialStore, telemetry);
+			manager.gitHubRepositories.push(githubRepository);
+			upstreamRemote = new GitHubRemote('upstream', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			await repository.createBranch('main', true);
+			await repository.setBranchUpstream('main', 'refs/remotes/upstream/main');
+		});
+
+		it('prefers the branch GitHub upstream over another configured remote', async function () {
+			const upstreamRepository = new GitHubRepository(2, upstreamRemote, repository.rootUri, manager.credentialStore, telemetry);
+			manager.gitHubRepositories.push(upstreamRepository);
+
+			assert.strictEqual(await manager.getOrigin(), upstreamRepository);
+		});
+
+		it('still discovers a GitHub upstream not listed in the remotes setting', async function () {
+			sinon.stub(manager, 'getAllGitHubRemotes').resolves([githubRepository.remote, upstreamRemote]);
+
+			const origin = await manager.getOrigin();
+
+			assert.deepStrictEqual(origin.remote, upstreamRemote);
+			assert.ok(manager.gitHubRepositories.includes(origin));
+		});
+	});
+
+	describe('createPullRequest', function () {
+		it('only offers to push once when there are still no commits after pushing', async function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const githubRepository = await manager.createGitHubRepository(remote, manager.credentialStore);
+			const create = sinon.stub(githubRepository, 'createPullRequest').rejects(new Error('Validation Failed: No commits between main and owner:feature'));
+			// The branch is ahead of the branch it tracks, but its commits have already been pushed to `origin/feature`.
+			sinon.stub(repository.state, 'HEAD').value({ type: RefType.Head, name: 'feature', upstream: { remote: 'origin', name: 'main' }, ahead: 1, behind: 0 });
+			const showInformationMessage: SinonStub = sinon.stub(window, 'showInformationMessage');
+			showInformationMessage.resolves('Push Commits');
+			repository.expectPush();
+
+			try {
+				await assert.rejects(
+					manager.createPullRequest({ owner: 'owner', repo: 'repo', title: 'Feature', head: 'owner:feature', base: 'main' }),
+					/No commits between main and owner:feature/,
+				);
+			} finally {
+				githubRepository.dispose();
+			}
+
+			assert(showInformationMessage.calledOnce);
+			assert(create.calledTwice);
+		});
+	});
+
+	describe('pull request lookup for branches tracking another branch', function () {
+		let githubRepository: MockGitHubRepository;
+		let closedPullRequest: PullRequestModel;
+		let openPullRequest: PullRequestModel;
+		let getPullRequestForBranch: SinonStub;
+
+		beforeEach(async function () {
+			const url = 'https://github.com/octocat/reponame';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			githubRepository = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			manager['_githubRepositories'] = [githubRepository];
+			const createPullRequest = (number: number, state: 'open' | 'closed') => new PullRequestModel(
+				manager.credentialStore,
+				telemetry,
+				githubRepository,
+				remote,
+				convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(number).state(state).head(head => head.ref('dev')).build(), githubRepository),
+			);
+			closedPullRequest = createPullRequest(1, 'closed');
+			openPullRequest = createPullRequest(2, 'open');
+			getPullRequestForBranch = sinon.stub(githubRepository, 'getPullRequestForBranch').resolves(closedPullRequest);
+
+			// Like `git checkout -b my-feature origin/dev` or `git worktree add -b my-feature <path> origin/dev`
+			await repository.createBranch('my-feature', false);
+			await repository.setBranchUpstream('my-feature', 'refs/remotes/origin/dev');
+			await repository.createBranch('feature', false);
+			await repository.setBranchUpstream('feature', 'refs/remotes/origin/feature');
+		});
+
+		afterEach(function () {
+			closedPullRequest.dispose();
+			openPullRequest.dispose();
+			githubRepository.dispose();
+		});
+
+		function checkOut(mainWorktreeBranch: string, ...linkedWorktreeBranches: string[]) {
+			repository.setWorktrees([
+				{ name: 'root', path: '/root', ref: `refs/heads/${mainWorktreeBranch}`, main: true, detached: false },
+				...linkedWorktreeBranches.map(branchName => ({ name: branchName, path: `/root.worktrees/${branchName}`, ref: `refs/heads/${branchName}`, main: false, detached: false })),
+			]);
+		}
+
+		it('does not look up a pull request by the upstream of a worktree branch tracking another branch', async function () {
+			checkOut('main', 'my-feature');
+			const branch = await repository.getBranch('my-feature');
+
+			assert.strictEqual(await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'dev'), null);
+			assert.strictEqual(getPullRequestForBranch.called, false);
+		});
+
+		it('does not match a closed pull request to a main worktree branch tracking another branch', async function () {
+			checkOut('my-feature');
+			const branch = await repository.getBranch('my-feature');
+
+			assert.strictEqual(await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'dev'), null);
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('dev', 'octocat'));
+		});
+
+		it('matches an open pull request to a main worktree branch tracking another branch', async function () {
+			getPullRequestForBranch.resolves(openPullRequest);
+			checkOut('my-feature');
+			const branch = await repository.getBranch('my-feature');
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'dev');
+
+			assert.strictEqual(metadata?.model, openPullRequest);
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('dev', 'octocat'));
+		});
+
+		it('looks up a pull request by the upstream of a worktree branch tracking its own name', async function () {
+			checkOut('main', 'feature');
+			const branch = await repository.getBranch('feature');
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'feature');
+
+			assert.strictEqual(metadata?.model, closedPullRequest);
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('feature', 'octocat'));
+		});
+
+		async function createPullRequestBranch() {
+			// Like fork pull requests checked out as `pr/<author>/<number>`
+			await repository.createBranch('pr/octocat/1', false);
+			await repository.setBranchUpstream('pr/octocat/1', 'refs/remotes/origin/dev');
+			await PullRequestGitHelper.associateBranchWithPullRequest(repository, closedPullRequest, 'pr/octocat/1');
+			return repository.getBranch('pr/octocat/1');
+		}
+
+		it('matches a closed pull request to a main worktree branch checked out for a pull request', async function () {
+			const branch = await createPullRequestBranch();
+			checkOut('pr/octocat/1');
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'dev');
+
+			assert.strictEqual(metadata?.model, closedPullRequest);
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('dev', 'octocat'));
+		});
+
+		it('matches a closed pull request to a worktree branch checked out for a pull request', async function () {
+			const branch = await createPullRequestBranch();
+			checkOut('main', 'pr/octocat/1');
+
+			const metadata = await manager.getMatchingPullRequestMetadataFromGitHub(branch, 'origin', undefined, 'dev');
+
+			assert.strictEqual(metadata?.model, closedPullRequest);
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('dev', 'octocat'));
+		});
+
+		it('only associates worktree branches tracking their own name on first activation', async function () {
+			checkOut('main', 'my-feature', 'feature');
+
+			await manager['associateLocalBranchesWithPRsOnFirstActivation']();
+
+			assert.ok(getPullRequestForBranch.calledOnceWithExactly('feature', 'octocat'));
+			assert.deepStrictEqual(await repository.getConfigs(), [
+				{ key: 'branch.feature.github-pr-owner-number', value: 'octocat#reponame#1' },
+			]);
+		});
+
+		it('does not associate a closed pull request with a main worktree branch tracking another branch on first activation', async function () {
+			checkOut('main');
+
+			await manager['associateLocalBranchesWithPRsOnFirstActivation']();
+
+			assert.ok(getPullRequestForBranch.calledWithExactly('dev', 'octocat'));
+			assert.deepStrictEqual(await repository.getConfigs(), [
+				{ key: 'branch.feature.github-pr-owner-number', value: 'octocat#reponame#1' },
+			]);
+		});
+
+		it('associates an open pull request with a main worktree branch tracking another branch on first activation', async function () {
+			getPullRequestForBranch.withArgs('dev', 'octocat').resolves(openPullRequest);
+			checkOut('main');
+
+			await manager['associateLocalBranchesWithPRsOnFirstActivation']();
+
+			const configs = (await repository.getConfigs()).sort((a, b) => a.key.localeCompare(b.key));
+			assert.deepStrictEqual(configs, [
+				{ key: 'branch.feature.github-pr-owner-number', value: 'octocat#reponame#1' },
+				{ key: 'branch.my-feature.github-pr-owner-number', value: 'octocat#reponame#2' },
+			]);
 		});
 	});
 
@@ -519,11 +922,30 @@ describe('PullRequestManager', function () {
 		});
 	});
 
-	describe('deleteBranch modal', function () {
+	describe('deleteBranch', function () {
 		let pr: PullRequestModel;
+		let showQuickPick: SinonStub;
 		let showWarningMessage: SinonStub;
 		let deleteRemoteBranch: SinonStub;
 		let getBranchInfo: SinonStub;
+
+		type DeletionItem = QuickPickItem & { type: string };
+
+		function shownItems(): readonly DeletionItem[] {
+			return showQuickPick.firstCall.args[0];
+		}
+
+		function shownTypes(): string[] {
+			return shownItems().map(item => item.type);
+		}
+
+		function pick(...types: string[]) {
+			showQuickPick.callsFake(async (items: readonly DeletionItem[]) => items.filter(item => types.includes(item.type)));
+		}
+
+		function pickDefaults() {
+			showQuickPick.callsFake(async (items: readonly DeletionItem[]) => items.filter(item => item.picked));
+		}
 
 		beforeEach(async function () {
 			const url = 'https://github.com/aaa/bbb.git';
@@ -540,52 +962,68 @@ describe('PullRequestManager', function () {
 			sinon.stub(manager, 'findRepo').returns(githubRepository);
 			sinon.stub(env, 'remoteName').value(undefined);
 			sinon.stub(workspace, 'workspaceFolders').value([]);
+			showQuickPick = sinon.stub(window, 'showQuickPick').resolves(undefined);
 			showWarningMessage = sinon.stub(window, 'showWarningMessage').resolves(undefined);
 			deleteRemoteBranch = sinon.stub(manager, 'deleteBranch').resolves();
 			sinon.stub(repository, 'fetch').resolves();
 		});
 
-		it('shows concise buttons and branch details in a modal, and cancels without deleting', async function () {
-			const showQuickPick = sinon.stub(window, 'showQuickPick');
+		it('shows the cleanup options in a multi-select quick pick, and cancels without deleting', async function () {
 			const deleteLocalBranch = sinon.spy(repository, 'deleteBranch');
 
 			const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
 			assert.deepStrictEqual(result, { isReply: true, message: { cancelled: true } });
-			assert.strictEqual(showWarningMessage.calledOnce, true);
-			assert.strictEqual(showWarningMessage.firstCall.args[0], `Choose what to delete for Pull Request #${pr.number}`);
-			const options = showWarningMessage.firstCall.args[1] as MessageOptions;
-			assert.strictEqual(options.modal, true);
-			assert.strictEqual(options.detail, [
-				'Choose an action below to clean up the resources associated with this pull request.',
-				'',
-				'Remote branch: origin/feature',
-				'Remote repository: https://github.com/octocat/reponame',
-				'Local branch: local-feature',
-			].join('\n'));
-			assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title),
-				['Delete All', 'Delete Remote Branch', 'Delete Local Branch']);
-			assert.strictEqual(showQuickPick.notCalled, true);
-			assert.strictEqual(deleteRemoteBranch.notCalled, true);
-			assert.strictEqual(deleteLocalBranch.notCalled, true);
+			sinon.assert.calledOnce(showQuickPick);
+			assert.deepStrictEqual(showQuickPick.firstCall.args[1], { canPickMany: true, ignoreFocusOut: true });
+			assert.deepStrictEqual(shownItems(), [
+				{ label: 'Delete remote branch origin/feature', description: 'https://github.com/octocat/reponame', type: 'remoteHead', picked: true },
+				{ label: 'Delete local branch local-feature', type: 'local', picked: true },
+			]);
+			sinon.assert.notCalled(showWarningMessage);
+			sinon.assert.notCalled(deleteRemoteBranch);
+			sinon.assert.notCalled(deleteLocalBranch);
 		});
 
-		for (const [title, expectedTypes] of [
-			['Delete Remote Branch', ['remoteHead']],
-			['Delete Local Branch', ['local']],
-			['Delete All', ['local', 'remoteHead']],
-		] as const) {
-			it(`executes only the actions for "${title}"`, async function () {
-				showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items.find(item => item.title === title));
+		it('selects options by default based on the default deletion method settings', async function () {
+			getBranchInfo.resolves({ branch: 'local-feature', remote: 'fork', createdForPullRequest: true, remoteInUse: false });
+			sinon.stub(manager, 'getWorktreeForBranch').returns(Uri.file('/worktrees/local-feature'));
+			const settings = new Map([
+				['defaultDeletionMethod.selectLocalBranch', false],
+				['defaultDeletionMethod.selectRemote', false],
+				['defaultDeletionMethod.selectWorktree', true],
+			]);
+			const configuration = { ...workspace.getConfiguration('githubPullRequests') };
+			const get = configuration.get;
+			sinon.stub(configuration, 'get').callsFake((section: string, defaultValue: unknown) => settings.has(section) ? settings.get(section) : get(section, defaultValue));
+			sinon.stub(workspace, 'getConfiguration').callThrough().withArgs('githubPullRequests').returns(configuration);
+
+			await PullRequestReviewCommon.deleteBranch(manager, pr);
+
+			assert.deepStrictEqual(shownItems().map(item => [item.type, !!item.picked]), [
+				['remoteHead', true],
+				['local', false],
+				['remote', false],
+				['worktree', true],
+			]);
+		});
+
+		for (const selectedTypes of [
+			['remoteHead'],
+			['local'],
+			['local', 'remoteHead'],
+		]) {
+			it(`executes only the selected actions: ${selectedTypes.join(', ')}`, async function () {
+				pick(...selectedTypes);
 				const deleteLocalBranch = sinon.spy(repository, 'deleteBranch');
 
 				const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
 				assert.strictEqual(result.isReply, false);
 				assert.strictEqual(result.message.command, 'pr.deleteBranch');
-				assert.deepStrictEqual(result.message.branchTypes.sort(), [...expectedTypes]);
-				assert.strictEqual(deleteRemoteBranch.calledOnce, expectedTypes.some(type => type === 'remoteHead'));
-				assert.strictEqual(deleteLocalBranch.calledOnce, expectedTypes.some(type => type === 'local'));
+				assert.deepStrictEqual(result.message.branchTypes.sort(), selectedTypes);
+				assert.strictEqual(deleteRemoteBranch.calledOnce, selectedTypes.includes('remoteHead'));
+				assert.strictEqual(deleteLocalBranch.calledOnce, selectedTypes.includes('local'));
 				if (deleteLocalBranch.calledOnce) {
 					sinon.assert.calledWithExactly(deleteLocalBranch, 'local-feature', true);
 				}
@@ -597,7 +1035,7 @@ describe('PullRequestManager', function () {
 
 			await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-			assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title), ['Delete Local Branch']);
+			assert.deepStrictEqual(shownTypes(), ['local']);
 		});
 
 		describe('after merge', function () {
@@ -611,17 +1049,12 @@ describe('PullRequestManager', function () {
 			});
 
 			it('only deletes the local branch when GitHub deletes the remote branch', async function () {
-				showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items[0]);
+				pickDefaults();
 				const deleteLocalBranch = sinon.spy(repository, 'deleteBranch');
 
 				const result = await PullRequestReviewCommon.handleBranchDeletionAfterMerge(manager, pr);
 
-				assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title), ['Delete Local Branch']);
-				assert.strictEqual((showWarningMessage.firstCall.args[1] as MessageOptions).detail, [
-					'Choose an action below to clean up the resources associated with this pull request.',
-					'',
-					'Local branch: local-feature',
-				].join('\n'));
+				assert.deepStrictEqual(shownTypes(), ['local']);
 				assert.deepStrictEqual(result, { command: 'pr.deleteBranch', branchTypes: ['local'] });
 				sinon.assert.calledWithExactly(deleteLocalBranch, 'local-feature', true);
 				sinon.assert.notCalled(deleteRemoteBranch);
@@ -633,6 +1066,7 @@ describe('PullRequestManager', function () {
 				const result = await PullRequestReviewCommon.handleBranchDeletionAfterMerge(manager, pr);
 
 				assert.strictEqual(result, undefined);
+				sinon.assert.notCalled(showQuickPick);
 				sinon.assert.notCalled(showWarningMessage);
 				sinon.assert.notCalled(deleteRemoteBranch);
 			});
@@ -643,14 +1077,15 @@ describe('PullRequestManager', function () {
 
 				await PullRequestReviewCommon.handleBranchDeletionAfterMerge(manager, pr);
 
-				assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title), ['Delete Remote Branch']);
+				assert.deepStrictEqual(shownItems(), [
+					{ label: 'Delete remote branch origin/feature', description: 'https://github.com/contributor/fork', type: 'remoteHead', picked: true },
+				]);
 			});
 
 			it('preserves manual remote branch cleanup when automatic deletion is enabled', async function () {
 				await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-				assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title),
-					['Delete All', 'Delete Remote Branch', 'Delete Local Branch']);
+				assert.deepStrictEqual(shownTypes(), ['remoteHead', 'local']);
 			});
 
 			for (const deleteBranchOnMerge of [false, undefined]) {
@@ -659,7 +1094,7 @@ describe('PullRequestManager', function () {
 
 					await PullRequestReviewCommon.handleBranchDeletionAfterMerge(manager, pr);
 
-					sinon.assert.notCalled(showWarningMessage);
+					sinon.assert.notCalled(showQuickPick);
 					sinon.assert.notCalled(deleteRemoteBranch);
 				});
 			}
@@ -667,7 +1102,7 @@ describe('PullRequestManager', function () {
 
 		it('treats a local branch that no longer exists as deleted', async function () {
 			await repository.deleteBranch('local-feature', true);
-			showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items.find(item => item.title === 'Delete Local Branch'));
+			pick('local');
 
 			const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
@@ -677,18 +1112,18 @@ describe('PullRequestManager', function () {
 		it('rethrows other local branch deletion errors', async function () {
 			const error = new Error('Unable to delete local branch');
 			sinon.stub(repository, 'deleteBranch').rejects(error);
-			showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items.find(item => item.title === 'Delete Local Branch'));
+			pick('local');
 
 			await assert.rejects(PullRequestReviewCommon.deleteBranch(manager, pr), error);
 		});
 
 		it('offers only remote branch deletion when there is no local branch', async function () {
 			getBranchInfo.resolves(undefined);
-			showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items[0]);
+			pickDefaults();
 
 			const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-			assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title), ['Delete Remote Branch']);
+			assert.deepStrictEqual(shownTypes(), ['remoteHead']);
 			assert.deepStrictEqual(result.message.branchTypes, ['remoteHead']);
 		});
 
@@ -698,52 +1133,51 @@ describe('PullRequestManager', function () {
 
 			await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-			assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title), ['Delete Local Branch']);
+			assert.deepStrictEqual(shownTypes(), ['local']);
 		});
 
-		it('warns without showing a modal when there are no actions', async function () {
+		it('warns without showing a quick pick when there are no actions', async function () {
 			pr.isRemoteHeadDeleted = true;
 			getBranchInfo.resolves(undefined);
 
 			const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
 			assert.deepStrictEqual(result, { isReply: true, message: { cancelled: true } });
+			sinon.assert.notCalled(showQuickPick);
 			sinon.assert.calledOnce(showWarningMessage);
 			assert.strictEqual(showWarningMessage.firstCall.args.length, 1);
-			assert.strictEqual(deleteRemoteBranch.notCalled, true);
+			sinon.assert.notCalled(deleteRemoteBranch);
 		});
 
-		for (const title of ['Delete Remote', 'Remove Worktree', 'Delete All']) {
-			it(`supports unused remote and worktree cleanup with "${title}"`, async function () {
+		for (const selectedTypes of [
+			['remote'],
+			['worktree'],
+			['local', 'remote', 'remoteHead', 'worktree'],
+		]) {
+			it(`supports unused remote and worktree cleanup: ${selectedTypes.join(', ')}`, async function () {
 				getBranchInfo.resolves({ branch: 'local-feature', remote: 'fork', createdForPullRequest: true, remoteInUse: false });
 				const worktreePath = Uri.file('/worktrees/local-feature');
 				sinon.stub(manager, 'getWorktreeForBranch').returns(worktreePath);
 				const removeWorktree = sinon.stub(manager, 'removeWorktree').resolves();
 				const removeRemote = sinon.stub(repository, 'removeRemote').resolves();
 				const deleteLocalBranch = sinon.spy(repository, 'deleteBranch');
-				showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items.find(item => item.title === title));
+				pick(...selectedTypes);
 
 				const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-				assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title),
-					['Delete All', 'Delete Remote Branch', 'Delete Local Branch', 'Delete Remote', 'Remove Worktree']);
-				assert.strictEqual((showWarningMessage.firstCall.args[1] as MessageOptions).detail, [
-					'Choose an action below to clean up the resources associated with this pull request.',
-					'',
-					'Remote branch: origin/feature',
-					'Remote repository: https://github.com/octocat/reponame',
-					'Local branch: local-feature',
-					'Unused Git remote: fork',
-					`Worktree: ${worktreePath.fsPath}`,
-				].join('\n'));
-				const expectedTypes = title === 'Delete All' ? ['local', 'remote', 'remoteHead', 'worktree'] : title === 'Delete Remote' ? ['remote'] : ['worktree'];
-				assert.deepStrictEqual(result.message.branchTypes.sort(), expectedTypes);
-				assert.strictEqual(removeRemote.calledOnce, title !== 'Remove Worktree');
-				assert.strictEqual(removeWorktree.calledOnce, title !== 'Delete Remote');
+				assert.deepStrictEqual(shownItems().map(item => [item.type, item.label]), [
+					['remoteHead', 'Delete remote branch origin/feature'],
+					['local', 'Delete local branch local-feature'],
+					['remote', 'Delete remote fork, which is no longer used by any other branch'],
+					['worktree', `Remove worktree ${worktreePath.fsPath}`],
+				]);
+				assert.deepStrictEqual(result.message.branchTypes.sort(), selectedTypes);
+				assert.strictEqual(removeRemote.calledOnce, selectedTypes.includes('remote'));
+				assert.strictEqual(removeWorktree.calledOnce, selectedTypes.includes('worktree'));
 				if (removeWorktree.calledOnce) {
 					sinon.assert.calledWithExactly(removeWorktree, worktreePath.fsPath);
 				}
-				if (title === 'Delete All') {
+				if (selectedTypes.includes('worktree') && selectedTypes.includes('local')) {
 					sinon.assert.callOrder(removeWorktree, deleteLocalBranch);
 				}
 			});
@@ -757,21 +1191,23 @@ describe('PullRequestManager', function () {
 
 			await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-			assert.deepStrictEqual(showWarningMessage.firstCall.args.slice(2).map((item: MessageItem) => item.title),
-				['Delete All', 'Delete Remote Branch', 'Delete Local Branch']);
+			assert.deepStrictEqual(shownTypes(), ['remoteHead', 'local']);
 		});
 
-		for (const title of ['Suspend Codespace', 'Delete All']) {
-			it(`keeps Codespace suspension separate from deletion with "${title}"`, async function () {
+		for (const selectedTypes of [
+			['suspend'],
+			['local', 'remoteHead'],
+		]) {
+			it(`offers Codespace suspension alongside deletion: ${selectedTypes.join(', ')}`, async function () {
 				sinon.stub(env, 'remoteName').value('codespaces');
 				const executeCommand = sinon.stub(commands, 'executeCommand').resolves();
-				showWarningMessage.callsFake(async (_message, _options, ...items: MessageItem[]) => items.find(item => item.title === title));
+				pick(...selectedTypes);
 
 				const result = await PullRequestReviewCommon.deleteBranch(manager, pr);
 
-				assert.ok(showWarningMessage.firstCall.args.slice(2).some((item: MessageItem) => item.title === 'Suspend Codespace'));
-				assert.deepStrictEqual(result.message.branchTypes.sort(), title === 'Suspend Codespace' ? ['suspend'] : ['local', 'remoteHead']);
-				assert.strictEqual(executeCommand.calledOnce, title === 'Suspend Codespace');
+				assert.deepStrictEqual(shownItems().find(item => item.type === 'suspend'), { label: 'Suspend Codespace', type: 'suspend' });
+				assert.deepStrictEqual(result.message.branchTypes.sort(), selectedTypes);
+				assert.strictEqual(executeCommand.calledOnce, selectedTypes.includes('suspend'));
 				if (executeCommand.calledOnce) {
 					sinon.assert.calledWithExactly(executeCommand, 'github.codespaces.disconnectSuspend');
 				}
