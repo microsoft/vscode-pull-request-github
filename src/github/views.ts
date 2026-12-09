@@ -20,6 +20,7 @@ import {
 	PullRequestStackRecommendation,
 	Reaction,
 	ReviewState,
+	StackAutoMerge,
 	StateReason,
 } from './interface';
 import type { StackMergeOutcome } from './pullRequestModel';
@@ -74,15 +75,20 @@ export interface Issue {
 	canRequestCopilotReview: boolean;
 	reactions: Reaction[];
 	busy?: boolean;
+	/**
+	 * Whether the description is collapsed. Pull requests and issues open the way that the last one of their kind was left,
+	 * and an open overview keeps its own state when it is reloaded.
+	 */
+	isDescriptionCollapsed?: boolean;
 }
 
 /** Read-only content shown during a cold load; never persisted as a complete issue. */
 export type IssuePreview = Pick<Issue, 'number' | 'title' | 'titleHTML' | 'url' | 'body' | 'bodyHTML'
-	| 'author' | 'createdAt' | 'state' | 'stateReason'> & { isIssue: true };
+	| 'author' | 'createdAt' | 'state' | 'stateReason' | 'isDescriptionCollapsed'> & { isIssue: true };
 
 /** Read-only content shown during a cold load; never persisted as a complete PR. */
 export type PullRequestPreview = Pick<PullRequest, 'number' | 'title' | 'titleHTML' | 'url' | 'body' | 'bodyHTML'
-	| 'author' | 'createdAt' | 'state' | 'isDraft' | 'base' | 'head'> & { isIssue?: false; stateReason?: undefined };
+	| 'author' | 'createdAt' | 'state' | 'isDraft' | 'base' | 'head' | 'isDescriptionCollapsed'> & { isIssue?: false; stateReason?: undefined };
 
 export type OverviewItemPreview = IssuePreview | PullRequestPreview;
 
@@ -96,14 +102,30 @@ export interface PullRequest extends Issue {
 	stackLoaded?: boolean;
 	stackLoadError?: boolean;
 	stackMergeStatus?: 'pending' | 'enqueued';
+	/**
+	 * Auto-merge for the pull request together with the unmerged pull requests below it in its stack. `null` when it is
+	 * not in a stack, or that could not be loaded.
+	 */
+	stackAutoMerge?: StackAutoMerge | null;
 	stackRecommendation?: PullRequestStackRecommendation | null;
 	isCopilotOnMyBehalf: boolean;
+	/** Whether the overview is shown in the agents window, where pull requests are not checked out. */
+	isAgentSessionsWorkspace?: boolean;
+	/** The experimental setting to split the overview into tabs everywhere when `true`, or only in the agents window when `'agents'`. */
+	overviewTabs?: boolean | 'agents';
 	isCurrentlyCheckedOut: boolean;
 	isRemoteBaseDeleted?: boolean;
 	base: string;
 	isRemoteHeadDeleted?: boolean;
 	isLocalHeadDeleted?: boolean;
+	/**
+	 * Whether the head branch is in a different repository than the base branch, such as a fork. GitHub's API can only
+	 * approve the workflow runs of pull requests from forks.
+	 */
+	isCrossRepository?: boolean;
 	head: string;
+	/** The head branch with its owner and repository (`owner/repo:branch`), used in the default merge commit title. */
+	qualifiedHead: string;
 	commitsCount: number;
 	projectItems: IProjectItem[] | undefined;
 	repositoryDefaultBranch: string;
@@ -212,6 +234,17 @@ export interface StackMergeResult {
 	state?: GithubItemStateEnum;
 }
 
+/** Enables or disables auto-merge for a stacked pull request together with the unmerged pull requests below it. */
+export interface UpdateStackAutoMergeArgs {
+	autoMerge: boolean;
+	autoMergeMethod: MergeMethod;
+	/**
+	 * The pull request that the request covering this one was enabled through when the user acted, if there was one.
+	 * Disabling a request disables it for every pull request it covers, so a request that changed since then is not acted on.
+	 */
+	expectedEnabledThrough: number | undefined;
+}
+
 export interface UnstackAllResult {
 	cancelled: boolean;
 	remainingPullRequests?: number[];
@@ -231,6 +264,16 @@ export interface DeleteReviewResult {
 	deletedReviewComments: IComment[];
 }
 
+export interface DeleteCommentReply {
+	/** False when the user cancelled deleting the comment. */
+	deleted: boolean;
+}
+
+export interface OpenCheckDetailsArgs {
+	/** Where the check links to for its details. */
+	url: string;
+}
+
 export enum PreReviewState {
 	None = 0,
 	Available,
@@ -244,6 +287,15 @@ export interface ChangeTemplateReply {
 
 export interface CancelCodingAgentReply {
 	events: TimelineEvent[];
+}
+
+export interface ApproveWorkflowRunsArgs {
+	workflowRunIds: number[];
+}
+
+export interface ApproveWorkflowRunsReply {
+	status: PullRequestChecks | null;
+	reviewRequirement: PullRequestReviewRequirement | null;
 }
 
 export interface FileUploadPlaceholder {
@@ -287,6 +339,14 @@ export interface ReadyForReviewContext extends BaseContext {
 export interface ReadyForReviewAndMergeContext extends ReadyForReviewContext {
 	'github:readyForReviewMenuWithMerge': true;
 	mergeMethod: MergeMethod;
+}
+
+/** The merge button's menu, which offers each merge method that the repository allows. */
+export interface MergeMethodMenuContext extends BaseContext {
+	'github:mergeMenu': true;
+	'github:mergeMenuMerge': boolean;
+	'github:mergeMenuSquash': boolean;
+	'github:mergeMenuRebase': boolean;
 }
 
 export interface CodingAgentContext extends SessionLinkInfo {

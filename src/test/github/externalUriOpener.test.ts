@@ -17,6 +17,12 @@ import { PullRequestOverviewPanel } from '../../github/pullRequestOverview';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockTelemetry } from '../mocks/mockTelemetry';
 
+type OpenerWithOpenExternalUri = vscode.ExternalUriOpener & Required<Pick<vscode.ExternalUriOpener, 'openExternalUri'>>;
+
+function assertHasOpenExternalUri(opener: vscode.ExternalUriOpener): asserts opener is OpenerWithOpenExternalUri {
+	assert.strictEqual(typeof opener.openExternalUri, 'function');
+}
+
 describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 	let sandbox: SinonSandbox;
 
@@ -34,10 +40,11 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 		const credentialStore = new CredentialStore(telemetry, context);
 		const repositoriesManager = new RepositoriesManager(credentialStore, telemetry);
 		const folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, repositoriesManager, telemetry);
-		let opener: vscode.ExternalUriOpener | undefined;
+		let opener: OpenerWithOpenExternalUri | undefined;
 		let registration: vscode.Disposable | undefined;
 		let cancellation: vscode.CancellationTokenSource | undefined;
 		sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+			assertHasOpenExternalUri(value);
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
@@ -91,10 +98,11 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 		const credentialStore = new CredentialStore(telemetry, context);
 		const repositoriesManager = new RepositoriesManager(credentialStore, telemetry);
 		const folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, repositoriesManager, telemetry);
-		let opener: vscode.ExternalUriOpener | undefined;
+		let opener: OpenerWithOpenExternalUri | undefined;
 		let registration: vscode.Disposable | undefined;
 		let cancellation: vscode.CancellationTokenSource | undefined;
 		sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+			assertHasOpenExternalUri(value);
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
@@ -134,7 +142,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 			const panel = kind === 'pullRequest' ? PullRequestOverviewPanel : IssueOverviewPanel;
 			const uri = vscode.Uri.parse(`https://github.com/aaa/bbb/${kind === 'pullRequest' ? 'pull' : 'issues'}/1000`);
 			let context: MockExtensionContext;
-			let opener: vscode.ExternalUriOpener;
+			let opener: OpenerWithOpenExternalUri;
 			let cancellation: vscode.CancellationTokenSource;
 			let resolveModel: (model: undefined) => void;
 			let rejectModel: (error: Error) => void;
@@ -152,6 +160,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 				cancellation = new vscode.CancellationTokenSource();
 				context.subscriptions.push(credentialStore, repositoriesManager, resolver, cancellation);
 				sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
+					assertHasOpenExternalUri(value);
 					opener = value;
 					return new vscode.Disposable(() => undefined);
 				});
@@ -192,6 +201,60 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 				sandbox.assert.notCalled(showError);
 				assert.strictEqual(panel.findPanel('aaa', 'bbb', 1000), undefined);
 			});
+
+			it('creates the tab beside the active editor when requested', async () => {
+				const createWebviewPanel = sandbox.spy(vscode.window, 'createWebviewPanel');
+				const opening = opener.openExternalUri(uri, { sourceUri: uri, viewColumn: vscode.ViewColumn.Beside }, cancellation.token);
+				try {
+					sandbox.assert.calledOnce(createWebviewPanel);
+					assert.strictEqual(createWebviewPanel.firstCall.args[2], vscode.ViewColumn.Beside);
+					assert.ok(panel.findPanel('aaa', 'bbb', 1000));
+				} finally {
+					cancellation.cancel();
+					resolveModel(undefined);
+					await opening;
+				}
+				sandbox.assert.notCalled(openExternal);
+			});
+
+			it('reveals an existing tab beside the active editor when requested', async () => {
+				const createWebviewPanel = sandbox.spy(vscode.window, 'createWebviewPanel');
+				const openings = [opener.openExternalUri(uri, { sourceUri: uri }, cancellation.token)];
+				try {
+					sandbox.assert.calledOnce(createWebviewPanel);
+					const reveal = sandbox.spy(createWebviewPanel.firstCall.returnValue, 'reveal');
+					openings.push(opener.openExternalUri(uri, { sourceUri: uri, viewColumn: vscode.ViewColumn.Beside }, cancellation.token));
+					sandbox.assert.calledOnce(createWebviewPanel);
+					sandbox.assert.calledOnce(reveal);
+					sandbox.assert.calledWithExactly(reveal, vscode.ViewColumn.Beside, true);
+				} finally {
+					cancellation.cancel();
+					resolveModel(undefined);
+					await Promise.all(openings);
+				}
+				sandbox.assert.notCalled(openExternal);
+			});
+
+			for (const viewColumn of [undefined, vscode.ViewColumn.Active]) {
+				it(`keeps the default placement when the requested column is ${viewColumn === undefined ? 'missing' : 'active'}`, async () => {
+					const activeColumn = vscode.window.tabGroups.activeTabGroup.viewColumn;
+					const createWebviewPanel = sandbox.spy(vscode.window, 'createWebviewPanel');
+					const openings = [opener.openExternalUri(uri, { sourceUri: uri, viewColumn }, cancellation.token)];
+					try {
+						sandbox.assert.calledOnce(createWebviewPanel);
+						assert.strictEqual(createWebviewPanel.firstCall.args[2], activeColumn);
+						const reveal = sandbox.spy(createWebviewPanel.firstCall.returnValue, 'reveal');
+						openings.push(opener.openExternalUri(uri, { sourceUri: uri, viewColumn }, cancellation.token));
+						sandbox.assert.calledOnce(createWebviewPanel);
+						sandbox.assert.calledOnce(reveal);
+						sandbox.assert.calledWithExactly(reveal, undefined, true);
+					} finally {
+						cancellation.cancel();
+						resolveModel(undefined);
+						await Promise.all(openings);
+					}
+				});
+			}
 
 			it('does not create a tab for an already-cancelled request', async () => {
 				const createWebviewPanel = sandbox.spy(vscode.window, 'createWebviewPanel');
