@@ -25,11 +25,12 @@ import {
 	PullRequestStack,
 	ReviewEventEnum,
 	ReviewState,
+	StackAutoMerge,
 } from './interface';
 import { IssueOverviewPanel, panelKey } from './issueOverview';
 import { isCopilotOnMyBehalf, PullRequestModel } from './pullRequestModel';
 import { PullRequestReviewCommon, ReviewContext } from './pullRequestReviewCommon';
-import { addPullRequestsToStack, confirmDisablingAutoMergeForStack, getStackCandidateForPullRequests, orderStackablePullRequests } from './pullRequestStack';
+import { addPullRequestsToStack, chooseStackAutoMerge, getStackCandidateForPullRequests, orderStackablePullRequests } from './pullRequestStack';
 import {
 	canUpdateStack,
 	findStackRepository,
@@ -43,9 +44,10 @@ import {
 } from './pullRequestStackUpdate';
 import { branchPicks, pickEmail, reviewersQuickPick } from './quickPicks';
 import type { RepositoriesManager } from './repositoriesManager';
+import { addressCommentsInSession, fixChecksInSession } from './sessionPrompts';
 import { getStackRecommendation, StackRecommendation } from './stackRecommendation';
-import { getIssueOrURLExpression, parseIssueExpressionOutput, parseReviewers, processDiffLinks, processPermalinks } from './utils';
-import { CancelCodingAgentReply, ChangeBaseReply, ChangeReviewersReply, CreateRecommendedStackArgs, DeleteReviewResult, MergeArguments, MergeResult, PullRequest, PullRequestPreview, ReadyForReviewAndMergeContext, ReadyForReviewContext, ReviewCommentContext, ReviewType, SubmitReviewArgs, UnresolvedIdentity, UnstackAllResult } from './views';
+import { getIssueOrURLExpression, getPullRequestBranchLabels, parseIssueExpressionOutput, parseReviewers, processDiffLinks, processPermalinks } from './utils';
+import { ApproveWorkflowRunsArgs, ApproveWorkflowRunsReply, CancelCodingAgentReply, ChangeBaseReply, ChangeReviewersReply, CreateRecommendedStackArgs, DeleteReviewResult, MergeArguments, MergeMethodMenuContext, MergeResult, PullRequest, PullRequestPreview, ReadyForReviewAndMergeContext, ReadyForReviewContext, ReviewCommentContext, ReviewType, SubmitReviewArgs, UnresolvedIdentity, UnstackAllResult, UpdateStackAutoMergeArgs } from './views';
 import { debounce } from '../common/async';
 import { COPILOT_ACCOUNTS, IComment } from '../common/comment';
 import { COPILOT_REVIEWER, COPILOT_REVIEWER_ACCOUNT, COPILOT_SWE_AGENT, copilotEventToStatus, CopilotPRStatus, mostRecentCopilotEvent } from '../common/copilot';
@@ -53,12 +55,13 @@ import { commands, contexts } from '../common/executeCommands';
 import { openWithDefaultExternalOpener } from '../common/externalUri';
 import { disposeAll } from '../common/lifecycle';
 import Logger from '../common/logger';
-import { CHECKOUT_DEFAULT_BRANCH, CHECKOUT_PULL_REQUEST_BASE_BRANCH, DEFAULT_MERGE_METHOD, DELETE_BRANCH_AFTER_MERGE, POST_DONE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
+import { CHECKOUT_DEFAULT_BRANCH, CHECKOUT_PULL_REQUEST_BASE_BRANCH, DEFAULT_MERGE_METHOD, EXPERIMENTAL_OVERVIEW_TABS, POST_DONE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { EventType, ReviewEvent, SessionLinkInfo, TimelineEvent } from '../common/timelineEvent';
 import { toOpenIssueWebviewUri, toOpenPullRequestWebviewUri } from '../common/uri';
 import { asPromise, formatError } from '../common/utils';
 import { IRequestMessage, PULL_REQUEST_OVERVIEW_VIEW_TYPE } from '../common/webview';
+import { PULL_REQUEST_DESCRIPTION_COLLAPSED } from '../extensionState';
 import { toCheckRunLogUri } from '../view/checkRunLogContentProvider';
 import { getGitHubCommitFileSystemProvider } from '../view/githubFileContentProvider';
 
@@ -67,6 +70,7 @@ interface StackData {
 	stack: PullRequestStack | undefined;
 	/** The merge queue of the branch that the pull request merges into: the stack's base, or its own when it is not stacked. */
 	mergeQueueMethod: MergeMethod | undefined;
+	stackAutoMerge: StackAutoMerge | null;
 	start: number;
 	duration: number;
 }
@@ -75,6 +79,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	public static override ID: string = 'PullRequestOverviewPanel';
 	public static override readonly viewType = PULL_REQUEST_OVERVIEW_VIEW_TYPE;
 	protected override readonly previewLog = { label: 'PR', id: PullRequestOverviewPanel.ID };
+	protected override readonly descriptionCollapsedKey = PULL_REQUEST_DESCRIPTION_COLLAPSED;
 
 	/**
 	 * All open PR panels, keyed by "owner/repo#number".
@@ -276,6 +281,15 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 					return panel.readyForReviewAndMergeCommand(ctx);
 				}
 			}),
+			vscode.commands.registerCommand('pr.mergeMenuMerge', (ctx: MergeMethodMenuContext) => {
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('merge');
+			}),
+			vscode.commands.registerCommand('pr.mergeMenuSquash', (ctx: MergeMethodMenuContext) => {
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('squash');
+			}),
+			vscode.commands.registerCommand('pr.mergeMenuRebase', (ctx: MergeMethodMenuContext) => {
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('rebase');
+			}),
 			vscode.commands.registerCommand('review.approveDescription', (ctx: ReviewCommentContext) => {
 				const panel = PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number);
 				if (panel) {
@@ -419,7 +433,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 
 	private getDiffLinkHashMap(): Promise<Record<string, string>> {
 		this._diffLinkHashMapPromise ??= (async () => {
-			const rawFileChanges = this._item.rawFileChanges ?? await this._item.getRawFileChangesInfo();
+			const rawFileChanges = this._item.rawFileChanges ?? await this._item.getRawFileChangesInfo(this._folderRepositoryManager.repository);
 			const hashMap: Record<string, string> = {};
 			rawFileChanges.forEach(file => {
 				const hash = crypto.createHash('sha256').update(file.filename).digest('hex');
@@ -513,6 +527,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				command: 'pr.update',
 				pullrequest: {
 					mergeable: item.item.mergeable ?? PullRequestMergeability.Unknown,
+					allowAutoMerge: item.allowAutoMerge,
 					...(isBranchUpToDateWithBase === undefined ? {} : { canUpdateBranch: this.getCanUpdateBranch(isBranchUpToDateWithBase) }),
 				} satisfies Partial<PullRequest>,
 			});
@@ -522,11 +537,13 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	protected override continueOnGitHub() {
-		const isCrossRepository: boolean =
-			!!this._item.base &&
-			!!this._item.head &&
-			!this._item.base.repositoryCloneUrl.equals(this._item.head.repositoryCloneUrl);
-		return super.continueOnGitHub() && isCrossRepository;
+		return super.continueOnGitHub() && this.isCrossRepository();
+	}
+
+	private isCrossRepository(pullRequest: PullRequestModel = this._item): boolean {
+		return !!pullRequest.base &&
+			!!pullRequest.head &&
+			!pullRequest.base.repositoryCloneUrl.equals(pullRequest.head.repositoryCloneUrl);
 	}
 
 	protected override updateItem(pullRequestModel: PullRequestModel): Promise<void> {
@@ -653,10 +670,11 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				canRequestCopilotReview: false,
 				isCurrentlyCheckedOut: pullRequestModel.equals(this._folderRepositoryManager.activePullRequest),
 				isRemoteBaseDeleted: pullRequest.isRemoteBaseDeleted,
-				base: `${pullRequest.base.owner}/${pullRequest.remote.repositoryName}:${pullRequest.base.ref}`,
 				isRemoteHeadDeleted: pullRequest.isRemoteHeadDeleted,
 				isLocalHeadDeleted: false,
-				head: pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.remote.repositoryName}:${pullRequest.head.ref}` : '',
+				isCrossRepository: this.isCrossRepository(pullRequest),
+				...this.getBranchLabels(pullRequest),
+				qualifiedHead: pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.remote.repositoryName}:${pullRequest.head.ref}` : '',
 				repositoryDefaultBranch: defaultBranch,
 				doneCheckoutBranch: doneCheckoutBranch,
 				status: null,
@@ -680,6 +698,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				currentUserReviewState: reviewState,
 				revertable: pullRequest.state === GithubItemStateEnum.Merged,
 				isCopilotOnMyBehalf: false,
+				isAgentSessionsWorkspace: vscode.workspace.isAgentManaged,
+				overviewTabs: vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean | 'agents'>(EXPERIMENTAL_OVERVIEW_TABS, false),
 				stack: initialStack,
 				stackLoaded: false,
 				stackLoadError: false,
@@ -756,7 +776,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 					return;
 				}
 				this._existingReviewers = reviewers;
-				// A base or head change during loading starts a newer comparison, which publishes the branch status itself.
+				// A base or head change during loading starts a newer comparison, which publishes the branch status itself,
+				// with the mergeability and the auto-merge permission that depends on it.
 				const isBranchStatusCurrent = branchStatusSequence === this._branchStatusSequence;
 				if (isBranchStatusCurrent) {
 					this._isBranchUpToDateWithBase = isBranchUpToDateWithBase;
@@ -770,6 +791,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 						...(isBranchStatusCurrent ? {
 							canUpdateBranch: this.getCanUpdateBranch(isBranchUpToDateWithBase),
 							mergeable: mergeability.mergeability,
+							// The pull request can be older than its merge state, which decides whether auto-merge can be enabled.
+							...(mergeability.allowAutoMerge === undefined ? {} : { allowAutoMerge: mergeability.allowAutoMerge }),
 						} : {}),
 						reviewers,
 						hasReviewDraft,
@@ -817,13 +840,32 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 
 	private async fetchStackData(pullRequestModel: PullRequestModel): Promise<StackData> {
 		const start = performance.now();
+		// Auto-merge for the stack is loaded with the stack when the pull request is known to be in one, and after it otherwise.
+		const prefetchedAutoMerge = pullRequestModel.item.stack ? this.fetchStackAutoMerge(pullRequestModel) : undefined;
 		// The merge queue of the pull request's own base is only needed when it is not stacked, but that is not known yet.
 		const [stack, baseMergeQueueMethod] = await Promise.all([
 			pullRequestModel.getStack(),
 			this._folderRepositoryManager.mergeQueueMethodForBranch(
 				pullRequestModel.base.ref, pullRequestModel.remote.owner, pullRequestModel.remote.repositoryName),
 		]);
-		return { stack, mergeQueueMethod: stack ? stack.mergeQueueMethod : baseMergeQueueMethod, start, duration: performance.now() - start };
+		const stackAutoMerge = stack ? await (prefetchedAutoMerge ?? this.fetchStackAutoMerge(pullRequestModel)) : null;
+		return {
+			stack,
+			mergeQueueMethod: stack ? stack.mergeQueueMethod : baseMergeQueueMethod,
+			stackAutoMerge,
+			start,
+			duration: performance.now() - start,
+		};
+	}
+
+	/** `null` when it could not be loaded, which should not keep the stack from being shown. */
+	private async fetchStackAutoMerge(pullRequestModel: PullRequestModel): Promise<StackAutoMerge | null> {
+		try {
+			return await pullRequestModel.getStackAutoMerge();
+		} catch (error) {
+			Logger.error(`Failed to load auto-merge for the stack of #${pullRequestModel.number}: ${formatError(error)}`, PullRequestOverviewPanel.ID);
+			return null;
+		}
 	}
 
 	/**
@@ -859,6 +901,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 					stack: linkedStack ?? null,
 					stackLoaded: true,
 					stackLoadError: false,
+					stackAutoMerge: data.stackAutoMerge,
 					canUpdateStack: this.canUpdateStack(pullRequestModel),
 					mergeQueueMethod: data.mergeQueueMethod ?? null,
 					// A recommendation that is shown stays until the search for a new one finishes.
@@ -874,7 +917,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				this._loadedStack = undefined;
 				void this._postMessage({
 					command: 'pr.update',
-					pullrequest: { stackLoadError: true, canUpdateStack: false, stackRecommendation: null } satisfies Partial<PullRequest>,
+					pullrequest: { stackLoadError: true, canUpdateStack: false, stackAutoMerge: null, stackRecommendation: null } satisfies Partial<PullRequest>,
 				});
 			}
 			return;
@@ -1005,7 +1048,16 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	protected override getPreview(repository: GitHubRepository, number: number): Promise<PullRequestPreview> {
-		return repository.getPullRequestPreview(number);
+		return repository.getPullRequestPreview(number, PullRequestOverviewPanel.isMultiRepoWorkspace());
+	}
+
+	private getBranchLabels(pullRequest: PullRequestModel, baseRef: string = pullRequest.base.ref): { base: string; head: string } {
+		return getPullRequestBranchLabels(
+			pullRequest.remote.repositoryName,
+			{ owner: pullRequest.base.owner, ref: baseRef },
+			pullRequest.head ?? undefined,
+			PullRequestOverviewPanel.isMultiRepoWorkspace(),
+		);
 	}
 
 	public override async updateWithIdentity(
@@ -1073,6 +1125,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				return this.changeReviewers(message);
 			case 'pr.update-automerge':
 				return this.updateAutoMerge(message);
+			case 'pr.update-stack-automerge':
+				return this.updateStackAutoMerge(message);
 			case 'pr.dequeue':
 				return this.dequeue(message);
 			case 'pr.enqueue':
@@ -1093,6 +1147,14 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				return this.cancelCodingAgent(message);
 			case 'pr.view-check-logs':
 				return this.viewCheckLogs(message);
+			case 'pr.open-check-details':
+				return PullRequestReviewCommon.openCheckDetails(this.getReviewContext(), message);
+			case 'pr.fix-checks-in-session':
+				return this.fixChecksInSession(message);
+			case 'pr.address-comments-in-session':
+				return this.addressCommentsInSession(message);
+			case 'pr.approve-workflow-runs':
+				return this.approveWorkflowRuns(message);
 			case 'pr.openCommitChanges':
 				return this.openCommitChanges(message);
 			case 'pr.delete-review':
@@ -1207,6 +1269,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 			Logger.error(`Applying patch failed: ${e}`, PullRequestOverviewPanel.ID);
 			vscode.window.showErrorMessage(`Applying patch failed: ${formatError(e)}`);
 		}
+		return this._replyMessage(message, {});
 	}
 
 	protected override fetchTimelineEvents(item: PullRequestModel): Promise<TimelineEvent[] | undefined> {
@@ -1225,7 +1288,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	private async openDiffFromLink(message: IRequestMessage<OpenLocalFileArgs>): Promise<void> {
 		try {
 			const { file, startLine } = message.args;
-			const fileChanges = await this._item.getFileChangesInfo();
+			const fileChanges = await this._item.getFileChangesInfo(this._folderRepositoryManager.repository);
 			const change = fileChanges.find(
 				fileChange => fileChange.fileName === file || fileChange.previousFileName === file,
 			);
@@ -1255,10 +1318,11 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	private async openSessionLog(message: IRequestMessage<{ link: SessionLinkInfo }>): Promise<void> {
 		try {
 			const resource = SessionIdForPr.getResource(this._item.number, message.args.link.sessionIndex);
-			return vscode.commands.executeCommand('vscode.open', resource);
+			await vscode.commands.executeCommand('vscode.open', resource);
 		} catch (e) {
 			Logger.error(`Open session log view failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
 		}
+		return this._replyMessage(message, {});
 	}
 
 	private async viewCheckLogs(message: IRequestMessage<{ status: PullRequestCheckStatus }>): Promise<void> {
@@ -1279,6 +1343,54 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		} catch (e) {
 			Logger.error(`View check run logs failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
 			return this._replyMessage(message, { error: formatError(e) });
+		}
+	}
+
+	private async fixChecksInSession(message: IRequestMessage<void>): Promise<void> {
+		/* __GDPR__
+			"pr.fixChecksInSession" : {}
+		*/
+		this._telemetry.sendTelemetryEvent('pr.fixChecksInSession');
+		try {
+			await fixChecksInSession(this._item, this._folderRepositoryManager.context.globalStorageUri);
+		} catch (e) {
+			Logger.error(`Fix checks in session failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Unable to fix the checks in the session: {0}', formatError(e)));
+		}
+		return this._replyMessage(message, {});
+	}
+
+	private async addressCommentsInSession(message: IRequestMessage<void>): Promise<void> {
+		/* __GDPR__
+			"pr.addressCommentsInSession" : {}
+		*/
+		this._telemetry.sendTelemetryEvent('pr.addressCommentsInSession');
+		try {
+			// The lines that comments are on are only those of the checked out files when the pull request is checked out.
+			const checkoutRoot = this._item.equals(this._folderRepositoryManager.activePullRequest) ? this._folderRepositoryManager.repository.rootUri : undefined;
+			await addressCommentsInSession(this._item, checkoutRoot);
+		} catch (e) {
+			Logger.error(`Address comments in session failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Unable to address the comments in the session: {0}', formatError(e)));
+		}
+		return this._replyMessage(message, {});
+	}
+
+	private async approveWorkflowRuns(message: IRequestMessage<ApproveWorkflowRunsArgs>): Promise<void> {
+		const results = await Promise.allSettled(message.args.workflowRunIds.map(id => this._item.githubRepository.approveWorkflowRun(id)));
+		const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+		if (failure) {
+			Logger.error(`Approving workflow runs failed: ${formatError(failure.reason)}`, PullRequestOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Approving workflows failed. {0}', formatError(failure.reason)));
+		}
+		// Refresh the checks even after a failure, since some of the workflows may have been approved.
+		try {
+			const [status, reviewRequirement] = await this._item.getStatusChecks();
+			const reply: ApproveWorkflowRunsReply = { status, reviewRequirement };
+			return this._replyMessage(message, reply);
+		} catch (e) {
+			Logger.error(`Refreshing checks after approving workflow runs failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
+			return this._throwError(message, formatError(e));
 		}
 	}
 
@@ -1334,20 +1446,33 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		}
 	}
 
-	private async openChanges(message?: IRequestMessage<{ openToTheSide?: boolean }>): Promise<void> {
-		const openToTheSide = message?.args?.openToTheSide || false;
-		return PullRequestModel.openChanges(this._folderRepositoryManager, this._item, openToTheSide);
+	private async openChanges(message: IRequestMessage<{ openToTheSide?: boolean }>): Promise<void> {
+		const openToTheSide = message.args?.openToTheSide || false;
+		try {
+			await PullRequestModel.openChanges(this._folderRepositoryManager, this._item, openToTheSide);
+			await this._replyMessage(message, {});
+		} catch (error) {
+			Logger.error(`Failed to open changes: ${formatError(error)}`, PullRequestOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to open changes: {0}', formatError(error)));
+			await this._throwError(message, formatError(error));
+		}
 	}
 
 	private async viewChanges(message: IRequestMessage<void>): Promise<void> {
-		const fileSystemProvider = getGitHubCommitFileSystemProvider();
-		if (!fileSystemProvider) {
-			throw new Error('GitHub commit file system provider is not initialized.');
+		try {
+			const fileSystemProvider = getGitHubCommitFileSystemProvider();
+			if (!fileSystemProvider) {
+				throw new Error('GitHub commit file system provider is not initialized.');
+			}
+			fileSystemProvider.registerGitHubRepository(this._item.githubRepository);
+			// Match the overview tab title; the changes editor adds its own icon and file count.
+			await PullRequestModel.openReadonlyChanges(this._folderRepositoryManager, this._item, this.getCurrentTitle());
+			await this._replyMessage(message, {});
+		} catch (error) {
+			Logger.error(`Failed to view changes: ${formatError(error)}`, PullRequestOverviewPanel.ID);
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to view changes: {0}', formatError(error)));
+			await this._throwError(message, formatError(error));
 		}
-		fileSystemProvider.registerGitHubRepository(this._item.githubRepository);
-		// Match the overview tab title; the changes editor adds its own icon and file count.
-		await PullRequestModel.openReadonlyChanges(this._folderRepositoryManager, this._item, this.getCurrentTitle());
-		await this._replyMessage(message, {});
 	}
 
 	private resolveCommentThread(message: IRequestMessage<{ threadId: string, toResolve: boolean, thread: IComment[] }>) {
@@ -1448,12 +1573,13 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				throw new Error(changed);
 			}
 			const autoMerge = ordered.filter(pullRequest => pullRequest.autoMerge);
-			if (!(await confirmDisablingAutoMergeForStack(autoMerge))) {
+			const autoMergeChoice = await chooseStackAutoMerge(ordered);
+			if (!autoMergeChoice) {
 				await this._replyMessage(message, {});
 				return;
 			}
 			Logger.appendLine(`Stacking ${ordered.map(pullRequest => `#${pullRequest.number}`).join(', ')} as recommended for #${this._item.number}`, PullRequestOverviewPanel.ID);
-			await addPullRequestsToStack(ordered, candidate, autoMerge.map(pullRequest => pullRequest.number));
+			await addPullRequestsToStack(ordered, candidate, autoMerge.map(pullRequest => pullRequest.number), autoMergeChoice.stackAutoMergeMethod);
 			await this._replyMessage(message, {});
 		} catch (error) {
 			Logger.error(`Failed to stack the recommended pull requests: ${formatError(error)}`, PullRequestOverviewPanel.ID);
@@ -1590,6 +1716,11 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	private async readyForReviewAndMergeCommand(context: { mergeMethod: MergeMethod }): Promise<void> {
 		await PullRequestReviewCommon.readyForReviewAndMergeCommand(this.getReviewContext(), context);
 		await this.refreshTimeline();
+	}
+
+	/** Opens the merge confirmation for a method chosen from the merge button's menu. */
+	private async selectMergeMethod(method: MergeMethod): Promise<void> {
+		await this._postMessage({ command: 'pr.select-merge-method', method });
 	}
 
 	private async checkoutDefaultBranch(message: IRequestMessage<string>): Promise<void> {
@@ -1751,28 +1882,37 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		await this.refreshTimeline();
 	}
 
+	/**
+	 * Enables or disables the auto-merge request that covers this pull request together with the unmerged pull requests
+	 * below it, and replies with the request as it is now, also when the change failed.
+	 */
+	private async updateStackAutoMerge(message: IRequestMessage<UpdateStackAutoMergeArgs>): Promise<void> {
+		const { autoMerge, autoMergeMethod, expectedEnabledThrough } = message.args;
+		try {
+			const { enabledThrough } = await this._item.getStackAutoMerge();
+			if (enabledThrough !== expectedEnabledThrough) {
+				throw new Error(vscode.l10n.t('Auto-merge for the stack was changed on GitHub. Review it and try again.'));
+			}
+			if (autoMerge && enabledThrough === undefined) {
+				await this._item.enableAutoMerge(autoMergeMethod, true);
+			} else if (!autoMerge && enabledThrough !== undefined) {
+				await this._item.disableAutoMerge(true);
+			}
+		} catch (error) {
+			Logger.error(`Failed to update auto-merge for the stack of #${this._item.number}: ${formatError(error)}`, PullRequestOverviewPanel.ID);
+			void vscode.window.showErrorMessage(vscode.l10n.t('Unable to update auto-merge for the stack: {0}', formatError(error)));
+		}
+		await this._replyMessage(message, await this.fetchStackAutoMerge(this._item));
+		await this.refreshTimeline();
+	}
+
 	private async dequeue(message: IRequestMessage<void>): Promise<void> {
-		const result = await this._item.dequeuePullRequest();
-		await this._replyMessage(message, result);
+		await PullRequestReviewCommon.dequeue(this.getReviewContext(), message);
 		await this.refreshTimeline();
 	}
 
 	private async enqueue(message: IRequestMessage<void>): Promise<void> {
-		const result = await this._item.enqueuePullRequest();
-
-		// Check if auto-delete branch setting is enabled
-		const deleteBranchAfterMerge = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(DELETE_BRANCH_AFTER_MERGE, false);
-		if (deleteBranchAfterMerge && result) {
-			// For merge queues, only delete the local branch since the PR isn't merged yet
-			try {
-				await PullRequestReviewCommon.autoDeleteLocalBranchAfterEnqueue(this._folderRepositoryManager, this._item);
-			} catch (e) {
-				Logger.appendLine(`Auto-delete local branch after enqueue failed: ${formatError(e)}`, PullRequestOverviewPanel.ID);
-				void vscode.window.showWarningMessage(vscode.l10n.t('Auto-deleting the local branch after enqueueing to the merge queue failed.'));
-			}
-		}
-
-		await this._replyMessage(message, { mergeQueueEntry: result });
+		await PullRequestReviewCommon.enqueue(this.getReviewContext(), message);
 		await this.refreshTimeline();
 	}
 
@@ -1826,7 +1966,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 			// Get commits and raw file changes for the PR
 			const [commits, rawFileChanges] = await Promise.all([
 				this._item.getCommits(),
-				this._item.getRawFileChangesInfo()
+				this._item.getRawFileChangesInfo(this._folderRepositoryManager.repository)
 			]);
 
 			const commitMessages = commits.map(commit => commit.commit.message);
@@ -1911,7 +2051,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 					await this._item.updateBaseBranch(selectedBranch);
 					const events = await this._getTimeline();
 					const reply: ChangeBaseReply = {
-						base: selectedBranch,
+						base: this.getBranchLabels(this._item, selectedBranch).base,
 						events
 					};
 					await this._replyMessage(message, reply);
