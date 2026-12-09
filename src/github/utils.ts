@@ -13,6 +13,7 @@ import { GitHubRepository, ViewerPermission } from './githubRepository';
 import * as GraphQL from './graphql';
 import {
 	AccountType,
+	GithubItemStateEnum,
 	IAccount,
 	IActor,
 	IGitHubRef,
@@ -21,6 +22,7 @@ import {
 	IMilestone,
 	IProjectItem,
 	Issue,
+	IssueReference,
 	ISuggestedReviewer,
 	ITeam,
 	MergeMethod,
@@ -30,6 +32,7 @@ import {
 	NotificationSubjectType,
 	PullRequest,
 	PullRequestMergeability,
+	PullRequestStack,
 	Reaction,
 	reviewerId,
 	reviewerLabel,
@@ -39,24 +42,39 @@ import {
 } from './interface';
 import { IssueModel } from './issueModel';
 import { GHPRComment, GHPRCommentThread } from './prComment';
+import { PullRequestModel } from './pullRequestModel';
 import { RemoteInfo } from '../../common/types';
 import { Repository } from '../api/api';
 import { GitApiImpl } from '../api/api1';
 import { AuthProvider, GitHubServerType } from '../common/authentication';
 import { COPILOT_ACCOUNTS, IComment, IReviewThread, SubjectType } from '../common/comment';
-import { COPILOT_SWE_AGENT } from '../common/copilot';
+import { COPILOT_REVIEWER, COPILOT_SWE_AGENT } from '../common/copilot';
 import { DiffHunk, parseDiffHunk } from '../common/diffHunk';
 import { emojify } from '../common/emoji';
 import { GitHubRef } from '../common/githubRef';
 import Logger from '../common/logger';
 import { Remote } from '../common/remote';
-import { GITHUB_ENTERPRISE, OVERRIDE_DEFAULT_BRANCH, PR_SETTINGS_NAMESPACE, URI } from '../common/settingKeys';
+import { OVERRIDE_DEFAULT_BRANCH, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import * as Common from '../common/timelineEvent';
 import { DataUri, toOpenIssueWebviewUri, toOpenPullRequestWebviewUri } from '../common/uri';
-import { escapeRegExp, gitHubLabelColor, stringReplaceAsync, uniqBy } from '../common/utils';
+import { compareIgnoreCase, escapeRegExp, gitHubLabelColor, isObject, processDiffLinks as processDiffLinksCore, processPermalinks as processPermalinksCore, stringReplaceAsync, uniqBy } from '../common/utils';
 
 export const ISSUE_EXPRESSION = /(([A-Za-z0-9_.\-]+)\/([A-Za-z0-9_.\-]+))?(#|GH-)([1-9][0-9]*)($|\b)/;
 export const ISSUE_OR_URL_EXPRESSION = /(https?:\/\/github\.com\/(([^\s]+)\/([^\s]+))\/([^\s]+\/)?(issues|pull)\/([0-9]+)(#issuecomment\-([0-9]+))?)|(([A-Za-z0-9_.\-]+)\/([A-Za-z0-9_.\-]+))?(#|GH-)([1-9][0-9]*)($|\b)/;
+
+/**
+ * Returns an issue/URL regex matching the appropriate GitHub host. When a
+ * GitHub Enterprise URI is provided, that host is used in addition to
+ * github.com so that issue URLs from the enterprise instance are recognized.
+ * The capture group layout matches `ISSUE_OR_URL_EXPRESSION` for use with
+ * `parseIssueExpressionOutput`.
+ */
+export function getIssueOrURLExpression(enterpriseUri?: vscode.Uri): RegExp {
+	const hostPattern = enterpriseUri
+		? `(?:github\\.com|${escapeRegExp(enterpriseUri.authority)})`
+		: 'github\\.com';
+	return new RegExp(`(https?:\\/\\/${hostPattern}\\/(([^\\s]+)\\/([^\\s]+))\\/([^\\s]+\\/)?(issues|pull)\\/([0-9]+)(#issuecomment\\-([0-9]+))?)|(([A-Za-z0-9_.\\-]+)\\/([A-Za-z0-9_.\\-]+))?(#|GH-)([1-9][0-9]*)($|\\b)`);
+}
 
 export interface CommentReactionHandler {
 	toggleReaction(comment: vscode.Comment, reaction: vscode.CommentReaction): Promise<void>;
@@ -102,6 +120,10 @@ export function threadRange(startLine: number, endLine: number, endCharacter?: n
 export async function setReplyAuthor(thread: vscode.CommentThread | vscode.CommentThread2, currentUser: IAccount, context: vscode.ExtensionContext) {
 	if (currentUser.avatarUrl) {
 		const thread2 = thread as vscode.CommentThread2;
+		if (!DataUri.isGitHubDotComAvatar(currentUser.avatarUrl)) {
+			thread2.canReply = { name: currentUser.name ?? currentUser.login, iconPath: undefined };
+			return;
+		}
 		thread2.canReply = { name: currentUser.name ?? currentUser.login, iconPath: vscode.Uri.parse(currentUser.avatarUrl) };
 		const uri = await DataUri.avatarCirclesAsImageDataUris(context, [currentUser], 28, 28);
 		thread2.canReply = { name: currentUser.name ?? currentUser.login, iconPath: uri[0] };
@@ -152,15 +174,22 @@ function isResolvedToResolvedState(isResolved: boolean) {
 
 export const COMMENT_EXPAND_STATE_SETTING = 'commentExpandState';
 export const COMMENT_EXPAND_STATE_COLLAPSE_VALUE = 'collapseAll';
+export const COMMENT_EXPAND_STATE_COLLAPSE_PREEXISTING_VALUE = 'collapsePreexisting';
 export const COMMENT_EXPAND_STATE_EXPAND_VALUE = 'expandUnresolved';
-export function getCommentCollapsibleState(thread: IReviewThread, expand?: boolean, currentUser?: string) {
+export function getCommentCollapsibleState(thread: IReviewThread, expand?: boolean, currentUser?: string, isNewlyAdded?: boolean) {
+	const config = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE)?.get(COMMENT_EXPAND_STATE_SETTING);
 	const isFromCurrent = (currentUser && (thread.comments[thread.comments.length - 1].user?.login === currentUser));
 	const isJustSuggestion = thread.comments.length === 1 && thread.comments[0].body.startsWith('```suggestion') && thread.comments[0].body.endsWith('```');
+
+	// When collapsePreexisting is set, keep newly added comments expanded
+	if (config === COMMENT_EXPAND_STATE_COLLAPSE_PREEXISTING_VALUE && isNewlyAdded && !isJustSuggestion) {
+		return vscode.CommentThreadCollapsibleState.Expanded;
+	}
+
 	if (thread.isResolved || (!thread.isOutdated && isFromCurrent && !isJustSuggestion)) {
 		return vscode.CommentThreadCollapsibleState.Collapsed;
 	}
 	if (expand === undefined) {
-		const config = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE)?.get(COMMENT_EXPAND_STATE_SETTING);
 		expand = config === COMMENT_EXPAND_STATE_EXPAND_VALUE;
 	}
 	return expand
@@ -168,7 +197,7 @@ export function getCommentCollapsibleState(thread: IReviewThread, expand?: boole
 }
 
 
-export function updateThreadWithRange(context: vscode.ExtensionContext, vscodeThread: GHPRCommentThread, reviewThread: IReviewThread, githubRepositories?: GitHubRepository[], expand?: boolean) {
+export function updateThreadWithRange(context: vscode.ExtensionContext, vscodeThread: GHPRCommentThread, reviewThread: IReviewThread, githubRepositories?: GitHubRepository[], expand?: boolean, isNewlyAdded?: boolean) {
 	if (!vscodeThread.range) {
 		return;
 	}
@@ -177,13 +206,13 @@ export function updateThreadWithRange(context: vscode.ExtensionContext, vscodeTh
 		if (editor.document.uri.toString() === vscodeThread.uri.toString()) {
 			const endLine = editor.document.lineAt(vscodeThread.range.end.line);
 			const range = new vscode.Range(vscodeThread.range.start.line, 0, vscodeThread.range.end.line, endLine.text.length);
-			updateThread(context, vscodeThread, reviewThread, githubRepositories, expand, range);
+			updateThread(context, vscodeThread, reviewThread, githubRepositories, expand, range, undefined, isNewlyAdded);
 			break;
 		}
 	}
 }
 
-export function updateThread(context: vscode.ExtensionContext, vscodeThread: GHPRCommentThread, reviewThread: IReviewThread, githubRepositories?: GitHubRepository[], expand?: boolean, range?: vscode.Range) {
+export function updateThread(context: vscode.ExtensionContext, vscodeThread: GHPRCommentThread, reviewThread: IReviewThread, githubRepositories?: GitHubRepository[], expand?: boolean, range?: vscode.Range, currentUser?: string, isNewlyAdded?: boolean) {
 	if (reviewThread.viewerCanResolve && !reviewThread.isResolved) {
 		vscodeThread.contextValue = 'canResolve';
 	} else if (reviewThread.viewerCanUnresolve && reviewThread.isResolved) {
@@ -202,7 +231,7 @@ export function updateThread(context: vscode.ExtensionContext, vscodeThread: GHP
 			applicability: newApplicabilityState
 		};
 	}
-	vscodeThread.collapsibleState = getCommentCollapsibleState(reviewThread, expand);
+	vscodeThread.collapsibleState = getCommentCollapsibleState(reviewThread, expand, currentUser, isNewlyAdded);
 	if (range) {
 		vscodeThread.range = range;
 	}
@@ -314,11 +343,66 @@ async function transformHtmlUrlsToExtensionUrls(body: string, githubRepository: 
 		`href="https?:\/\/${escapeRegExp(githubRepository.remote.gitProtocol.url.authority)}\\/${escapeRegExp(githubRepository.remote.owner)}\\/${escapeRegExp(githubRepository.remote.repositoryName)}\\/(issues|pull)\\/([0-9]+)"`, 'g');
 	return stringReplaceAsync(body, issueRegex, async (match: string, issuesOrPull: string, number: string) => {
 		if (issuesOrPull === 'issues') {
-			return `href="${(await toOpenIssueWebviewUri({ owner: githubRepository.remote.owner, repo: githubRepository.remote.repositoryName, issueNumber: Number(number) })).toString()}""`;
+			return `href="${(await toOpenIssueWebviewUri({ owner: githubRepository.remote.owner, repo: githubRepository.remote.repositoryName, issueNumber: Number(number) })).toString()}"`;
 		} else {
 			return `href="${(await toOpenPullRequestWebviewUri({ owner: githubRepository.remote.owner, repo: githubRepository.remote.repositoryName, pullRequestNumber: Number(number) })).toString()}"`;
 		}
 	});
+}
+
+/**
+ * Process GitHub blob permalinks in HTML and add data attributes for local file handling.
+ * Finds blob permalinks (e.g., /blob/[sha]/file.ts#L10), checks if files exist locally,
+ * and adds data attributes to enable clicking to open local files.
+ */
+export async function processPermalinks(
+	bodyHTML: string,
+	githubRepository: GitHubRepository,
+	rootUri: vscode.Uri
+): Promise<string> {
+	try {
+		const repoName = githubRepository.remote.repositoryName;
+		const authority = githubRepository.remote.gitProtocol.url.authority;
+
+		// Create file existence check callback
+		const fileExistsCheck = async (filePath: string): Promise<boolean> => {
+			try {
+				const localFileUri = vscode.Uri.joinPath(rootUri, filePath);
+				const stat = await vscode.workspace.fs.stat(localFileUri);
+				return stat.type === vscode.FileType.File;
+			} catch {
+				return false;
+			}
+		};
+
+		return await processPermalinksCore(bodyHTML, repoName, authority, fileExistsCheck);
+	} catch (error) {
+		Logger.error(`Failed to process blob permalinks in HTML: ${error}`, 'processPermalinks');
+		return bodyHTML;
+	}
+}
+
+/**
+ * Process GitHub diff permalinks in HTML and add data attributes for local file handling.
+ * Finds diff permalinks (e.g., /pull/123/files#diff-[hash]R10), maps hashes to filenames,
+ * and adds data attributes to enable clicking to open diff views.
+ */
+export async function processDiffLinks(
+	bodyHTML: string,
+	githubRepository: GitHubRepository,
+	hashMap: Record<string, string> | (() => Promise<Record<string, string>>),
+	prNumber: number
+): Promise<string> {
+	try {
+		const repoName = githubRepository.remote.repositoryName;
+		const repoOwner = githubRepository.remote.owner;
+		const authority = githubRepository.remote.gitProtocol.url.authority;
+
+		return await processDiffLinksCore(bodyHTML, repoOwner, repoName, authority, hashMap, prNumber);
+	} catch (error) {
+		Logger.error(`Failed to process diff permalinks in HTML: ${error}`, 'processDiffLinks');
+		return bodyHTML;
+	}
 }
 
 export function convertRESTPullRequestToRawPullRequest(
@@ -361,7 +445,6 @@ export function convertRESTPullRequestToRawPullRequest(
 			: undefined,
 		createdAt: created_at,
 		updatedAt: updated_at,
-		viewerCanUpdate: false,
 		head: head.repo ? convertRESTHeadToIGitHubRef(head as OctokitCommon.PullsListResponseItemHead) : undefined,
 		base: convertRESTHeadToIGitHubRef(base),
 		labels: labels.map<ILabel>(l => ({ name: '', color: '', ...l })),
@@ -490,6 +573,38 @@ export function convertGraphQLEventType(text: string) {
 			return Common.EventType.Closed;
 		case 'ReopenedEvent':
 			return Common.EventType.Reopened;
+		case 'BaseRefChangedEvent':
+			return Common.EventType.BaseRefChanged;
+		case 'UnlabeledEvent':
+			return Common.EventType.Unlabeled;
+		case 'DemilestonedEvent':
+			return Common.EventType.Demilestoned;
+		case 'RenamedTitleEvent':
+			return Common.EventType.RenamedTitle;
+		case 'ReviewRequestedEvent':
+			return Common.EventType.ReviewRequested;
+		case 'ReviewRequestRemovedEvent':
+			return Common.EventType.ReviewRequestRemoved;
+		case 'ReadyForReviewEvent':
+			return Common.EventType.ReadyForReview;
+		case 'ConvertToDraftEvent':
+			return Common.EventType.ConvertToDraft;
+		case 'HeadRefForcePushedEvent':
+			return Common.EventType.HeadRefForcePushed;
+		case 'HeadRefRestoredEvent':
+			return Common.EventType.HeadRefRestored;
+		case 'ReviewDismissedEvent':
+			return Common.EventType.ReviewDismissed;
+		case 'AutoMergeEnabledEvent':
+		case 'AutoSquashEnabledEvent':
+		case 'AutoRebaseEnabledEvent':
+			return Common.EventType.AutoMergeEnabled;
+		case 'AutoMergeDisabledEvent':
+			return Common.EventType.AutoMergeDisabled;
+		case 'AddedToMergeQueueEvent':
+			return Common.EventType.AddedToMergeQueue;
+		case 'RemovedFromMergeQueueEvent':
+			return Common.EventType.RemovedFromMergeQueue;
 		default:
 			return Common.EventType.Other;
 	}
@@ -511,12 +626,12 @@ export function parseGraphQLReviewThread(thread: GraphQL.ReviewThread, githubRep
 		originalEndLine: thread.originalLine,
 		diffSide: thread.diffSide,
 		isOutdated: thread.isOutdated,
-		comments: thread.comments.nodes.map(comment => parseGraphQLComment(comment, thread.isResolved, githubRepository)),
+		comments: thread.comments.nodes.map(comment => parseGraphQLComment(comment, thread.isResolved, thread.isOutdated, githubRepository, thread.id)),
 		subjectType: thread.subjectType ?? SubjectType.LINE
 	};
 }
 
-export function parseGraphQLComment(comment: GraphQL.ReviewComment, isResolved: boolean, githubRepository: GitHubRepository): IComment {
+export function parseGraphQLComment(comment: GraphQL.ReviewComment, isResolved: boolean, isOutdated: boolean, githubRepository: GitHubRepository, threadId?: string): IComment {
 	const specialAuthor = COPILOT_ACCOUNTS[comment.author?.login ?? ''];
 	const c: IComment = {
 		id: comment.databaseId,
@@ -530,9 +645,9 @@ export function parseGraphQLComment(comment: GraphQL.ReviewComment, isResolved: 
 		pullRequestReviewId: comment.pullRequestReview && comment.pullRequestReview.databaseId,
 		diffHunk: comment.diffHunk,
 		position: comment.position,
-		commitId: comment.commit.oid,
+		commitId: comment.commit?.oid,
 		originalPosition: comment.originalPosition,
-		originalCommitId: comment.originalCommit && comment.originalCommit.oid,
+		originalCommitId: comment.originalCommit?.oid,
 		user: comment.author ? parseAccount(comment.author, githubRepository) : undefined,
 		createdAt: comment.createdAt,
 		htmlUrl: comment.url,
@@ -541,6 +656,8 @@ export function parseGraphQLComment(comment: GraphQL.ReviewComment, isResolved: 
 		inReplyToId: comment.replyTo && comment.replyTo.databaseId,
 		reactions: parseGraphQLReaction(comment.reactionGroups),
 		isResolved,
+		isOutdated,
+		threadId
 	};
 
 	const diffHunks = parseCommentDiffHunk(c);
@@ -563,7 +680,7 @@ export function parseGraphQlIssueComment(comment: GraphQL.IssueComment, githubRe
 		htmlUrl: comment.url,
 		graphNodeId: comment.id,
 		diffHunk: '',
-		reactions: parseGraphQLReaction(comment.reactionGroups),
+		reactions: parseGraphQLReaction(comment.reactionGroups)
 	};
 }
 
@@ -686,18 +803,27 @@ function parseTeam(team: GraphQL.Team, githubRepository: GitHubRepository): ITea
 	};
 }
 
+/**
+ * Returns undefined for reviewers that can't be displayed, such as teams queried without the additional scopes needed to read their details.
+ */
+function parseRequestedReviewer(reviewer: GraphQL.Actor | GraphQL.Account | GraphQL.Team | GraphQL.Node | null, githubRepository: GitHubRepository): IAccount | ITeam | undefined {
+	if (GraphQL.isTeam(reviewer)) {
+		return parseTeam(reviewer, githubRepository);
+	} else if (GraphQL.isAccount(reviewer) || GraphQL.isBot(reviewer)) {
+		return parseAccount(reviewer, githubRepository);
+	}
+	return undefined;
+}
+
 export function parseGraphQLReviewers(data: GraphQL.GetReviewRequestsResponse, repository: GitHubRepository): (IAccount | ITeam)[] {
 	if (!data.repository) {
 		return [];
 	}
 	const reviewers: (IAccount | ITeam)[] = [];
 	for (const reviewer of data.repository.pullRequest.reviewRequests.nodes) {
-		if (GraphQL.isTeam(reviewer.requestedReviewer)) {
-			const team: ITeam = parseTeam(reviewer.requestedReviewer, repository);
-			reviewers.push(team);
-		} else if (GraphQL.isAccount(reviewer.requestedReviewer)) {
-			const account: IAccount = parseAccount(reviewer.requestedReviewer, repository);
-			reviewers.push(account);
+		const parsed = parseRequestedReviewer(reviewer.requestedReviewer, repository);
+		if (parsed) {
+			reviewers.push(parsed);
 		}
 	}
 	return reviewers;
@@ -811,6 +937,18 @@ export function parseMergeability(mergeability: 'UNKNOWN' | 'MERGEABLE' | 'CONFL
 	return parsed;
 }
 
+/** Whether a GraphQL error only reports that the server does not have the pull request stack fields. */
+export function isStacksUnsupportedError(error: unknown): boolean {
+	const graphQLErrors = isObject(error) ? error.graphQLErrors : undefined;
+	return Array.isArray(graphQLErrors) && graphQLErrors.length > 0 && graphQLErrors.every((graphQLError: unknown) => {
+		if (!isObject(graphQLError) || !isObject(graphQLError.extensions)) {
+			return false;
+		}
+		const { code, typeName, fieldName } = graphQLError.extensions;
+		return code === 'undefinedField' && typeName === 'PullRequest' && (fieldName === 'stack' || fieldName === 'stackEntry');
+	});
+}
+
 export async function parseGraphQLPullRequest(
 	graphQLPullRequest: GraphQL.PullRequest,
 	githubRepository: GitHubRepository,
@@ -853,10 +991,62 @@ export async function parseGraphQLPullRequest(
 		commentCount: graphQLPullRequest.comments.totalCount,
 		additions: graphQLPullRequest.additions,
 		deletions: graphQLPullRequest.deletions,
+		closingIssues: parseClosingIssuesReferences(graphQLPullRequest.closingIssuesReferences?.nodes),
+		stack: parseStackSummary(graphQLPullRequest),
 	};
 	pr.mergeCommitMeta = parseCommitMeta(graphQLPullRequest.baseRepository.mergeCommitTitle, graphQLPullRequest.baseRepository.mergeCommitMessage, pr);
 	pr.squashCommitMeta = parseCommitMeta(graphQLPullRequest.baseRepository.squashMergeCommitTitle, graphQLPullRequest.baseRepository.squashMergeCommitMessage, pr);
 	return pr;
+}
+
+/** A pull request in a stack, with its merge status unknown. */
+export function parseStackEntry(entry: GraphQL.StackEntryNode): PullRequestStack['pullRequests'][number] {
+	const { pullRequest } = entry;
+	return {
+		position: entry.position,
+		number: pullRequest.number,
+		title: pullRequest.title,
+		url: pullRequest.url,
+		head: pullRequest.headRefName,
+		state: pullRequest.state,
+		isDraft: pullRequest.isDraft,
+		mergeable: PullRequestMergeability.Unknown,
+	};
+}
+
+/** `undefined` when the stack was not selected, which GitHub Enterprise does not do. */
+export function parseStackSummary(summary: GraphQL.PullRequestStackSummary): PullRequestStack | null | undefined {
+	const { stack, stackEntry } = summary;
+	if (stack === undefined) {
+		return undefined;
+	}
+	if (!stack || !stackEntry) {
+		return null;
+	}
+	return {
+		position: stackEntry.position,
+		size: stack.size,
+		base: stack.baseRefName,
+		pullRequests: stack.entries.nodes.map(parseStackEntry).sort((a, b) => a.position - b.position),
+	};
+}
+
+/**
+ * The base and head branch labels shown in the pull request overview. The owner is only shown when
+ * the base and head owners differ, and the repository name only when the workspace has multiple repositories.
+ */
+export function getPullRequestBranchLabels(
+	repositoryName: string,
+	base: { owner: string; ref: string },
+	head: { owner: string; ref: string } | undefined,
+	showRepositoryName: boolean,
+): { base: string; head: string } {
+	const showOwner = !!head && compareIgnoreCase(base.owner, head.owner) !== 0;
+	const label = ({ owner, ref }: { owner: string; ref: string }): string => {
+		const prefix = [showOwner ? owner : undefined, showRepositoryName ? repositoryName : undefined].filter(part => !!part).join('/');
+		return prefix ? `${prefix}:${ref}` : ref;
+	};
+	return { base: label(base), head: head ? label(head) : '' };
 }
 
 function parseCommitMeta(titleSource: GraphQL.DefaultCommitTitle | undefined, descriptionSource: GraphQL.DefaultCommitMessage | undefined, pullRequest: PullRequest): { title: string, description: string } | undefined {
@@ -965,7 +1155,8 @@ export async function parseGraphQLIssue(issue: GraphQL.Issue, githubRepository: 
 		comments: issue.comments.nodes?.map(comment => parseIssueComment(comment, githubRepository)),
 		reactionCount: issue.reactions.totalCount,
 		reactions: parseGraphQLReaction(issue.reactionGroups),
-		commentCount: issue.comments.totalCount
+		commentCount: issue.comments.totalCount,
+		issueType: issue.issueType?.name
 	};
 }
 
@@ -997,6 +1188,22 @@ function parseSuggestedReviewers(
 	return ret.sort(loginComparator);
 }
 
+function parseClosingIssuesReferences(
+	closingIssuesReferences: Array<{ databaseId: number, number: number, title: string, state: string, url: string }> | undefined
+): IssueReference[] {
+	if (!closingIssuesReferences) {
+		return [];
+	}
+
+	return closingIssuesReferences.map(issue => ({
+		id: issue.databaseId,
+		number: issue.number,
+		title: issue.title,
+		state: issue.state === 'OPEN' ? GithubItemStateEnum.Open : GithubItemStateEnum.Closed,
+		url: issue.url,
+	}));
+}
+
 /**
  * Used for case insensitive sort by login
  */
@@ -1020,7 +1227,7 @@ export function parseGraphQLReviewEvent(
 ): Common.ReviewEvent {
 	return {
 		event: Common.EventType.Reviewed,
-		comments: review.comments.nodes.map(comment => parseGraphQLComment(comment, false, githubRepository)).filter(c => !c.inReplyToId),
+		comments: review.comments.nodes.map(comment => parseGraphQLComment(comment, false, false, githubRepository)).filter(c => !c.inReplyToId),
 		submittedAt: review.submittedAt,
 		body: review.body,
 		bodyHTML: review.bodyHTML,
@@ -1049,9 +1256,9 @@ export function parseSelectRestTimelineEvents(
 
 	let sessionIndex = 0;
 	for (const event of events) {
-		const eventNode = event as { created_at?: string; node_id?: string; actor: RestAccount };
+		const eventNode = event as { created_at?: string; node_id?: string; actor: RestAccount, performed_via_github_app?: { slug: string } | null };
 		if (eventNode.created_at && eventNode.node_id) {
-			if (event.event === 'copilot_work_started') {
+			if (event.event === 'copilot_work_started' && eventNode.performed_via_github_app?.slug === COPILOT_SWE_AGENT) {
 				parsedEvents.push({
 					id: eventNode.node_id,
 					event: Common.EventType.CopilotStarted,
@@ -1062,7 +1269,7 @@ export function parseSelectRestTimelineEvents(
 						sessionIndex
 					}
 				});
-			} else if (event.event === 'copilot_work_finished') {
+			} else if (event.event === 'copilot_work_finished' && eventNode.performed_via_github_app?.slug === COPILOT_SWE_AGENT) {
 				parsedEvents.push({
 					id: eventNode.node_id,
 					event: Common.EventType.CopilotFinished,
@@ -1081,6 +1288,12 @@ export function parseSelectRestTimelineEvents(
 						...prSessionLink,
 						sessionIndex
 					}
+				});
+			} else if (event.event === 'copilot_work_started' && eventNode.performed_via_github_app?.slug === COPILOT_REVIEWER) {
+				parsedEvents.push({
+					id: eventNode.node_id,
+					event: Common.EventType.CopilotReviewStarted,
+					createdAt: eventNode.created_at,
 				});
 			}
 		}
@@ -1103,6 +1316,23 @@ export function eventTime(event: Common.TimelineEvent): Date | undefined {
 		case Common.EventType.CopilotStarted:
 		case Common.EventType.CopilotFinished:
 		case Common.EventType.CopilotFinishedError:
+		case Common.EventType.CopilotReviewStarted:
+		case Common.EventType.Labeled:
+		case Common.EventType.Unlabeled:
+		case Common.EventType.Milestoned:
+		case Common.EventType.Demilestoned:
+		case Common.EventType.RenamedTitle:
+		case Common.EventType.ReviewRequested:
+		case Common.EventType.ReviewRequestRemoved:
+		case Common.EventType.ReadyForReview:
+		case Common.EventType.ConvertToDraft:
+		case Common.EventType.HeadRefForcePushed:
+		case Common.EventType.HeadRefRestored:
+		case Common.EventType.ReviewDismissed:
+		case Common.EventType.AutoMergeEnabled:
+		case Common.EventType.AutoMergeDisabled:
+		case Common.EventType.AddedToMergeQueue:
+		case Common.EventType.RemovedFromMergeQueue:
 			return new Date(event.createdAt);
 		case Common.EventType.Reviewed:
 			return new Date(event.submittedAt);
@@ -1111,21 +1341,37 @@ export function eventTime(event: Common.TimelineEvent): Date | undefined {
 	}
 }
 
+function autoMergeMethod(typename: string): MergeMethod | undefined {
+	switch (typename) {
+		case 'AutoSquashEnabledEvent':
+			return 'squash';
+		case 'AutoRebaseEnabledEvent':
+			return 'rebase';
+		default:
+			return undefined;
+	}
+}
+
+function isReviewStateBeforeDismissal(state: Common.ReviewStateValue): state is Common.ReviewStateBeforeDismissal {
+	return state === 'APPROVED' || state === 'CHANGES_REQUESTED' || state === 'COMMENTED';
+}
+
 export async function parseCombinedTimelineEvents(
-	events: (
-		| GraphQL.MergedEvent
-		| GraphQL.Review
-		| GraphQL.IssueComment
-		| GraphQL.Commit
-		| GraphQL.AssignedEvent
-		| GraphQL.HeadRefDeletedEvent
-		| GraphQL.CrossReferencedEvent
-		| null
-	)[],
+	events: (GraphQL.TimelineItem | null)[],
 	restEvents: Common.TimelineEvent[],
 	githubRepository: GitHubRepository,
 ): Promise<Common.TimelineEvent[]> {
 	const normalizedEvents: Common.TimelineEvent[] = [];
+	const statesBeforeDismissal = new Map<string, Common.ReviewStateBeforeDismissal>();
+	for (const event of events) {
+		if (event?.__typename === 'ReviewDismissedEvent') {
+			const { review, previousReviewState } = event as GraphQL.ReviewDismissedEvent;
+			if (review && isReviewStateBeforeDismissal(previousReviewState)) {
+				statesBeforeDismissal.set(review.id, previousReviewState);
+			}
+		}
+	}
+
 	let restEventIndex = -1;
 	let restEventTime: number | undefined;
 	const incrementRestEvent = () => {
@@ -1150,7 +1396,8 @@ export async function parseCombinedTimelineEvents(
 
 	// TODO: work the rest events into the appropriate place in the timeline
 	for (const event of events) {
-		if (!event) {
+		// Every timeline item type that a query selects includes its id. Skip the types it doesn't select.
+		if (!event?.id) {
 			continue;
 		}
 		const type = convertGraphQLEventType(event.__typename);
@@ -1174,6 +1421,7 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.Reviewed:
 				const reviewEvent = event as GraphQL.Review;
+				const stateBeforeDismissal = reviewEvent.state === 'DISMISSED' ? statesBeforeDismissal.get(reviewEvent.id) : undefined;
 				addTimelineEvent({
 					event: type,
 					comments: [],
@@ -1184,6 +1432,7 @@ export async function parseCombinedTimelineEvents(
 					user: parseAccount(reviewEvent.author, githubRepository),
 					authorAssociation: reviewEvent.authorAssociation,
 					state: reviewEvent.state,
+					...(stateBeforeDismissal !== undefined ? { stateBeforeDismissal } : {}),
 					id: reviewEvent.databaseId,
 					reactions: parseGraphQLReaction(reviewEvent.reactionGroups),
 				});
@@ -1194,12 +1443,26 @@ export async function parseCombinedTimelineEvents(
 					id: commitEv.id,
 					event: type,
 					sha: commitEv.commit.oid,
-					author: commitEv.commit.author.user
+					author: commitEv.commit.author?.user
 						? parseAccount(commitEv.commit.author.user, githubRepository)
-						: { login: commitEv.commit.committer.name },
+						: { login: commitEv.commit.committer?.name ?? '' },
 					htmlUrl: commitEv.url,
 					message: commitEv.commit.message,
 					committedDate: new Date(commitEv.commit.committedDate),
+					verification: commitEv.commit.signature ? {
+						verified: commitEv.commit.signature.isValid,
+						state: commitEv.commit.signature.state,
+						wasSignedByGitHub: commitEv.commit.signature.wasSignedByGitHub,
+						signer: commitEv.commit.signature.signer ? {
+							login: commitEv.commit.signature.signer.login,
+							name: commitEv.commit.signature.signer.name ?? undefined,
+							avatarUrl: commitEv.commit.signature.signer.avatarUrl,
+						} : undefined,
+						keyId: commitEv.commit.signature.keyId ?? undefined,
+						keyFingerprint: commitEv.commit.signature.keyFingerprint ?? undefined,
+						email: commitEv.commit.signature.email ?? undefined,
+					} : undefined,
+					status: commitEv.commit.statusCheckRollup?.state
 				} as Common.CommitEvent); // TODO remove cast
 				break;
 			case Common.EventType.Merged:
@@ -1210,7 +1473,7 @@ export async function parseCombinedTimelineEvents(
 					event: type,
 					user: parseActor(mergeEv.actor, githubRepository),
 					createdAt: mergeEv.createdAt,
-					mergeRef: mergeEv.mergeRef.name,
+					mergeRef: mergeEv.mergeRef?.name ?? mergeEv.mergeRefName,
 					sha: mergeEv.commit.oid,
 					commitUrl: mergeEv.commit.commitUrl,
 					url: mergeEv.url,
@@ -1252,6 +1515,9 @@ export async function parseCombinedTimelineEvents(
 				break;
 			case Common.EventType.CrossReferenced:
 				const crossRefEv = event as GraphQL.CrossReferencedEvent;
+				if (!crossRefEv.source) {
+					break;
+				}
 				const isIssue = crossRefEv.source.__typename === 'Issue';
 				const extensionUrl = isIssue
 					? await toOpenIssueWebviewUri({ owner: crossRefEv.source.repository.owner.login, repo: crossRefEv.source.repository.name, issueNumber: crossRefEv.source.number })
@@ -1293,6 +1559,145 @@ export async function parseCombinedTimelineEvents(
 					createdAt: reopenedEv.createdAt,
 				});
 				break;
+			case Common.EventType.BaseRefChanged:
+				const baseRefChangedEv = event as GraphQL.BaseRefChangedEvent;
+
+				addTimelineEvent({
+					id: baseRefChangedEv.id,
+					event: type,
+					actor: parseAccount(baseRefChangedEv.actor, githubRepository),
+					createdAt: baseRefChangedEv.createdAt,
+					currentRefName: baseRefChangedEv.currentRefName,
+					previousRefName: baseRefChangedEv.previousRefName,
+				});
+				break;
+			case Common.EventType.Labeled:
+			case Common.EventType.Unlabeled:
+				const labelEv = event as GraphQL.LabeledEvent;
+
+				addTimelineEvent({
+					id: labelEv.id,
+					event: type,
+					actor: parseAccount(labelEv.actor, githubRepository),
+					createdAt: labelEv.createdAt,
+					label: {
+						name: labelEv.label.name,
+						color: labelEv.label.color,
+						displayName: emojify(labelEv.label.name),
+					},
+				});
+				break;
+			case Common.EventType.Milestoned:
+			case Common.EventType.Demilestoned:
+				const milestoneEv = event as GraphQL.MilestonedEvent;
+
+				addTimelineEvent({
+					id: milestoneEv.id,
+					event: type,
+					actor: parseAccount(milestoneEv.actor, githubRepository),
+					createdAt: milestoneEv.createdAt,
+					milestoneTitle: milestoneEv.milestoneTitle,
+				});
+				break;
+			case Common.EventType.RenamedTitle:
+				const renamedEv = event as GraphQL.RenamedTitleEvent;
+
+				addTimelineEvent({
+					id: renamedEv.id,
+					event: type,
+					actor: parseAccount(renamedEv.actor, githubRepository),
+					createdAt: renamedEv.createdAt,
+					previousTitle: renamedEv.previousTitle,
+					currentTitle: renamedEv.currentTitle,
+				});
+				break;
+			case Common.EventType.ReviewRequested:
+			case Common.EventType.ReviewRequestRemoved:
+				const reviewRequestEv = event as GraphQL.ReviewRequestedEvent;
+				const reviewer = parseRequestedReviewer(reviewRequestEv.requestedReviewer, githubRepository);
+				if (!reviewer) {
+					break;
+				}
+
+				addTimelineEvent({
+					id: reviewRequestEv.id,
+					event: type,
+					actor: parseAccount(reviewRequestEv.actor, githubRepository),
+					createdAt: reviewRequestEv.createdAt,
+					reviewer,
+				});
+				break;
+			case Common.EventType.ReadyForReview:
+			case Common.EventType.ConvertToDraft:
+			case Common.EventType.AddedToMergeQueue:
+				const actorEv = event as GraphQL.ActorTimelineEvent;
+
+				addTimelineEvent({
+					id: actorEv.id,
+					event: type,
+					actor: parseAccount(actorEv.actor, githubRepository),
+					createdAt: actorEv.createdAt,
+				});
+				break;
+			case Common.EventType.HeadRefForcePushed:
+				const forcePushedEv = event as GraphQL.HeadRefForcePushedEvent;
+
+				addTimelineEvent({
+					id: forcePushedEv.id,
+					event: type,
+					actor: parseAccount(forcePushedEv.actor, githubRepository),
+					createdAt: forcePushedEv.createdAt,
+					headRef: forcePushedEv.pullRequest.headRefName,
+					beforeCommit: forcePushedEv.beforeCommit ? { sha: forcePushedEv.beforeCommit.oid, url: forcePushedEv.beforeCommit.commitUrl } : undefined,
+					afterCommit: forcePushedEv.afterCommit ? { sha: forcePushedEv.afterCommit.oid, url: forcePushedEv.afterCommit.commitUrl } : undefined,
+				});
+				break;
+			case Common.EventType.HeadRefRestored:
+				const restoredEv = event as GraphQL.HeadRefRestoredEvent;
+
+				addTimelineEvent({
+					id: restoredEv.id,
+					event: type,
+					actor: parseAccount(restoredEv.actor, githubRepository),
+					createdAt: restoredEv.createdAt,
+					headRef: restoredEv.pullRequest.headRefName,
+				});
+				break;
+			case Common.EventType.ReviewDismissed:
+				const dismissedEv = event as GraphQL.ReviewDismissedEvent;
+
+				addTimelineEvent({
+					id: dismissedEv.id,
+					event: type,
+					actor: parseAccount(dismissedEv.actor, githubRepository),
+					createdAt: dismissedEv.createdAt,
+					reviewAuthor: dismissedEv.review?.author ? parseAccount(dismissedEv.review.author, githubRepository) : undefined,
+					dismissalMessage: dismissedEv.dismissalMessage ?? undefined,
+				});
+				break;
+			case Common.EventType.AutoMergeEnabled:
+				const autoMergeEnabledEv = event as GraphQL.AutoMergeEnabledEvent;
+
+				addTimelineEvent({
+					id: autoMergeEnabledEv.id,
+					event: type,
+					actor: parseAccount(autoMergeEnabledEv.actor, githubRepository),
+					createdAt: autoMergeEnabledEv.createdAt,
+					mergeMethod: autoMergeMethod(autoMergeEnabledEv.__typename),
+				});
+				break;
+			case Common.EventType.AutoMergeDisabled:
+			case Common.EventType.RemovedFromMergeQueue:
+				const reasonEv = event as GraphQL.AutoMergeDisabledEvent | GraphQL.RemovedFromMergeQueueEvent;
+
+				addTimelineEvent({
+					id: reasonEv.id,
+					event: type,
+					actor: parseAccount(reasonEv.actor, githubRepository),
+					createdAt: reasonEv.createdAt,
+					reason: reasonEv.reason ?? undefined,
+				});
+				break;
 			default:
 				break;
 		}
@@ -1303,6 +1708,7 @@ export async function parseCombinedTimelineEvents(
 		normalizedEvents.push(restEvents[restEventIndex]);
 		incrementRestEvent();
 	}
+
 	return normalizedEvents;
 }
 
@@ -1410,11 +1816,11 @@ export async function restPaginate<R extends OctokitTypes.RequestInterface, T>(r
 }
 
 export function getRelatedUsersFromTimelineEvents(
-	timelineEvents: Common.TimelineEvent[],
+	timelineEvents: Common.TimelineEvent[] | undefined,
 ): { login: string; name: string }[] {
 	const ret: { login: string; name: string }[] = [];
 
-	timelineEvents.forEach(event => {
+	timelineEvents?.forEach(event => {
 		if (event.event === Common.EventType.Committed) {
 			ret.push({
 				login: event.author.login,
@@ -1484,10 +1890,10 @@ export function getRepositoryForFile(gitAPI: GitApiImpl, file: vscode.Uri): Repo
  */
 export function parseReviewers(
 	requestedReviewers: (IAccount | ITeam)[],
-	timelineEvents: Common.TimelineEvent[],
+	timelineEvents: Common.TimelineEvent[] | undefined,
 	author: IAccount,
 ): ReviewState[] {
-	const reviewEvents = timelineEvents.filter((e): e is Common.ReviewEvent => e.event === Common.EventType.Reviewed).filter(event => event.state !== 'PENDING');
+	const reviewEvents = timelineEvents?.filter((e): e is Common.ReviewEvent => e.event === Common.EventType.Reviewed).filter(event => event.state !== 'PENDING') || [];
 	let reviewers: ReviewState[] = [];
 	const seen = new Map<string, boolean>();
 
@@ -1570,37 +1976,56 @@ export function insertNewCommitsSinceReview(
 	currentUser: string,
 	head: GitHubRef | null
 ) {
-	if (latestReviewCommitOid && head && head.sha !== latestReviewCommitOid) {
-		let lastViewerReviewIndex: number = timelineEvents.length - 1;
-		let comittedDuringReview: boolean = false;
-		let interReviewCommits: Common.TimelineEvent[] = [];
+	if (!latestReviewCommitOid || !head || head.sha === latestReviewCommitOid) {
+		return;
+	}
 
-		for (let i = timelineEvents.length - 1; i > 0; i--) {
-			if (
-				timelineEvents[i].event === Common.EventType.Committed &&
-				(timelineEvents[i] as Common.CommitEvent).sha === latestReviewCommitOid
-			) {
-				interReviewCommits.unshift({
-					id: latestReviewCommitOid,
-					event: Common.EventType.NewCommitsSinceReview
-				});
-				timelineEvents.splice(lastViewerReviewIndex + 1, 0, ...interReviewCommits);
+	// Find the current user's most recent review.
+	let reviewIndex = -1;
+	let reviewTime: number | undefined;
+	for (let i = timelineEvents.length - 1; i >= 0; i--) {
+		if (
+			timelineEvents[i].event === Common.EventType.Reviewed &&
+			(timelineEvents[i] as Common.ReviewEvent).user.login === currentUser
+		) {
+			reviewIndex = i;
+			const submittedAt = (timelineEvents[i] as Common.ReviewEvent).submittedAt;
+			reviewTime = submittedAt ? new Date(submittedAt).getTime() : undefined;
+			break;
+		}
+	}
+
+	if (reviewIndex === -1) {
+		return;
+	}
+
+	// Insert the marker just before the first commit that occurred AFTER the
+	// review (so commits pushed before the review, e.g. an attestation commit,
+	// stay in their chronological place).
+	let insertIndex = -1;
+	for (let i = reviewIndex + 1; i < timelineEvents.length; i++) {
+		if (timelineEvents[i].event === Common.EventType.Committed) {
+			const committedDate = (timelineEvents[i] as Common.CommitEvent).committedDate;
+			const committedTime = committedDate ? new Date(committedDate).getTime() : undefined;
+			if (reviewTime === undefined || committedTime === undefined || committedTime > reviewTime) {
+				insertIndex = i;
 				break;
-			}
-			else if (comittedDuringReview && timelineEvents[i].event === Common.EventType.Committed) {
-				interReviewCommits.unshift(timelineEvents[i]);
-				timelineEvents.splice(i, 1);
-			}
-			else if (
-				!comittedDuringReview &&
-				timelineEvents[i].event === Common.EventType.Reviewed &&
-				(timelineEvents[i] as Common.ReviewEvent).user.login === currentUser
-			) {
-				lastViewerReviewIndex = i;
-				comittedDuringReview = true;
 			}
 		}
 	}
+
+	if (insertIndex === -1) {
+		// No commits occurred after the user's most recent review - skip the
+		// marker entirely. Placing it before the review event (e.g. next to a
+		// pre-review attestation commit) would contradict its "New changes
+		// since your last Review" label.
+		return;
+	}
+
+	timelineEvents.splice(insertIndex, 0, {
+		id: latestReviewCommitOid,
+		event: Common.EventType.NewCommitsSinceReview
+	});
 }
 
 export function getPRFetchQuery(user: string, query: string): string {
@@ -1608,27 +2033,30 @@ export function getPRFetchQuery(user: string, query: string): string {
 	return `is:pull-request ${filter} type:pr`;
 }
 
+/**
+ * Parse a GitHub search query for a state qualifier (e.g. `is:open`, `is:closed`, `is:merged`).
+ * Returns the corresponding GithubItemStateEnum if found, or undefined if no state is specified.
+ * GitHub's search API can return stale results that don't match the requested state,
+ * so callers can use this to post-filter.
+ */
+export function getStateFromQuery(query: string): GithubItemStateEnum | undefined {
+	const match = query.match(/(?:^|\s)is:(?<state>open|closed|merged)(?:\s|$)/i);
+	if (!match?.groups?.state) {
+		return undefined;
+	}
+	switch (match.groups.state.toLowerCase()) {
+		case 'open':
+			return GithubItemStateEnum.Open;
+		case 'closed':
+			return GithubItemStateEnum.Closed;
+		case 'merged':
+			return GithubItemStateEnum.Merged;
+	}
+	return undefined;
+}
+
 export function isInCodespaces(): boolean {
 	return vscode.env.remoteName === 'codespaces' && vscode.env.uiKind === vscode.UIKind.Web;
-}
-
-export async function setEnterpriseUri(host: string) {
-	return vscode.workspace.getConfiguration(GITHUB_ENTERPRISE).update(URI, host, vscode.ConfigurationTarget.Workspace);
-}
-
-export function getEnterpriseUri(): vscode.Uri | undefined {
-	const config: string = vscode.workspace.getConfiguration(GITHUB_ENTERPRISE).get<string>(URI, '');
-	if (config) {
-		let uri = vscode.Uri.parse(config, true);
-		if (uri.scheme === 'http') {
-			uri = uri.with({ scheme: 'https' });
-		}
-		return uri;
-	}
-}
-
-export function hasEnterpriseUri(): boolean {
-	return !!getEnterpriseUri();
 }
 
 export function generateGravatarUrl(gravatarId: string | undefined, size: number = 200): string | undefined {
@@ -1716,6 +2144,15 @@ export function variableSubstitution(
 			case 'sanitizedLowercaseIssueTitle':
 				result = issueModel ? sanitizeIssueTitle(issueModel.title).toLowerCase() : match;
 				break;
+			case 'issueType':
+				result = issueModel?.item.issueType ? issueModel.item.issueType : match;
+				break;
+			case 'sanitizedIssueType':
+				result = issueModel?.item.issueType ? sanitizeIssueTitle(issueModel.item.issueType) : match;
+				break;
+			case 'sanitizedLowercaseIssueType':
+				result = issueModel?.item.issueType ? sanitizeIssueTitle(issueModel.item.issueType).toLowerCase() : match;
+				break;
 			case 'today':
 				result = computeSinceValue(extra);
 				break;
@@ -1782,8 +2219,18 @@ export async function findDotComAndEnterpriseRemotes(folderManagers: FolderRepos
 }
 
 export function vscodeDevPrLink(pullRequest: IssueModel) {
-	const itemUri = vscode.Uri.parse(pullRequest.html_url);
+	return vscodeDevPrLinkFromUrl(pullRequest.html_url);
+}
+
+export function vscodeDevPrLinkFromUrl(url: string) {
+	const itemUri = vscode.Uri.parse(url);
 	return `https://${vscode.env.appName.toLowerCase().includes('insider') ? 'insiders.' : ''}vscode.dev/github${itemUri.path}`;
+}
+
+export function codespacesPrLink(pullRequest: PullRequestModel): string {
+	const repoFullName = `${pullRequest.head!.owner}/${pullRequest.remote.repositoryName}`;
+	const branch = pullRequest.head!.ref;
+	return `https://github.com/codespaces/new/${encodeURIComponent(repoFullName)}/tree/${encodeURIComponent(branch)}`;
 }
 
 export function makeLabel(label: ILabel): string {
@@ -1799,7 +2246,8 @@ export enum UnsatisfiedChecks {
 	ReviewRequired = 1 << 0,
 	ChangesRequested = 1 << 1,
 	CIFailed = 1 << 2,
-	CIPending = 1 << 3
+	CIPending = 1 << 3,
+	Unknown = 1 << 4
 }
 
 export async function extractRepoFromQuery(folderManager: FolderRepositoryManager, query: string | undefined): Promise<RemoteInfo | undefined> {

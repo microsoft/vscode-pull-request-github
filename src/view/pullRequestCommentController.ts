@@ -12,7 +12,7 @@ import { disposeAll } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { ITelemetry } from '../common/telemetry';
 import { fromPRUri, Schemes } from '../common/uri';
-import { groupBy } from '../common/utils';
+import { formatError, groupBy } from '../common/utils';
 import { PULL_REQUEST_OVERVIEW_VIEW_TYPE } from '../common/webview';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { GitHubRepository } from '../github/githubRepository';
@@ -230,6 +230,17 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 	private async onDidChangeReviewThreads(e: ReviewThreadChangeEvent): Promise<void> {
 		for (const thread of e.added) {
 			const fileName = thread.path;
+			const key = this.getCommentThreadCacheKey(thread.path, thread.diffSide === DiffSide.LEFT);
+
+			// Defensive: if a comment thread for this review thread id already exists in the cache
+			// (e.g. because addThreadsForEditors already created it from the cache before this event was
+			// processed), update it in place instead of creating a duplicate VS Code comment thread.
+			const existing = this._commentThreadCache[key]?.find(t => t.gitHubThreadId === thread.id);
+			if (existing) {
+				updateThread(this._context, existing, thread, this._githubRepositories);
+				continue;
+			}
+
 			const index = this._pendingCommentThreadAdds.findIndex(t => {
 				const samePath = this._folderRepoManager.gitRelativeRootPath(t.uri.path) === thread.path;
 				const sameLine = (t.range === undefined && thread.subjectType === SubjectType.FILE) || (t.range && t.range.end.line + 1 === thread.endLine);
@@ -241,7 +252,7 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 				newThread = this._pendingCommentThreadAdds[index];
 				newThread.gitHubThreadId = thread.id;
 				newThread.comments = thread.comments.map(c => new GHPRComment(this._context, c, newThread!, this._githubRepositories));
-				updateThreadWithRange(this._context, newThread, thread, this._githubRepositories);
+				updateThreadWithRange(this._context, newThread, thread, this._githubRepositories, undefined, true);
 				this._pendingCommentThreadAdds.splice(index, 1);
 			} else {
 				const openPREditors = await this.getPREditors(vscode.window.visibleTextEditors);
@@ -270,9 +281,8 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 			}
 
 			if (!newThread) {
-				return;
+				continue;
 			}
-			const key = this.getCommentThreadCacheKey(thread.path, thread.diffSide === DiffSide.LEFT);
 			if (this._commentThreadCache[key]) {
 				this._commentThreadCache[key].push(newThread);
 			} else {
@@ -340,7 +350,7 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 		input: string,
 		isSingleComment: boolean,
 		inDraft?: boolean,
-	): Promise<void> {
+	): Promise<boolean> {
 		const hasExistingComments = thread.comments.length;
 		const isDraft = isSingleComment
 			? false
@@ -351,7 +361,11 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 
 		try {
 			if (hasExistingComments) {
-				await this.reply(thread, input, isSingleComment);
+				// The model has already warned the user if the reply couldn't be created.
+				if (!await this.reply(thread, input, isSingleComment)) {
+					this.reopenTemporaryComment(thread, temporaryCommentId);
+					return false;
+				}
 			} else {
 				const fileName = this._folderRepoManager.gitRelativeRootPath(thread.uri.path);
 				const side = this.getCommentSide(thread);
@@ -370,23 +384,19 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 			if (isSingleComment) {
 				await this.pullRequestModel.submitReview();
 			}
+			return true;
 		} catch (e) {
 			if (e.graphQLErrors?.length && e.graphQLErrors[0].type === 'NOT_FOUND') {
 				vscode.window.showWarningMessage('The comment that you\'re replying to was deleted. Refresh to update.', 'Refresh').then(result => {
 					if (result === 'Refresh') {
-						this.pullRequestModel.githubRepository.getPullRequest(this.pullRequestModel.number);
+						this.pullRequestModel.githubRepository.getPullRequest(this.pullRequestModel.number, 'PullRequestCommentController.replyThread');
 					}
 				});
 			} else {
 				vscode.window.showErrorMessage(`Creating comment failed: ${e}`);
 			}
-			thread.comments = thread.comments.map(c => {
-				if (c instanceof TemporaryComment && c.id === temporaryCommentId) {
-					c.mode = vscode.CommentMode.Editing;
-				}
-
-				return c;
-			});
+			this.reopenTemporaryComment(thread, temporaryCommentId);
+			return false;
 		}
 	}
 
@@ -491,8 +501,13 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 
 
 	public async openReview(): Promise<void> {
-		await PullRequestOverviewPanel.createOrShow(this._telemetry, this._folderRepoManager.context.extensionUri, this._folderRepoManager, this.pullRequestModel);
-		PullRequestOverviewPanel.scrollToReview();
+		const identity = {
+			owner: this.pullRequestModel.remote.owner,
+			repo: this.pullRequestModel.remote.repositoryName,
+			number: this.pullRequestModel.number
+		};
+		await PullRequestOverviewPanel.createOrShow(this._telemetry, this._folderRepoManager.context.extensionUri, this._folderRepoManager, identity, this.pullRequestModel);
+		PullRequestOverviewPanel.scrollToReview(identity.owner, identity.repo, identity.number);
 
 		/* __GDPR__
 			"pr.openDescription" : {}
@@ -512,15 +527,15 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 		updateCommentThreadLabel(thread);
 	}
 
-	private async createCommentOnResolve(thread: GHPRCommentThread, input: string): Promise<void> {
+	private async createCommentOnResolve(thread: GHPRCommentThread, input: string): Promise<boolean> {
 		const pendingReviewId = await this.pullRequestModel.getPendingReviewId();
-		await this.createOrReplyComment(thread, input, !pendingReviewId);
+		return this.createOrReplyComment(thread, input, !pendingReviewId);
 	}
 
 	public async resolveReviewThread(thread: GHPRCommentThread, input?: string): Promise<void> {
 		try {
-			if (input) {
-				await this.createCommentOnResolve(thread, input);
+			if (input && !await this.createCommentOnResolve(thread, input)) {
+				return;
 			}
 
 			await this.pullRequestModel.resolveReviewThread(thread.gitHubThreadId);
@@ -531,8 +546,8 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 
 	public async unresolveReviewThread(thread: GHPRCommentThread, input?: string): Promise<void> {
 		try {
-			if (input) {
-				await this.createCommentOnResolve(thread, input);
+			if (input && !await this.createCommentOnResolve(thread, input)) {
+				return;
 			}
 
 			await this.pullRequestModel.unresolveReviewThread(thread.gitHubThreadId);
@@ -546,14 +561,25 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 			return;
 		}
 
-		if (
-			comment.reactions &&
-			!comment.reactions.find(ret => ret.label === reaction.label && !!ret.authorHasReacted)
-		) {
-			// add reaction
-			await this.pullRequestModel.addCommentReaction(comment.rawComment.graphNodeId, reaction);
-		} else {
-			await this.pullRequestModel.deleteCommentReaction(comment.rawComment.graphNodeId, reaction);
+		try {
+			if (
+				comment.reactions &&
+				!comment.reactions.find(ret => ret.label === reaction.label && !!ret.authorHasReacted)
+			) {
+				// add reaction
+				await this.pullRequestModel.addCommentReaction(comment.rawComment.graphNodeId, reaction);
+			} else {
+				await this.pullRequestModel.deleteCommentReaction(comment.rawComment.graphNodeId, reaction);
+			}
+		} catch (e) {
+			// Ignore permission errors when removing reactions due to race conditions
+			// See: https://github.com/microsoft/vscode/issues/69321
+			const errorMessage = formatError(e);
+			if (errorMessage.includes('does not have the correct permissions to execute `RemoveReaction`')) {
+				// Silently ignore this error - it occurs when quickly toggling reactions
+				return;
+			}
+			throw new Error(errorMessage);
 		}
 	}
 

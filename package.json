@@ -12,14 +12,17 @@
 	},
 	"enabledApiProposals": [
 		"activeComment",
+		"authIssuers",
+		"chatContextProvider",
 		"chatParticipantAdditions",
 		"chatParticipantPrivate",
-		"chatSessionsProvider@3",
+		"chatSessionsProvider",
 		"codiconDecoration",
 		"codeActionRanges",
 		"commentingRangeHint",
 		"commentReactor",
 		"commentReveal",
+		"commentsDraftState",
 		"commentThreadApplicability",
 		"contribAccessibilityHelpContent",
 		"contribCommentEditorActionsMenu",
@@ -29,19 +32,23 @@
 		"contribEditorContentMenu",
 		"contribShareMenu",
 		"diffCommand",
+		"externalUriOpener",
 		"languageModelToolResultAudience",
 		"markdownAlertSyntax",
 		"quickDiffProvider",
 		"remoteCodingAgents",
 		"shareProvider",
+		"structuralDiff",
+		"tabInputMultiDiff",
 		"tokenInformation",
 		"treeItemMarkdownLabel",
 		"treeViewMarkdownMessage"
 	],
-	"version": "0.120.0",
+	"version": "0.186.0",
 	"publisher": "GitHub",
 	"engines": {
-		"vscode": "^1.106.0"
+		"node": ">=20",
+		"vscode": "^1.150.0"
 	},
 	"categories": [
 		"Other",
@@ -53,13 +60,17 @@
 	],
 	"activationEvents": [
 		"onStartupFinished",
+		"onOpenExternalUri:http",
+		"onOpenExternalUri:https",
 		"onFileSystem:newIssue",
 		"onFileSystem:pr",
 		"onFileSystem:githubpr",
 		"onFileSystem:githubcommit",
 		"onFileSystem:review",
 		"onWebviewPanel:IssueOverview",
-		"onWebviewPanel:PullRequestOverview"
+		"onWebviewPanel:PullRequestOverview",
+		"onChatContextProvider:githubpr",
+		"onChatContextProvider:githubissue"
 	],
 	"browser": "./dist/browser/extension",
 	"l10n": "./dist/browser/extension",
@@ -68,39 +79,22 @@
 		"untrustedWorkspaces": {
 			"supported": true
 		},
-		"virtualWorkspaces": true
+		"virtualWorkspaces": true,
+		"agentsWindow": {
+			"supported": true
+		}
 	},
 	"contributes": {
-		"chatSessions": [
-			{
-				"type": "copilot-swe-agent",
-				"name": "copilot",
-				"displayName": "GitHub Copilot coding agent",
-				"description": "Delegate tasks to the GitHub Copilot coding agent. The agent works asynchronously to implement changes, iterates via chat, and can create or update pull requests as needed.",
-				"when": "config.chat.agentSessionsViewLocation && config.chat.agentSessionsViewLocation != 'disabled' && config.github.copilot.chat.advanced.copilotCodingAgentV0.enabled",
-				"capabilities": {
-					"supportsFileAttachments": true
-				}
-			}
-		],
-		"remoteCodingAgents": [
-			{
-				"id": "githubCodingAgent",
-				"command": "githubpr.remoteAgent",
-				"displayName": "GitHub Copilot coding agent",
-				"description": "Copilot coding agent is a remote, autonomous software development agent. Developers delegate tasks to the agent, which iterates on pull requests based on feedback and reviews.",
-				"followUpRegex": "open-pull-request-webview.*((%7B.*?%7D)|(\\{.*?\\}))",
-				"when": "config.githubPullRequests.codingAgent.enabled && config.githubPullRequests.codingAgent.uiIntegration && copilotCodingAgentAssignable && config.github.copilot.chat.advanced.copilotCodingAgentV0.enabled"
-			}
-		],
-		"chatParticipants": [
+		"chatContext": [
 			{
 				"id": "githubpr",
-				"name": "githubpr",
-				"fullName": "GitHub Pull Requests",
-				"description": "Chat participant for GitHub Pull Requests extension",
-				"when": "config.githubPullRequests.experimental.chat",
-				"isSticky": true
+				"icon": "$(github)",
+				"displayName": "GitHub Pull Requests"
+			},
+			{
+				"id": "githubissue",
+				"icon": "$(issues)",
+				"displayName": "GitHub Issues"
 			}
 		],
 		"configuration": {
@@ -130,12 +124,14 @@
 					"enum": [
 						"template",
 						"commit",
+						"branchName",
 						"none",
 						"Copilot"
 					],
 					"enumDescriptions": [
 						"%githubPullRequests.pullRequestDescription.template%",
 						"%githubPullRequests.pullRequestDescription.commit%",
+						"%githubPullRequests.pullRequestDescription.branchName%",
 						"%githubPullRequests.pullRequestDescription.none%",
 						"%githubPullRequests.pullRequestDescription.copilot%"
 					],
@@ -165,6 +161,11 @@
 					"deprecationMessage": "Use the setting 'githubPullRequests.defaultCreateOption' instead.",
 					"description": "%githubPullRequests.createDraft%"
 				},
+				"githubPullRequests.showCreatePullRequestCancelConfirmation": {
+					"type": "boolean",
+					"default": true,
+					"description": "%githubPullRequests.showCreatePullRequestCancelConfirmation%"
+				},
 				"githubPullRequests.logLevel": {
 					"type": "string",
 					"enum": [
@@ -192,6 +193,18 @@
 						"type": "string"
 					},
 					"markdownDescription": "%githubPullRequests.remotes.markdownDescription%"
+				},
+				"githubPullRequests.autoRepositoryDetection": {
+					"markdownDescription": "%githubPullRequests.autoRepositoryDetection.markdownDescription%",
+					"default": "workspace",
+					"enum": [
+						"workspace",
+						true
+					],
+					"markdownEnumDescriptions": [
+						"%githubPullRequests.autoRepositoryDetection.workspace%",
+						"%githubPullRequests.autoRepositoryDetection.true%"
+					]
 				},
 				"githubPullRequests.includeRemotes": {
 					"type": "string",
@@ -227,7 +240,7 @@
 					"default": [
 						{
 							"label": "%githubPullRequests.queries.copilotOnMyBehalf%",
-							"query": "repo:${owner}/${repository} is:open author:copilot involves:${user}"
+							"query": "repo:${owner}/${repository} is:open author:copilot assignee:${user}"
 						},
 						{
 							"label": "Local Pull Request Branches",
@@ -246,6 +259,12 @@
 							"query": "default"
 						}
 					]
+				},
+				"githubPullRequests.autoRefreshQueries": {
+					"type": "number",
+					"default": 0,
+					"minimum": 0,
+					"markdownDescription": "%githubPullRequests.autoRefreshQueries.description%"
 				},
 				"githubPullRequests.labelCreated": {
 					"type": "array",
@@ -295,6 +314,11 @@
 					"default": false,
 					"description": "%githubPullRequests.hideViewedFiles.description%"
 				},
+				"githubPullRequests.fileAutoReveal": {
+					"type": "boolean",
+					"default": true,
+					"description": "%githubPullRequests.fileAutoReveal.description%"
+				},
 				"githubPullRequests.defaultDeletionMethod.selectLocalBranch": {
 					"type": "boolean",
 					"default": true,
@@ -304,6 +328,24 @@
 					"type": "boolean",
 					"default": true,
 					"description": "%githubPullRequests.defaultDeletionMethod.selectRemote.description%"
+				},
+				"githubPullRequests.defaultDeletionMethod.selectWorktree": {
+					"type": "boolean",
+					"default": false,
+					"description": "%githubPullRequests.defaultDeletionMethod.selectWorktree.description%"
+				},
+				"githubPullRequests.deleteBranchAfterMerge": {
+					"type": "boolean",
+					"default": false,
+					"description": "%githubPullRequests.deleteBranchAfterMerge.description%"
+				},
+				"githubPullRequests.enableAttestationCommits": {
+					"type": [
+						"boolean",
+						"string"
+					],
+					"default": false,
+					"markdownDescription": "%githubPullRequests.enableAttestationCommits.description%"
 				},
 				"githubPullRequests.terminalLinksHandler": {
 					"type": "string",
@@ -320,15 +362,27 @@
 					"default": "ask",
 					"description": "%githubPullRequests.terminalLinksHandler.description%"
 				},
+				"githubPullRequests.openPullLinks": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"markdownDescription": "%githubPullRequests.openPullLinks.description%",
+					"tags": [
+						"experimental",
+						"onExP"
+					]
+				},
 				"githubPullRequests.createOnPublishBranch": {
 					"type": "string",
 					"enum": [
 						"never",
-						"ask"
+						"ask",
+						"always"
 					],
 					"enumDescriptions": [
 						"%githubPullRequests.createOnPublishBranch.never%",
-						"%githubPullRequests.createOnPublishBranch.ask%"
+						"%githubPullRequests.createOnPublishBranch.ask%",
+						"%githubPullRequests.createOnPublishBranch.always%"
 					],
 					"default": "ask",
 					"description": "%githubPullRequests.createOnPublishBranch.description%"
@@ -337,11 +391,13 @@
 					"type": "string",
 					"enum": [
 						"expandUnresolved",
-						"collapseAll"
+						"collapseAll",
+						"collapsePreexisting"
 					],
 					"enumDescriptions": [
 						"%githubPullRequests.commentExpandState.expandUnresolved%",
-						"%githubPullRequests.commentExpandState.collapseAll%"
+						"%githubPullRequests.commentExpandState.collapseAll%",
+						"%githubPullRequests.commentExpandState.collapsePreexisting%"
 					],
 					"default": "expandUnresolved",
 					"description": "%githubPullRequests.commentExpandState.description%"
@@ -460,13 +516,17 @@
 					"type": "string",
 					"enum": [
 						"checkoutDefaultBranch",
-						"checkoutDefaultBranchAndPull"
+						"checkoutDefaultBranchAndPull",
+						"checkoutPullRequestBaseBranch",
+						"checkoutPullRequestBaseBranchAndPull"
 					],
 					"description": "%githubPullRequests.postDone.description%",
 					"default": "checkoutDefaultBranch",
 					"enumDescriptions": [
 						"%githubPullRequests.postDone.checkoutDefaultBranch%",
-						"%githubPullRequests.postDone.checkoutDefaultBranchAndPull%"
+						"%githubPullRequests.postDone.checkoutDefaultBranchAndPull%",
+						"%githubPullRequests.postDone.checkoutPullRequestBaseBranch%",
+						"%githubPullRequests.postDone.checkoutPullRequestBaseBranchAndPull%"
 					]
 				},
 				"githubPullRequests.autoStashOnCheckout": {
@@ -596,10 +656,37 @@
 					"markdownDescription": "%githubPullRequests.experimental.useQuickChat.description%",
 					"default": false
 				},
+				"githubPullRequests.experimental.overviewTabs": {
+					"type": [
+						"boolean",
+						"string"
+					],
+					"enum": [
+						false,
+						true,
+						"agents"
+					],
+					"enumDescriptions": [
+						"%githubPullRequests.experimental.overviewTabs.false%",
+						"%githubPullRequests.experimental.overviewTabs.true%",
+						"%githubPullRequests.experimental.overviewTabs.agents%"
+					],
+					"markdownDescription": "%githubPullRequests.experimental.overviewTabs.description%",
+					"default": false,
+					"tags": [
+						"experimental",
+						"onExp"
+					]
+				},
 				"githubPullRequests.webviewRefreshInterval": {
 					"type": "number",
 					"markdownDescription": "%githubPullRequests.webviewRefreshInterval.description%",
 					"default": 60
+				},
+				"githubPullRequests.devMode": {
+					"type": "boolean",
+					"markdownDescription": "%githubPullRequests.devMode.description%",
+					"default": false
 				},
 				"githubIssues.ignoreMilestones": {
 					"type": "array",
@@ -620,11 +707,6 @@
 						"HACK"
 					],
 					"description": "%githubIssues.createIssueTriggers.description%"
-				},
-				"githubPullRequests.codingAgent.codeLens": {
-					"type": "boolean",
-					"default": true,
-					"description": "%githubPullRequests.codingAgent.codeLens.description%"
 				},
 				"githubIssues.createInsertFormat": {
 					"type": "string",
@@ -700,10 +782,30 @@
 					"default": "on",
 					"markdownDescription": "%githubIssues.useBranchForIssues.markdownDescription%"
 				},
+				"githubIssues.workingBaseBranch": {
+					"type": "string",
+					"enum": [
+						"currentBranch",
+						"defaultBranch",
+						"prompt"
+					],
+					"enumDescriptions": [
+						"%githubIssues.workingBaseBranch.currentBranch%",
+						"%githubIssues.workingBaseBranch.defaultBranch%",
+						"%githubIssues.workingBaseBranch.prompt%"
+					],
+					"default": "currentBranch",
+					"markdownDescription": "%githubIssues.workingBaseBranch.markdownDescription%"
+				},
 				"githubIssues.issueCompletionFormatScm": {
 					"type": "string",
 					"default": "${issueTitle}\nFixes ${issueNumberLabel}",
 					"markdownDescription": "%githubIssues.issueCompletionFormatScm.markdownDescription%"
+				},
+				"githubIssues.issueCompletionFormatEditor": {
+					"type": "string",
+					"default": "${issueNumberLabel}",
+					"markdownDescription": "%githubIssues.issueCompletionFormatEditor.markdownDescription%"
 				},
 				"githubIssues.workingIssueFormatScm": {
 					"type": "string",
@@ -770,14 +872,23 @@
 					"type": "string",
 					"enum": [
 						"author",
-						"assignee"
+						"assignee",
+						"state",
+						"generic"
 					],
 					"enumDescriptions": [
 						"%githubIssues.issueAvatarDisplay.author%",
-						"%githubIssues.issueAvatarDisplay.assignee%"
+						"%githubIssues.issueAvatarDisplay.assignee%",
+						"%githubIssues.issueAvatarDisplay.state%",
+						"%githubIssues.issueAvatarDisplay.generic%"
 					],
 					"default": "author",
 					"description": "%githubIssues.issueAvatarDisplay.description%"
+				},
+				"githubIssues.showIssueNumberInTree": {
+					"type": "boolean",
+					"default": false,
+					"description": "%githubIssues.showIssueNumberInTree.description%"
 				},
 				"githubPullRequests.focusedMode": {
 					"properties": {
@@ -810,6 +921,21 @@
 					"default": false,
 					"description": "%githubPullRequests.showPullRequestNumberInTree.description%"
 				},
+				"githubPullRequests.pullRequestAvatarDisplay": {
+					"type": "string",
+					"enum": [
+						"author",
+						"state",
+						"generic"
+					],
+					"enumDescriptions": [
+						"%githubPullRequests.pullRequestAvatarDisplay.author%",
+						"%githubPullRequests.pullRequestAvatarDisplay.state%",
+						"%githubPullRequests.pullRequestAvatarDisplay.generic%"
+					],
+					"default": "author",
+					"description": "%githubPullRequests.pullRequestAvatarDisplay.description%"
+				},
 				"githubIssues.alwaysPromptForNewIssueRepo": {
 					"type": "boolean",
 					"default": false,
@@ -817,6 +943,16 @@
 				}
 			}
 		},
+		"yamlValidation": [
+			{
+				"fileMatch": ".github/ISSUE_TEMPLATE/!(config).{yml,yaml}",
+				"url": "https://json.schemastore.org/github-issue-forms.json"
+			},
+			{
+				"fileMatch": ".github/ISSUE_TEMPLATE/config.{yml,yaml}",
+				"url": "https://json.schemastore.org/github-issue-config.json"
+			}
+		],
 		"viewsContainers": {
 			"activitybar": [
 				{
@@ -836,27 +972,27 @@
 				{
 					"id": "github:login",
 					"name": "%view.github.login.name%",
-					"when": "ReposManagerStateContext == NeedsAuthentication",
+					"when": "(ReposManagerStateContext == NeedsAuthentication) && !isSessionsWindow",
 					"icon": "$(git-pull-request)"
 				},
 				{
 					"id": "pr:github",
 					"name": "%view.pr.github.name%",
-					"when": "ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts",
+					"when": "(ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts) && !isSessionsWindow",
 					"icon": "$(github-inverted)",
 					"accessibilityHelpContent": "%view.pr.github.accessibilityHelpContent%"
 				},
 				{
 					"id": "issues:github",
 					"name": "%view.issues.github.name%",
-					"when": "ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts",
+					"when": "(ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts) && !isSessionsWindow",
 					"icon": "$(issues)",
 					"accessibilityHelpContent": "%view.pr.github.accessibilityHelpContent%"
 				},
 				{
 					"id": "notifications:github",
 					"name": "%view.notifications.github.name%",
-					"when": "ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts && (remoteName != codespaces || !isWeb)",
+					"when": "(ReposManagerStateContext != NeedsAuthentication && !github:resolvingConflicts && (remoteName != codespaces || !isWeb)) && !isSessionsWindow",
 					"icon": "$(bell)",
 					"accessibilityHelpContent": "%view.pr.github.accessibilityHelpContent%",
 					"visibility": "collapsed"
@@ -864,7 +1000,7 @@
 				{
 					"id": "github:conflictResolution",
 					"name": "%view.github.conflictResolution.name%",
-					"when": "github:resolvingConflicts",
+					"when": "(github:resolvingConflicts) && !isSessionsWindow",
 					"icon": "$(git-merge)"
 				}
 			],
@@ -873,7 +1009,7 @@
 					"id": "github:createPullRequestWebview",
 					"type": "webview",
 					"name": "%view.github.create.pull.request.name%",
-					"when": "github:createPullRequest || github:revertPullRequest",
+					"when": "(github:createPullRequest || github:revertPullRequest) && !isSessionsWindow",
 					"icon": "$(git-pull-request-create)",
 					"visibility": "visible",
 					"initialSize": 2
@@ -881,7 +1017,7 @@
 				{
 					"id": "github:compareChangesFiles",
 					"name": "%view.github.compare.changes.name%",
-					"when": "github:createPullRequest",
+					"when": "(github:createPullRequest) && !isSessionsWindow",
 					"icon": "$(git-compare)",
 					"visibility": "visible",
 					"initialSize": 1
@@ -889,7 +1025,7 @@
 				{
 					"id": "github:compareChangesCommits",
 					"name": "%view.github.compare.changesCommits.name%",
-					"when": "github:createPullRequest",
+					"when": "(github:createPullRequest) && !isSessionsWindow",
 					"icon": "$(git-compare)",
 					"visibility": "visible",
 					"initialSize": 1
@@ -897,7 +1033,7 @@
 				{
 					"id": "prStatus:github",
 					"name": "%view.pr.status.github.name%",
-					"when": "github:inReviewMode && !github:createPullRequest && !github:revertPullRequest",
+					"when": "(github:inReviewMode && !github:createPullRequest && !github:revertPullRequest) && !isSessionsWindow",
 					"icon": "$(diff-multiple)",
 					"visibility": "visible",
 					"initialSize": 3
@@ -906,24 +1042,19 @@
 					"id": "github:activePullRequest",
 					"type": "webview",
 					"name": "%view.github.active.pull.request.name%",
-					"when": "github:inReviewMode && github:focusedReview && !github:createPullRequest && !github:revertPullRequest && github:activePRCount <= 1",
+					"when": "(github:inReviewMode && github:focusedReview && !github:createPullRequest && !github:revertPullRequest && github:activePRCount <= 1) && !isSessionsWindow",
 					"icon": "$(code-review)",
 					"initialSize": 2
 				},
 				{
 					"id": "github:activePullRequest:welcome",
 					"name": "%view.github.active.pull.request.welcome.name%",
-					"when": "!github:stateValidated && github:focusedReview",
+					"when": "(!github:stateValidated && github:focusedReview) && !isSessionsWindow",
 					"icon": "$(git-pull-request)"
 				}
 			]
 		},
 		"commands": [
-			{
-				"command": "githubpr.remoteAgent",
-				"title": "%command.githubpr.remoteAgent.title%",
-				"enablement": "config.githubPullRequests.codingAgent.enabled"
-			},
 			{
 				"command": "github.api.preloadPullRequest",
 				"title": "Preload Pull Request",
@@ -961,6 +1092,24 @@
 				"icon": "$(globe)"
 			},
 			{
+				"command": "pr.pickOnCodespaces",
+				"title": "%command.pr.pickOnCodespaces.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(cloud)"
+			},
+			{
+				"command": "pr.pickInWorktree",
+				"title": "%command.pr.pickInWorktreeFromDescription.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(folder-library)"
+			},
+			{
+				"command": "pr.pickInWorktreeFromDescription",
+				"title": "%command.pr.pickInWorktree.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(folder-library)"
+			},
+			{
 				"command": "pr.exit",
 				"title": "%command.pr.exit.title%",
 				"category": "%command.pull.request.category%"
@@ -987,6 +1136,36 @@
 				"category": "%command.pull.request.category%"
 			},
 			{
+				"command": "pr.readyForReviewAndMerge",
+				"title": "%command.pr.readyForReviewAndMerge.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.readyForReviewDescription",
+				"title": "%command.pr.readyForReview.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.readyForReviewAndMergeDescription",
+				"title": "%command.pr.readyForReviewAndMerge.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.mergeMenuMerge",
+				"title": "%command.pr.mergeMenuMerge.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.mergeMenuSquash",
+				"title": "%command.pr.mergeMenuSquash.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.mergeMenuRebase",
+				"title": "%command.pr.mergeMenuRebase.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
 				"command": "pr.openPullRequestOnGitHub",
 				"title": "%command.pr.openPullRequestOnGitHub.title%",
 				"category": "%command.pull.request.category%",
@@ -1003,8 +1182,18 @@
 				"category": "%command.pull.request.category%"
 			},
 			{
+				"command": "pr.addToStack",
+				"title": "%command.pr.addToStack.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
 				"command": "pr.openFileOnGitHub",
 				"title": "%command.pr.openFileOnGitHub.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.revealFileInOS",
+				"title": "%command.pr.revealFileInOS.title%",
 				"category": "%command.pull.request.category%"
 			},
 			{
@@ -1139,6 +1328,11 @@
 				"category": "%command.pull.request.category%"
 			},
 			{
+				"command": "pr.selectEnterpriseAccount",
+				"title": "%command.pr.selectEnterpriseAccount.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
 				"command": "pr.deleteLocalBranchesNRemotes",
 				"title": "%command.pr.deleteLocalBranchesNRemotes.title%",
 				"category": "%command.pull.request.category%"
@@ -1159,6 +1353,12 @@
 				"command": "pr.makeSuggestion",
 				"title": "%command.pr.makeSuggestion.title%",
 				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.uploadFile",
+				"title": "%command.pr.uploadFile.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(cloud-upload)"
 			},
 			{
 				"command": "pr.startReview",
@@ -1190,6 +1390,12 @@
 				"category": "%command.pull.request.category%",
 				"icon": "$(trash)",
 				"enablement": "!(comment =~ /temporary/)"
+			},
+			{
+				"command": "pr.commentAndResolveReviewThread",
+				"title": "%command.pr.commentAndResolveReviewThread.title%",
+				"category": "%command.pull.request.category%",
+				"enablement": "!commentIsEmpty"
 			},
 			{
 				"command": "pr.resolveReviewThread",
@@ -1381,14 +1587,31 @@
 				"icon": "$(git-compare)"
 			},
 			{
+				"command": "pr.checkoutFromChat",
+				"title": "%command.pr.checkoutFromChat.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(git-compare)"
+			},
+			{
 				"command": "pr.applyChangesFromDescription",
 				"title": "%command.pr.applyChangesFromDescription.title%",
 				"category": "%command.pull.request.category%",
 				"icon": "$(git-stash-apply)"
 			},
 			{
+				"command": "pr.applyChangesFromChat",
+				"title": "%command.pr.applyChangesFromChat.title%",
+				"category": "%command.pull.request.category%",
+				"icon": "$(git-stash-apply)"
+			},
+			{
 				"command": "pr.checkoutOnVscodeDevFromDescription",
 				"title": "%command.pr.checkoutOnVscodeDevFromDescription.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.checkoutOnCodespacesFromDescription",
+				"title": "%command.pr.checkoutOnCodespacesFromDescription.title%",
 				"category": "%command.pull.request.category%"
 			},
 			{
@@ -1426,6 +1649,11 @@
 			{
 				"command": "review.approveOnDotCom",
 				"title": "%command.review.approveOnDotCom.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
+				"command": "pr.addAttestationCommit",
+				"title": "%command.pr.addAttestationCommit.title%",
 				"category": "%command.pull.request.category%"
 			},
 			{
@@ -1511,6 +1739,12 @@
 				"command": "issue.openDescription",
 				"title": "%command.issue.openDescription.title%",
 				"category": "%command.issues.category%"
+			},
+			{
+				"command": "issue.openIssueOnGitHub",
+				"title": "%command.issue.openIssueOnGitHub.title%",
+				"category": "%command.issues.category%",
+				"icon": "$(globe)"
 			},
 			{
 				"command": "issue.createIssueFromSelection",
@@ -1800,213 +2034,201 @@
 				"icon": "$(gear)"
 			},
 			{
-				"command": "pr.refreshChatSessions",
-				"title": "%command.pr.refreshChatSessions.title%",
-				"icon": "$(refresh)",
-				"category": "%command.pull.request.category%"
-			},
-			{
-				"command": "pr.preferredCodingAgentGitHubRemote",
-				"title": "%command.pr.preferredCodingAgentGitHubRemote.title%",
-				"icon": "$(gear)",
-				"enablement": "github:hasMultipleGitHubRemotes",
-				"category": "%command.pull.request.category%"
-			},
-			{
-				"command": "pr.resetCodingAgentPreferences",
-				"title": "%command.pr.resetCodingAgentPreferences.title%",
-				"category": "%command.pull.request.category%"
-			},
-			{
 				"command": "pr.checkoutChatSessionPullRequest",
 				"title": "%command.pr.checkoutChatSessionPullRequest.title%",
 				"category": "%command.pull.request.category%"
 			},
 			{
-				"command": "pr.closeChatSessionPullRequest",
-				"title": "%command.pr.closeChatSessionPullRequest.title%",
-				"category": "%command.pull.request.category%"
-			},
-			{
-				"command": "pr.cancelCodingAgent",
-				"title": "%command.pr.cancelCodingAgent.title%",
+				"command": "pr.generateTitleAndDescription",
+				"title": "%command.pr.generateTitleAndDescription.title%",
 				"category": "%command.pull.request.category%"
 			}
 		],
 		"viewsWelcome": [
 			{
 				"view": "github:login",
-				"when": "ReposManagerStateContext == NeedsAuthentication && github:hasGitHubRemotes",
+				"when": "(ReposManagerStateContext == NeedsAuthentication && github:hasGitHubRemotes) && !isSessionsWindow",
 				"contents": "%welcome.github.login.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "gitNotInstalled && config.git.enabled != false",
+				"when": "(gitNotInstalled && config.git.enabled != false) && !isSessionsWindow",
 				"contents": "%welcome.github.noGit.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "gitNotInstalled && config.git.enabled == false",
+				"when": "(gitNotInstalled && config.git.enabled == false) && !isSessionsWindow",
 				"contents": "%welcome.github.noGitDisabled.contents%"
 			},
 			{
 				"view": "github:login",
-				"when": "ReposManagerStateContext == NeedsAuthentication && !github:hasGitHubRemotes && gitOpenRepositoryCount",
+				"when": "(ReposManagerStateContext == NeedsAuthentication && !github:hasGitHubRemotes && gitOpenRepositoryCount) && !isSessionsWindow",
 				"contents": "%welcome.github.loginNoEnterprise.contents%"
 			},
 			{
 				"view": "github:login",
-				"when": "(ReposManagerStateContext == NeedsAuthentication) && ((!github:hasGitHubRemotes && gitOpenRepositoryCount) || config.github-enterprise.uri)",
+				"when": "((ReposManagerStateContext == NeedsAuthentication) && ((!github:hasGitHubRemotes && gitOpenRepositoryCount) || github:hasEnterpriseUris)) && !isSessionsWindow",
 				"contents": "%welcome.github.loginWithEnterprise.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "git.state != initialized && !github:initialized && workspaceFolderCount > 0",
+				"when": "(git.state != initialized && !github:initialized && workspaceFolderCount > 0) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.uninitialized.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "workspaceFolderCount > 0 && github:loadingPrsTree",
+				"when": "(workspaceFolderCount > 0 && github:loadingPrsTree) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.uninitialized.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "workspaceFolderCount == 0",
+				"when": "(workspaceFolderCount == 0) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.noFolder.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 0",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 0) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.noRepo.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 1",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 1) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.parentRepo.contents%"
 			},
 			{
 				"view": "pr:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount > 1",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount > 1) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.parentRepo.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "git.state != initialized && !github:initialized && workspaceFolderCount > 0",
+				"when": "(git.state != initialized && !github:initialized && workspaceFolderCount > 0) && !isSessionsWindow",
 				"contents": "%welcome.issues.github.uninitialized.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "workspaceFolderCount > 0 && github:loadingPrsTree",
+				"when": "(workspaceFolderCount > 0 && github:loadingPrsTree) && !isSessionsWindow",
 				"contents": "%welcome.issues.github.uninitialized.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "workspaceFolderCount == 0",
+				"when": "(workspaceFolderCount == 0) && !isSessionsWindow",
 				"contents": "%welcome.issues.github.noFolder.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 0",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 0) && !isSessionsWindow",
 				"contents": "%welcome.issues.github.noRepo.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 1",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 1) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.parentRepo.contents%"
 			},
 			{
 				"view": "issues:github",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount > 1",
+				"when": "(git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount > 1) && !isSessionsWindow",
 				"contents": "%welcome.pr.github.parentRepo.contents%"
 			},
 			{
 				"view": "github:activePullRequest:welcome",
-				"when": "!github:stateValidated",
+				"when": "(!github:stateValidated) && !isSessionsWindow",
 				"contents": "%welcome.github.activePullRequest.contents%"
 			},
 			{
 				"view": "notifications:github",
-				"when": "!github:notificationCount && workspaceFolderCount > 0",
+				"when": "(!github:notificationCount && workspaceFolderCount > 0) && !isSessionsWindow",
 				"contents": "%welcome.github.notificationsLoading.contents%"
 			},
 			{
 				"view": "notifications:github",
-				"when": "workspaceFolderCount == 0",
+				"when": "(workspaceFolderCount == 0) && !isSessionsWindow",
 				"contents": "%welcome.issues.github.noFolder.contents%"
 			},
 			{
 				"view": "notifications:github",
-				"when": "ReposManagerStateContext == RepositoriesLoaded && github:notificationCount == -1",
+				"when": "(ReposManagerStateContext == RepositoriesLoaded && github:notificationCount == -1) && !isSessionsWindow",
 				"contents": "%welcome.github.notifications.contents%"
-			},
-			{
-				"view": "workbench.view.chat.sessions.copilot-swe-agent",
-				"when": "workspaceFolderCount == 0",
-				"contents": "%welcome.pr.github.noFolder.contents%"
-			},
-			{
-				"view": "workbench.view.chat.sessions.copilot-swe-agent",
-				"when": "git.state == initialized && gitOpenRepositoryCount == 0 && workspaceFolderCount > 0 && git.parentRepositoryCount == 0",
-				"contents": "%welcome.pr.github.noRepo.contents%"
-			},
-			{
-				"view": "workbench.view.chat.sessions.copilot-swe-agent",
-				"when": "git.state == initialized && workspaceFolderCount > 0 && (git.parentRepositoryCount > 0 || gitOpenRepositoryCount > 0) && !github:hasGitHubRemotes",
-				"contents": "%welcome.chat.sessions.copilot-swe-agent.noGitHub.contents%"
-			},
-			{
-				"view": "workbench.view.chat.sessions.copilot-swe-agent",
-				"when": "ReposManagerStateContext == NeedsAuthentication && github:hasGitHubRemotes",
-				"contents": "%welcome.chat.sessions.copilot-swe-agent.login.contents%"
-			},
-			{
-				"view": "workbench.view.chat.sessions.copilot-swe-agent",
-				"when": "ReposManagerStateContext != NeedsAuthentication && github:hasGitHubRemotes",
-				"contents": "%welcome.chat.sessions.copilot-swe-agent.startSession.contents%"
 			}
 		],
 		"keybindings": [
 			{
 				"key": "ctrl+shift+space",
 				"command": "issue.suggestRefresh",
-				"when": "suggestWidgetVisible"
+				"when": "(suggestWidgetVisible) && !isSessionsWindow"
 			},
 			{
 				"key": "ctrl+s",
 				"mac": "cmd+s",
 				"command": "issue.createIssueFromFile",
-				"when": "resourceScheme == newIssue && config.files.autoSave != off"
+				"when": "(resourceScheme == newIssue && config.files.autoSave != off) && !isSessionsWindow"
 			},
 			{
 				"key": "ctrl+enter",
 				"mac": "cmd+enter",
 				"command": "issue.createIssueFromFile",
-				"when": "resourceScheme == newIssue"
+				"when": "(resourceScheme == newIssue) && !isSessionsWindow"
 			},
 			{
 				"key": "ctrl+k m",
 				"mac": "cmd+k m",
 				"command": "pr.makeSuggestion",
 				"when": "commentEditorFocused"
+			},
+			{
+				"key": "ctrl+r",
+				"mac": "cmd+r",
+				"command": "pr.refreshDescription",
+				"when": "(activeWebviewPanelId == 'PullRequestOverview') && !isSessionsWindow"
+			},
+			{
+				"key": "shift+alt+r",
+				"mac": "shift+alt+cmd+r",
+				"command": "pr.revealFileInOS",
+				"when": "(focusedView =~ /(pr|prStatus):github/ && listFocus) && !isSessionsWindow"
 			}
 		],
 		"menus": {
 			"commandPalette": [
 				{
+					"command": "pr.deleteLocalBranchesNRemotes",
+					"when": "!isSessionsWindow"
+				},
+				{
+					"command": "pr.diffOutdatedCommentWithHead",
+					"when": "!isSessionsWindow"
+				},
+				{
+					"command": "pr.checkoutOnCodespacesFromDescription",
+					"when": "!isSessionsWindow"
+				},
+				{
+					"command": "issue.openIssueOnGitHub",
+					"when": "!isSessionsWindow"
+				},
+				{
+					"command": "issue.createIssueFromSelection",
+					"when": "!isSessionsWindow"
+				},
+				{
+					"command": "issue.createIssueFromClipboard",
+					"when": "!isSessionsWindow"
+				},
+				{
 					"command": "github.api.preloadPullRequest",
 					"when": "false"
 				},
 				{
-					"command": "githubpr.remoteAgent",
-					"when": "false"
+					"command": "pr.addAttestationCommit",
+					"when": "(config.githubPullRequests.enableAttestationCommits && (!isWeb || remoteName)) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.configureRemotes",
-					"when": "gitHubOpenRepositoryCount != 0"
+					"when": "(gitHubOpenRepositoryCount != 0) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.configurePRViewlet",
-					"when": "gitHubOpenRepositoryCount != 0"
+					"when": "(gitHubOpenRepositoryCount != 0) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.pick",
@@ -2025,8 +2247,20 @@
 					"when": "false"
 				},
 				{
+					"command": "pr.pickOnCodespaces",
+					"when": "false"
+				},
+				{
+					"command": "pr.pickInWorktree",
+					"when": "false"
+				},
+				{
+					"command": "pr.pickInWorktreeFromDescription",
+					"when": "false"
+				},
+				{
 					"command": "pr.exit",
-					"when": "github:inReviewMode"
+					"when": "(github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.dismissNotification",
@@ -2038,7 +2272,7 @@
 				},
 				{
 					"command": "pr.resetViewedFiles",
-					"when": "github:inReviewMode"
+					"when": "(github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "review.openFile",
@@ -2050,7 +2284,7 @@
 				},
 				{
 					"command": "pr.create",
-					"when": "gitHubOpenRepositoryCount != 0 && github:authenticated"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:authenticated) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.pushAndCreate",
@@ -2058,26 +2292,58 @@
 				},
 				{
 					"command": "pr.merge",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.readyForReview",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "false"
+				},
+				{
+					"command": "pr.readyForReviewDescription",
+					"when": "false"
+				},
+				{
+					"command": "pr.readyForReviewAndMergeDescription",
+					"when": "false"
+				},
+				{
+					"command": "pr.mergeMenuMerge",
+					"when": "false"
+				},
+				{
+					"command": "pr.mergeMenuSquash",
+					"when": "false"
+				},
+				{
+					"command": "pr.mergeMenuRebase",
+					"when": "false"
+				},
+				{
+					"command": "pr.readyForReviewAndMerge",
+					"when": "false"
 				},
 				{
 					"command": "pr.openPullRequestOnGitHub",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:inReviewMode) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.addToStack",
+					"when": "false"
 				},
 				{
 					"command": "pr.openAllDiffs",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.refreshDescription",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openFileOnGitHub",
+					"when": "false"
+				},
+				{
+					"command": "pr.revealFileInOS",
 					"when": "false"
 				},
 				{
@@ -2110,11 +2376,11 @@
 				},
 				{
 					"command": "pr.openDescription",
-					"when": "gitHubOpenRepositoryCount != 0 && github:inReviewMode"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:inReviewMode) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.focusDescriptionInput",
-					"when": "github:pullRequestDescriptionVisible"
+					"when": "(github:pullRequestDescriptionVisible) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.showDiffSinceLastReview",
@@ -2126,7 +2392,7 @@
 				},
 				{
 					"command": "pr.closeRelatedEditors",
-					"when": "gitHubOpenRepositoryCount != 0"
+					"when": "(gitHubOpenRepositoryCount != 0) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.toggleEditorCommentingOn",
@@ -2141,7 +2407,15 @@
 					"when": "false"
 				},
 				{
+					"command": "pr.checkoutFromChat",
+					"when": "false"
+				},
+				{
 					"command": "pr.applyChangesFromDescription",
+					"when": "false"
+				},
+				{
+					"command": "pr.applyChangesFromChat",
 					"when": "false"
 				},
 				{
@@ -2202,11 +2476,11 @@
 				},
 				{
 					"command": "review.createSuggestionFromChange",
-					"when": "activeEditor == workbench.editors.textDiffEditor && (resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles)"
+					"when": "(activeEditor == workbench.editors.textDiffEditor && (resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles)) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.refreshList",
-					"when": "gitHubOpenRepositoryCount != 0 && github:authenticated && github:hasGitHubRemotes"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:authenticated && github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.setFileListLayoutAsTree",
@@ -2226,7 +2500,7 @@
 				},
 				{
 					"command": "pr.signin",
-					"when": "gitHubOpenRepositoryCount != 0 && github:hasGitHubRemotes"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.signinNoEnterprise",
@@ -2234,7 +2508,11 @@
 				},
 				{
 					"command": "pr.signinenterprise",
-					"when": "gitHubOpenRepositoryCount != 0 && github:hasGitHubRemotes"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:hasGitHubRemotes) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.selectEnterpriseAccount",
+					"when": "github:hasEnterpriseUris && !isSessionsWindow"
 				},
 				{
 					"command": "pr.signinAndRefreshList",
@@ -2254,6 +2532,10 @@
 				},
 				{
 					"command": "pr.makeSuggestion",
+					"when": "false"
+				},
+				{
+					"command": "pr.uploadFile",
 					"when": "false"
 				},
 				{
@@ -2289,6 +2571,10 @@
 					"when": "false"
 				},
 				{
+					"command": "pr.commentAndResolveReviewThread",
+					"when": "false"
+				},
+				{
 					"command": "pr.openReview",
 					"when": "false"
 				},
@@ -2306,7 +2592,7 @@
 				},
 				{
 					"command": "pr.checkoutByNumber",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && github:authenticated"
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && github:authenticated) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.collapseAllComments",
@@ -2314,7 +2600,7 @@
 				},
 				{
 					"command": "pr.copyVscodeDevPrLink",
-					"when": "github:inReviewMode && remoteName != codespaces && embedderIdentifier != github.dev"
+					"when": "(github:inReviewMode && remoteName != codespaces && embedderIdentifier != github.dev) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.copyPrLink",
@@ -2322,19 +2608,19 @@
 				},
 				{
 					"command": "pr.goToNextDiffInPr",
-					"when": "activeEditor == workbench.editors.textDiffEditor && resourcePath in github:unviewedFiles"
+					"when": "(activeEditor == workbench.editors.textDiffEditor && resourcePath in github:unviewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.goToNextDiffInPr",
-					"when": "activeEditor == workbench.editors.textDiffEditor && resourcePath in github:viewedFiles"
+					"when": "(activeEditor == workbench.editors.textDiffEditor && resourcePath in github:viewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.goToPreviousDiffInPr",
-					"when": "activeEditor == workbench.editors.textDiffEditor && resourcePath in github:unviewedFiles"
+					"when": "(activeEditor == workbench.editors.textDiffEditor && resourcePath in github:unviewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.goToPreviousDiffInPr",
-					"when": "activeEditor == workbench.editors.textDiffEditor && resourcePath in github:viewedFiles"
+					"when": "(activeEditor == workbench.editors.textDiffEditor && resourcePath in github:viewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.copyCommentLink",
@@ -2402,7 +2688,7 @@
 				},
 				{
 					"command": "pr.refreshComments",
-					"when": "gitHubOpenRepositoryCount != 0"
+					"when": "(gitHubOpenRepositoryCount != 0) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.resolveConflict",
@@ -2410,7 +2696,7 @@
 				},
 				{
 					"command": "pr.acceptMerge",
-					"when": "isMergeResultEditor && mergeEditorBaseUri =~ /^(githubpr|gitpr):/"
+					"when": "(isMergeResultEditor && mergeEditorBaseUri =~ /^(githubpr|gitpr):/) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.openDescription",
@@ -2418,19 +2704,19 @@
 				},
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.copyGithubHeadLink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.openGithubPermalink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.openIssue",
@@ -2494,7 +2780,7 @@
 				},
 				{
 					"command": "issue.createIssue",
-					"when": "github:hasGitHubRemotes && github:authenticated"
+					"when": "(github:hasGitHubRemotes && github:authenticated) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.createIssueFromFile",
@@ -2558,11 +2844,11 @@
 				},
 				{
 					"command": "pr.openPullsWebsite",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issues.openIssuesWebsite",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.chatSummarizeIssue",
@@ -2618,436 +2904,438 @@
 				},
 				{
 					"command": "review.copyPrLink",
-					"when": "github:inReviewMode"
+					"when": "(github:inReviewMode) && !isSessionsWindow"
 				},
 				{
-					"command": "pr.preferredCodingAgentGitHubRemote",
-					"when": "false"
-				},
-				{
-					"command": "pr.closeChatSessionPullRequest",
-					"when": "false"
-				},
-				{
-					"command": "pr.cancelCodingAgent",
+					"command": "pr.generateTitleAndDescription",
 					"when": "false"
 				}
 			],
 			"view/title": [
 				{
 					"command": "pr.create",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github) && !isSessionsWindow",
 					"group": "navigation@1"
 				},
 				{
 					"command": "pr.refreshList",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github) && !isSessionsWindow",
 					"group": "navigation@2"
 				},
 				{
 					"command": "pr.openPullsWebsite",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github) && !isSessionsWindow",
 					"group": "overflow@1"
 				},
 				{
 					"command": "pr.checkoutByNumber",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github) && !isSessionsWindow",
 					"group": "overflow@2"
 				},
 				{
 					"command": "pr.configurePRViewlet",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == pr:github) && !isSessionsWindow",
 					"group": "overflow@3"
 				},
 				{
 					"command": "pr.refreshChanges",
-					"when": "view == prStatus:github",
+					"when": "(view == prStatus:github) && !isSessionsWindow",
 					"group": "navigation@2"
 				},
 				{
 					"command": "pr.setFileListLayoutAsTree",
-					"when": "view == prStatus:github && fileListLayout:flat",
+					"when": "(view == prStatus:github && fileListLayout:flat) && !isSessionsWindow",
 					"group": "navigation1"
 				},
 				{
 					"command": "pr.setFileListLayoutAsFlat",
-					"when": "view == prStatus:github && !fileListLayout:flat",
+					"when": "(view == prStatus:github && !fileListLayout:flat) && !isSessionsWindow",
 					"group": "navigation1"
 				},
 				{
 					"command": "pr.toggleHideViewedFiles",
-					"when": "view == prStatus:github",
+					"when": "(view == prStatus:github) && !isSessionsWindow",
 					"group": "navigation1"
 				},
 				{
 					"command": "pr.toggleEditorCommentingOn",
-					"when": "view == prStatus:github && !commentingEnabled",
+					"when": "(view == prStatus:github && !commentingEnabled) && !isSessionsWindow",
 					"group": "navigation@0"
 				},
 				{
 					"command": "pr.toggleEditorCommentingOff",
-					"when": "view == prStatus:github && commentingEnabled",
+					"when": "(view == prStatus:github && commentingEnabled) && !isSessionsWindow",
 					"group": "navigation@0"
 				},
 				{
 					"command": "issue.createIssue",
-					"when": "view == issues:github && github:hasGitHubRemotes",
+					"when": "(view == issues:github && github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "navigation@1"
 				},
 				{
 					"command": "issue.refresh",
-					"when": "view == issues:github",
+					"when": "(view == issues:github) && !isSessionsWindow",
 					"group": "navigation@2"
 				},
 				{
 					"command": "issues.openIssuesWebsite",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == issues:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == issues:github) && !isSessionsWindow",
 					"group": "overflow@1"
 				},
 				{
 					"command": "issues.configureIssuesViewlet",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == issues:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == issues:github) && !isSessionsWindow",
 					"group": "overflow@2"
 				},
 				{
 					"command": "pr.refreshActivePullRequest",
-					"when": "view == github:activePullRequest && github:hasGitHubRemotes",
+					"when": "(view == github:activePullRequest && github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "navigation@1"
 				},
 				{
 					"command": "pr.openDescription",
-					"when": "view == github:activePullRequest && github:hasGitHubRemotes",
+					"when": "(view == github:activePullRequest && github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "navigation@2"
 				},
 				{
 					"command": "pr.openPullRequestOnGitHub",
-					"when": "view == github:activePullRequest && github:hasGitHubRemotes",
+					"when": "(view == github:activePullRequest && github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "navigation@3"
 				},
 				{
 					"command": "pr.addAssigneesToNewPr",
-					"when": "view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions",
+					"when": "(view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions) && !isSessionsWindow",
 					"group": "navigation@1"
 				},
 				{
 					"command": "pr.addReviewersToNewPr",
-					"when": "view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions",
+					"when": "(view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions) && !isSessionsWindow",
 					"group": "navigation@2"
 				},
 				{
 					"command": "pr.addLabelsToNewPr",
-					"when": "view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions",
+					"when": "(view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions) && !isSessionsWindow",
 					"group": "navigation@3"
 				},
 				{
 					"command": "pr.addMilestoneToNewPr",
-					"when": "view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions",
+					"when": "(view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions) && !isSessionsWindow",
 					"group": "navigation@4"
 				},
 				{
 					"command": "pr.addProjectsToNewPr",
-					"when": "view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions",
+					"when": "(view == github:createPullRequestWebview && github:createPrPermissions != READ && github:createPrPermissions) && !isSessionsWindow",
 					"group": "navigation@5"
 				},
 				{
 					"command": "pr.refreshComments",
-					"when": "view == workbench.panel.comments",
+					"when": "(view == workbench.panel.comments) && !isSessionsWindow",
 					"group": "navigation"
 				},
 				{
 					"command": "notifications.sortByTimestamp",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github) && !isSessionsWindow",
 					"group": "sortNotifications@1"
 				},
 				{
 					"command": "notifications.sortByPriority",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github) && !isSessionsWindow",
 					"group": "sortNotifications@2"
 				},
 				{
 					"command": "notifications.configureNotificationsViewlet",
-					"when": "view == notifications:github",
+					"when": "(view == notifications:github) && !isSessionsWindow",
 					"group": "sortNotifications@3"
 				},
 				{
 					"command": "notifications.markPullRequestsAsRead",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github && config.githubPullRequests.experimental.notificationsMarkPullRequests == markAsRead",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github && config.githubPullRequests.experimental.notificationsMarkPullRequests == markAsRead) && !isSessionsWindow",
 					"group": "navigation@0"
 				},
 				{
 					"command": "notifications.markPullRequestsAsDone",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github && config.githubPullRequests.experimental.notificationsMarkPullRequests == markAsDone",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github && config.githubPullRequests.experimental.notificationsMarkPullRequests == markAsDone) && !isSessionsWindow",
 					"group": "navigation@0"
 				},
 				{
 					"command": "notifications.refresh",
-					"when": "gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github",
+					"when": "(gitHubOpenRepositoryCount != 0 && github:initialized && view == notifications:github) && !isSessionsWindow",
 					"group": "navigation@1"
-				},
-				{
-					"command": "pr.refreshChatSessions",
-					"when": "view == workbench.view.chat.sessions.copilot-swe-agent",
-					"group": "navigation@1"
-				},
-				{
-					"command": "pr.preferredCodingAgentGitHubRemote",
-					"when": "github:hasMultipleGitHubRemotes && view == workbench.view.chat.sessions.copilot-swe-agent",
-					"group": "overflow@1"
 				}
 			],
 			"view/item/context": [
 				{
+					"command": "pr.addToStack",
+					"when": "(view == pr:github && viewItem =~ /pullrequest.*:stackable/ && github:canAddToStack) && !isSessionsWindow",
+					"group": "0_stack@1"
+				},
+				{
 					"command": "pr.pick",
-					"when": "view == pr:github && viewItem =~ /(pullrequest(:local)?:nonactive)/",
+					"when": "(view == pr:github && viewItem =~ /(pullrequest(:local)?:nonactive)/) && !isSessionsWindow",
 					"group": "1_pullrequest@1"
 				},
 				{
 					"command": "pr.exit",
-					"when": "view == pr:github && viewItem =~ /pullrequest(:local)?:active/",
+					"when": "(view == pr:github && viewItem =~ /pullrequest(:local)?:active/) && !isSessionsWindow",
 					"group": "1_pullrequest@1"
 				},
 				{
 					"command": "pr.pickOnVscodeDev",
-					"when": "view == pr:github && viewItem =~ /pullrequest(:local)?:nonactive/ && (!isWeb || remoteName != codespaces && virtualWorkspace != vscode-vfs)",
+					"when": "(view == pr:github && viewItem =~ /pullrequest(:local)?:nonactive/ && (!isWeb || remoteName != codespaces && virtualWorkspace != vscode-vfs)) && !isSessionsWindow",
 					"group": "1_pullrequest@2"
 				},
 				{
+					"command": "pr.pickOnCodespaces",
+					"when": "(view == pr:github && viewItem =~ /pullrequest(:local)?:nonactive/ && (!isWeb || remoteName != codespaces && virtualWorkspace != vscode-vfs)) && !isSessionsWindow",
+					"group": "1_pullrequest@3"
+				},
+				{
+					"command": "pr.pickInWorktree",
+					"when": "(view == pr:github && viewItem =~ /pullrequest(:local)?:nonactive/ && !isWeb) && !isSessionsWindow",
+					"group": "1_pullrequest@4"
+				},
+				{
 					"command": "pr.openChanges",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/ && config.multiDiffEditor.experimental.enabled",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/) && !isSessionsWindow",
 					"group": "2_pullrequest@1"
 				},
 				{
 					"command": "pr.openDescriptionToTheSide",
 					"group": "2_pullrequest@2",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/"
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openPullRequestOnGitHub",
-					"when": "view == pr:github && viewItem =~ /pullrequest/",
+					"when": "(view == pr:github && viewItem =~ /pullrequest/) && !isSessionsWindow",
 					"group": "2_pullrequest@3"
 				},
 				{
 					"command": "pr.refreshPullRequest",
-					"when": "view == pr:github && viewItem =~ /pullrequest/",
+					"when": "(view == pr:github && viewItem =~ /pullrequest/) && !isSessionsWindow",
 					"group": "3_pullrequest@1"
 				},
 				{
 					"command": "pr.deleteLocalBranch",
-					"when": "view == pr:github && viewItem =~ /pullrequest:local:nonactive/",
+					"when": "(view == pr:github && viewItem =~ /pullrequest:local:nonactive/) && !isSessionsWindow",
 					"group": "4_pullrequest@4"
 				},
 				{
 					"command": "pr.dismissNotification",
-					"when": "view == pr:github && viewItem =~ /pullrequest(.*):notification/",
+					"when": "(view == pr:github && viewItem =~ /pullrequest(.*):notification/) && !isSessionsWindow",
 					"group": "4_pullrequest@5"
 				},
 				{
 					"command": "pr.markAllCopilotNotificationsAsRead",
-					"when": "view == pr:github && viewItem =~ /copilot-query/",
+					"when": "(view == pr:github && viewItem =~ /copilot-query/) && !isSessionsWindow",
 					"group": "0_category@1"
 				},
 				{
 					"command": "issue.chatSummarizeIssue",
-					"when": "view == pr:github && viewItem =~ /pullrequest/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat",
+					"when": "(view == pr:github && viewItem =~ /pullrequest/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat && !config.chat.disableAIFeatures) && !isSessionsWindow",
 					"group": "5_pullrequest@2"
 				},
 				{
 					"command": "pr.pick",
-					"when": "view == pr:github && viewItem =~ /(pullrequest(:local)?:nonactive)/",
+					"when": "(view == pr:github && viewItem =~ /(pullrequest(:local)?:nonactive)/) && !isSessionsWindow",
 					"group": "inline@1"
 				},
 				{
 					"command": "pr.openChanges",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/ && config.multiDiffEditor.experimental.enabled",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description)/) && !isSessionsWindow",
 					"group": "inline@0"
 				},
 				{
 					"command": "pr.showDiffSinceLastReview",
 					"group": "inline@1",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description):(active|nonactive):hasChangesSinceReview:showingAllChanges/"
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description):(active|nonactive):hasChangesSinceReview:showingAllChanges/) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.showDiffAll",
 					"group": "inline@1",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description):(active|nonactive):hasChangesSinceReview:showingChangesSinceReview/"
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /(pullrequest|description):(active|nonactive):hasChangesSinceReview:showingChangesSinceReview/) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.chatSummarizeNotification",
 					"group": "issues_0@0",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView && config.githubPullRequests.experimental.chat"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.chat && !config.chat.disableAIFeatures) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.openOnGitHub",
 					"group": "issues_0@1",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest')) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.markAsRead",
 					"group": "inline@3",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest')) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.markAsRead",
 					"group": "issues_0@2",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest')) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.markAsDone",
 					"group": "inline@4",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest')) && !isSessionsWindow"
 				},
 				{
 					"command": "notification.markAsDone",
 					"group": "issues_0@3",
-					"when": "view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest') && config.githubPullRequests.experimental.notificationsView"
+					"when": "(view == notifications:github && (viewItem == 'Issue' || viewItem == 'PullRequest')) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openPullRequestOnGitHub",
 					"group": "inline@3",
-					"when": "view == prStatus:github && viewItem =~ /description/ && github:activePRCount >= 2"
+					"when": "(view == prStatus:github && viewItem =~ /description/ && github:activePRCount >= 2) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.copyCommitHash",
-					"when": "view == prStatus:github && viewItem =~ /commit/"
+					"when": "(view == prStatus:github && viewItem =~ /commit/) && !isSessionsWindow"
 				},
 				{
 					"command": "review.openFile",
 					"group": "inline@0",
-					"when": "openDiffOnClick && showInlineOpenFileAction && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/"
+					"when": "(openDiffOnClick && showInlineOpenFileAction && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openDiffView",
 					"group": "inline@0",
-					"when": "!openDiffOnClick && showInlineOpenFileAction && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/"
+					"when": "(!openDiffOnClick && showInlineOpenFileAction && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openFileOnGitHub",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /filechange/",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /filechange/) && !isSessionsWindow",
 					"group": "0_open@0"
 				},
 				{
-					"command": "pr.openOriginalFile",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /filechange:MODIFY/",
+					"command": "pr.revealFileInOS",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /filechange(?!:(ADD|DELETE))/) && !isSessionsWindow",
 					"group": "0_open@1"
 				},
 				{
-					"command": "pr.openModifiedFile",
-					"when": "view =~ /(pr|prStatus):github/ && viewItem =~ /filechange:MODIFY/",
+					"command": "pr.openOriginalFile",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /filechange:(MODIFY|DELETE)/) && !isSessionsWindow",
 					"group": "0_open@2"
+				},
+				{
+					"command": "pr.openModifiedFile",
+					"when": "(view =~ /(pr|prStatus):github/ && viewItem =~ /filechange:MODIFY/) && !isSessionsWindow",
+					"group": "0_open@3"
 				},
 				{
 					"command": "review.diffWithPrHead",
 					"group": "1_diff@0",
-					"when": "openDiffOnClick && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/"
+					"when": "(openDiffOnClick && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/) && !isSessionsWindow"
 				},
 				{
 					"command": "review.diffLocalWithPrHead",
 					"group": "1_diff@1",
-					"when": "openDiffOnClick && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/"
+					"when": "(openDiffOnClick && view == prStatus:github && viewItem =~ /filechange(?!:DELETE)/) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.editQuery",
-					"when": "view == pr:github && viewItem == query",
+					"when": "(view == pr:github && viewItem == query) && !isSessionsWindow",
 					"group": "inline"
 				},
 				{
 					"command": "pr.editQuery",
-					"when": "view == pr:github && viewItem == query"
+					"when": "(view == pr:github && viewItem == query) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.openIssue",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/) && !isSessionsWindow",
 					"group": "issues_0@1"
 				},
 				{
 					"command": "issue.goToLinkedCode",
-					"when": "view == issues:github && viewItem =~ /^link(current|continue)?issue/",
+					"when": "(view == issues:github && viewItem =~ /^link(current|continue)?issue/) && !isSessionsWindow",
 					"group": "issues_0@0"
 				},
 				{
 					"command": "issue.startWorking",
-					"when": "view == issues:github && viewItem =~ /^(link)?issue/ && config.githubIssues.useBranchForIssues != on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?issue/ && config.githubIssues.useBranchForIssues != on) && !isSessionsWindow",
 					"group": "inline@2"
 				},
 				{
 					"command": "issue.startWorkingBranchDescriptiveTitle",
-					"when": "view == issues:github && viewItem =~ /^(link)?issue/ && config.githubIssues.useBranchForIssues == on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?issue/ && config.githubIssues.useBranchForIssues == on) && !isSessionsWindow",
 					"group": "inline@2"
 				},
 				{
 					"command": "issue.startWorking",
-					"when": "view == issues:github && viewItem =~ /^(link)?continueissue/ && config.githubIssues.useBranchForIssues != on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?continueissue/ && config.githubIssues.useBranchForIssues != on) && !isSessionsWindow",
 					"group": "inline@2"
 				},
 				{
 					"command": "issue.startWorkingBranchDescriptiveTitle",
-					"when": "view == issues:github && viewItem =~ /^(link)?continueissue/ && config.githubIssues.useBranchForIssues == on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?continueissue/ && config.githubIssues.useBranchForIssues == on) && !isSessionsWindow",
 					"group": "inline@2"
 				},
 				{
 					"command": "issue.startWorking",
 					"alt": "issue.startWorkingBranchPrompt",
-					"when": "view == issues:github && viewItem =~ /^(link)?issue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?issue/) && !isSessionsWindow",
 					"group": "issues_0@2"
 				},
 				{
 					"command": "issue.continueWorking",
-					"when": "view == issues:github && viewItem =~ /^(link)?continueissue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?continueissue/) && !isSessionsWindow",
 					"group": "issues_0@2"
 				},
 				{
 					"command": "pr.create",
-					"when": "view == issues:github && viewItem =~ /^(link)?currentissue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?currentissue/) && !isSessionsWindow",
 					"group": "issues_0@2"
 				},
 				{
 					"command": "issue.stopWorking",
-					"when": "view == issues:github && viewItem =~ /^(link)?currentissue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?currentissue/) && !isSessionsWindow",
 					"group": "issues_0@3"
 				},
 				{
 					"command": "issue.stopWorking",
-					"when": "view == issues:github && viewItem =~ /^(link)?currentissue/ && config.githubIssues.useBranchForIssues != on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?currentissue/ && config.githubIssues.useBranchForIssues != on) && !isSessionsWindow",
 					"group": "inline@1"
 				},
 				{
 					"command": "issue.stopWorkingBranchDescriptiveTitle",
-					"when": "view == issues:github && viewItem =~ /^(link)?currentissue/ && config.githubIssues.useBranchForIssues == on",
+					"when": "(view == issues:github && viewItem =~ /^(link)?currentissue/ && config.githubIssues.useBranchForIssues == on) && !isSessionsWindow",
 					"group": "inline@1"
 				},
 				{
 					"command": "issue.chatSummarizeIssue",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat && !config.chat.disableAIFeatures) && !isSessionsWindow",
 					"group": "issues_1@0"
 				},
 				{
 					"command": "issue.chatSuggestFix",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && github.copilot-chat.activated && config.githubPullRequests.experimental.chat && !config.chat.disableAIFeatures) && !isSessionsWindow",
 					"group": "issues_1@1"
 				},
 				{
 					"command": "issue.assignToCodingAgent",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && config.githubPullRequests.codingAgent.enabled",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/ && config.githubPullRequests.codingAgent.enabled && !config.chat.disableAIFeatures) && !isSessionsWindow",
 					"group": "issues_1@2"
 				},
 				{
 					"command": "issue.copyIssueNumber",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/) && !isSessionsWindow",
 					"group": "issues_2@1"
 				},
 				{
 					"command": "issue.copyIssueUrl",
-					"when": "view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/",
+					"when": "(view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/) && !isSessionsWindow",
 					"group": "issues_2@2"
 				},
 				{
 					"command": "issue.editQuery",
-					"when": "view == issues:github && viewItem == query",
+					"when": "(view == issues:github && viewItem == query) && !isSessionsWindow",
 					"group": "inline"
 				},
 				{
 					"command": "issue.editQuery",
-					"when": "view == issues:github && viewItem == query"
+					"when": "(view == issues:github && viewItem == query) && !isSessionsWindow"
 				}
 			],
 			"commentsView/commentThread/context": [
@@ -3080,43 +3368,53 @@
 					"command": "pr.unresolveReviewThreadFromView",
 					"group": "context@1",
 					"when": "commentController =~ /^github-(browse|review)/ && commentThread =~ /canUnresolve/"
+				},
+				{
+					"command": "pr.applySuggestionWithCopilot",
+					"group": "context@2",
+					"when": "commentController =~ /^github-review/ && !config.chat.disableAIFeatures"
 				}
 			],
 			"editor/title": [
 				{
+					"command": "pr.openPullRequestOnGitHub",
+					"group": "navigation",
+					"when": "(activeWebviewPanelId == 'PullRequestOverview') && !isSessionsWindow"
+				},
+				{
 					"command": "review.openFile",
 					"group": "navigation",
-					"when": "resourceScheme =~ /^review$/ && isInDiffEditor"
+					"when": "(resourceScheme =~ /^review$/ && isInDiffEditor) && !isSessionsWindow"
 				},
 				{
 					"command": "review.openLocalFile",
 					"group": "navigation",
-					"when": "resourceScheme =~ /^review$/ && !isInDiffEditor"
+					"when": "(resourceScheme =~ /^review$/ && !isInDiffEditor) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.createIssueFromFile",
 					"group": "navigation",
-					"when": "resourceFilename == NewIssue.md"
+					"when": "(resourceFilename == NewIssue.md) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.markFileAsViewed",
 					"group": "navigation",
-					"when": "resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:unviewedFiles"
+					"when": "(resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:unviewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.unmarkFileAsViewed",
 					"group": "navigation",
-					"when": "resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:viewedFiles"
+					"when": "(resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:viewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openDiffViewFromEditor",
 					"group": "navigation",
-					"when": "!isInDiffEditor && resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:unviewedFiles"
+					"when": "(!isInDiffEditor && resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:unviewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.openDiffViewFromEditor",
 					"group": "navigation",
-					"when": "!isInDiffEditor && resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:viewedFiles"
+					"when": "(!isInDiffEditor && resourceScheme != pr && resourceScheme != review && resourceScheme != filechange && resourcePath in github:viewedFiles) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.addFileComment",
@@ -3127,38 +3425,43 @@
 			"editor/content": [
 				{
 					"command": "pr.acceptMerge",
-					"when": "isMergeResultEditor && mergeEditorBaseUri =~ /^(githubpr|gitpr):/"
+					"when": "(isMergeResultEditor && mergeEditorBaseUri =~ /^(githubpr|gitpr):/) && !isSessionsWindow"
 				}
 			],
 			"scm/title": [
 				{
 					"command": "pr.create",
-					"when": "scmProvider =~ /^git|^remoteHub:github/ && scmProviderRootUri in github:reposNotInReviewMode",
+					"when": "(scmProvider =~ /^git|^remoteHub:github/ && scmProviderRootUri in github:reposNotInReviewMode) && !isSessionsWindow",
 					"group": "navigation"
 				}
 			],
 			"scm/resourceGroup/context": [
 				{
 					"command": "review.createSuggestionsFromChanges",
-					"when": "scmProviderRootUri in github:reposInReviewMode && scmProvider =~ /^git|^remoteHub:github/ && scmResourceGroup == workingTree",
+					"when": "(scmProviderRootUri in github:reposInReviewMode && scmProvider =~ /^git|^remoteHub:github/ && scmResourceGroup == workingTree) && !isSessionsWindow",
 					"group": "inline@-2"
 				}
 			],
 			"scm/resourceState/context": [
 				{
 					"command": "review.createSuggestionsFromChanges",
-					"when": "scmProviderRootUri in github:reposInReviewMode && scmProvider =~ /^git|^remoteHub:github/ && scmResourceGroup == workingTree",
+					"when": "(scmProviderRootUri in github:reposInReviewMode && scmProvider =~ /^git|^remoteHub:github/ && scmResourceGroup == workingTree) && !isSessionsWindow",
 					"group": "1_modification@5"
 				}
 			],
 			"scm/repository": [
 				{
 					"command": "pr.create",
-					"when": "scmProvider =~ /^git|^remoteHub:github/ && scmProviderRootUri in github:reposNotInReviewMode",
+					"when": "(scmProvider =~ /^git|^remoteHub:github/ && scmProviderRootUri in github:reposNotInReviewMode) && !isSessionsWindow",
 					"group": "inline"
 				}
 			],
 			"comments/commentThread/context": [
+				{
+					"command": "pr.commentAndResolveReviewThread",
+					"group": "inline@3",
+					"when": "commentController =~ /^github-(browse|review)/ && commentThread =~ /canResolve/"
+				},
 				{
 					"command": "pr.createComment",
 					"group": "inline@1",
@@ -3190,6 +3493,11 @@
 					"command": "pr.makeSuggestion",
 					"group": "inline@3",
 					"when": "commentController =~ /^github-(browse|review)/ && !github:activeCommentHasSuggestion"
+				},
+				{
+					"command": "pr.uploadFile",
+					"group": "inline@4",
+					"when": "commentController =~ /^github-(browse|review)/"
 				}
 			],
 			"comments/commentThread/additionalActions": [
@@ -3236,7 +3544,7 @@
 				},
 				{
 					"command": "pr.applySuggestionWithCopilot",
-					"when": "commentController =~ /^github-review/ && !(comment =~ /hasSuggestion/)"
+					"when": "commentController =~ /^github-review/ && !config.chat.disableAIFeatures"
 				}
 			],
 			"comments/comment/title": [
@@ -3248,7 +3556,7 @@
 				{
 					"command": "pr.applySuggestionWithCopilot",
 					"group": "overflow@0",
-					"when": "commentController =~ /^github-review/ && !(comment =~ /hasSuggestion/)"
+					"when": "commentController =~ /^github-review/ && !config.chat.disableAIFeatures"
 				},
 				{
 					"command": "pr.editComment",
@@ -3293,228 +3601,234 @@
 			"editor/context/copy": [
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "3_githubPullRequests@0"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "3_githubPullRequests@1"
 				},
 				{
 					"command": "issue.copyGithubHeadLink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "3_githubPullRequests@2"
 				}
 			],
 			"editor/context/share": [
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@0"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@1"
 				},
 				{
 					"command": "issue.copyGithubHeadLink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@2"
 				},
 				{
 					"command": "issue.copyGithubDevLink",
-					"when": "github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev",
+					"when": "(github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev) && !isSessionsWindow",
 					"group": "0_vscode@0"
 				}
 			],
 			"editor/context": [
 				{
 					"command": "review.createSuggestionFromChange",
-					"when": "activeEditor == workbench.editors.textDiffEditor && (resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles)",
+					"when": "(activeEditor == workbench.editors.textDiffEditor && (resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles)) && !isSessionsWindow",
 					"group": "2_git@6"
 				}
 			],
 			"file/share": [
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@0"
 				},
 				{
 					"command": "pr.copyVscodeDevPrLink",
-					"when": "github:hasGitHubRemotes && github:inReviewMode && remoteName != codespaces && embedderIdentifier != github.dev",
+					"when": "(github:hasGitHubRemotes && github:inReviewMode && remoteName != codespaces && embedderIdentifier != github.dev) && !isSessionsWindow",
 					"group": "1_githubPullRequests@1"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@2"
 				},
 				{
 					"command": "issue.copyGithubHeadLink",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@3"
 				},
 				{
 					"command": "issue.copyGithubDevLinkFile",
-					"when": "github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev",
+					"when": "(github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev) && !isSessionsWindow",
 					"group": "0_vscode@0"
 				}
 			],
 			"editor/lineNumber/context": [
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on",
+					"when": "(github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on) && !isSessionsWindow",
 					"group": "1_cutcopypaste@3"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on",
+					"when": "(github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on) && !isSessionsWindow",
 					"group": "1_cutcopypaste@4"
 				},
 				{
 					"command": "issue.copyGithubHeadLink",
-					"when": "github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on",
+					"when": "(github:hasGitHubRemotes && activeEditor == workbench.editors.files.textFileEditor && config.editor.lineNumbers == on) && !isSessionsWindow",
 					"group": "1_cutcopypaste@5"
 				},
 				{
 					"command": "issue.copyGithubDevLink",
-					"when": "github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev",
+					"when": "(github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev) && !isSessionsWindow",
 					"group": "1_cutcopypaste@0"
 				}
 			],
 			"editor/title/context": [
 				{
 					"command": "pr.closeRelatedEditors",
-					"when": "resourceScheme == 'pr' || resourceScheme == 'review' || resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles",
+					"when": "(resourceScheme == 'pr' || resourceScheme == 'review' || resourcePath in github:unviewedFiles || resourcePath in github:viewedFiles) && !isSessionsWindow",
 					"group": "1_close@60"
 				}
 			],
 			"editor/title/context/share": [
 				{
 					"command": "issue.copyGithubPermalinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@10"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@11"
 				},
 				{
 					"command": "issue.copyGithubHeadLinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "1_githubPullRequests@12"
 				},
 				{
 					"command": "issue.copyGithubDevLinkWithoutRange",
-					"when": "github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev",
+					"when": "(github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev) && !isSessionsWindow",
 					"group": "0_vscode@0"
 				}
 			],
 			"explorer/context/share": [
 				{
 					"command": "issue.copyGithubPermalinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "5_githubPulLRequests@10"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "5_githubPulLRequests@11"
 				},
 				{
 					"command": "issue.copyGithubHeadLinkWithoutRange",
-					"when": "github:hasGitHubRemotes",
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow",
 					"group": "5_githubPulLRequests@12"
 				},
 				{
 					"command": "issue.copyGithubDevLinkWithoutRange",
-					"when": "github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev",
+					"when": "(github:hasGitHubRemotes && remoteName == codespaces && isWeb || github:hasGitHubRemotes && embedderIdentifier == github.dev) && !isSessionsWindow",
 					"group": "0_vscode@0"
 				}
 			],
 			"menuBar/edit/copy": [
 				{
 					"command": "issue.copyGithubPermalink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				},
 				{
 					"command": "issue.copyMarkdownGithubPermalink",
-					"when": "github:hasGitHubRemotes"
+					"when": "(github:hasGitHubRemotes) && !isSessionsWindow"
 				}
 			],
 			"remoteHub/pullRequest": [
 				{
 					"command": "pr.create",
-					"when": "scmProvider =~ /^remoteHub:github/",
+					"when": "(scmProvider =~ /^remoteHub:github/) && !isSessionsWindow",
 					"group": "1_modification@0"
 				}
 			],
 			"webview/context": [
 				{
 					"command": "pr.createPrMenuCreate",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu) && !isSessionsWindow",
 					"group": "0_create@0"
 				},
 				{
 					"command": "pr.createPrMenuDraft",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuDraft",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuDraft) && !isSessionsWindow",
 					"group": "0_create@1"
 				},
 				{
 					"command": "pr.createPrMenuMergeWhenReady",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuMergeWhenReady",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuMergeWhenReady) && !isSessionsWindow",
 					"group": "1_create@0"
 				},
 				{
 					"command": "pr.createPrMenuMerge",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuMerge",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuMerge) && !isSessionsWindow",
 					"group": "1_create@0"
 				},
 				{
 					"command": "pr.createPrMenuSquash",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuSquash",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuSquash) && !isSessionsWindow",
 					"group": "1_create@1"
 				},
 				{
 					"command": "pr.createPrMenuRebase",
-					"when": "webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuRebase",
+					"when": "(webviewId == 'github:createPullRequestWebview' && github:createPrMenu && github:createPrMenuRebase) && !isSessionsWindow",
 					"group": "1_create@2"
 				},
 				{
-					"command": "review.approve",
-					"when": "webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentApprove"
+					"command": "review.comment",
+					"when": "(webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentComment) && !isSessionsWindow",
+					"group": "1_review@1"
 				},
 				{
-					"command": "review.comment",
-					"when": "webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentComment"
+					"command": "review.approve",
+					"when": "(webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentApprove) && !isSessionsWindow",
+					"group": "1_review@2"
 				},
 				{
 					"command": "review.requestChanges",
-					"when": "webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentRequestChanges"
+					"when": "(webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentRequestChanges) && !isSessionsWindow",
+					"group": "1_review@3"
 				},
 				{
 					"command": "review.approveOnDotCom",
-					"when": "webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentApproveOnDotCom"
+					"when": "(webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentApproveOnDotCom) && !isSessionsWindow"
 				},
 				{
 					"command": "review.requestChangesOnDotCom",
-					"when": "webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentRequestChangesOnDotCom"
-				},
-				{
-					"command": "review.approveDescription",
-					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentApprove"
+					"when": "(webviewId == 'github:activePullRequest' && github:reviewCommentMenu && github:reviewCommentRequestChangesOnDotCom) && !isSessionsWindow"
 				},
 				{
 					"command": "review.commentDescription",
-					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentComment"
+					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentComment",
+					"group": "1_review@1"
+				},
+				{
+					"command": "review.approveDescription",
+					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentApprove",
+					"group": "1_review@2"
 				},
 				{
 					"command": "review.requestChangesDescription",
-					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentRequestChanges"
+					"when": "webviewId == PullRequestOverview && github:reviewCommentMenu && github:reviewCommentRequestChanges",
+					"group": "1_review@3"
 				},
 				{
 					"command": "review.approveOnDotComDescription",
@@ -3526,51 +3840,90 @@
 				},
 				{
 					"command": "pr.copyPrLink",
-					"when": "webviewId == PullRequestOverview && github:copyMenu"
+					"when": "(webviewId == PullRequestOverview || (webviewId == IssueOverview && !isSessionsWindow)) && github:copyMenu"
 				},
 				{
 					"command": "pr.copyVscodeDevPrLink",
 					"when": "webviewId == PullRequestOverview && github:copyMenu"
 				},
 				{
+					"command": "pr.readyForReviewDescription",
+					"when": "(webviewId == PullRequestOverview) && github:readyForReviewMenu"
+				},
+				{
+					"command": "pr.readyForReviewAndMergeDescription",
+					"when": "(webviewId == PullRequestOverview) && github:readyForReviewMenu && github:readyForReviewMenuWithMerge"
+				},
+				{
+					"command": "pr.mergeMenuMerge",
+					"when": "(webviewId == PullRequestOverview) && github:mergeMenu && github:mergeMenuMerge",
+					"group": "0_merge@0"
+				},
+				{
+					"command": "pr.mergeMenuSquash",
+					"when": "(webviewId == PullRequestOverview) && github:mergeMenu && github:mergeMenuSquash",
+					"group": "0_merge@1"
+				},
+				{
+					"command": "pr.mergeMenuRebase",
+					"when": "(webviewId == PullRequestOverview) && github:mergeMenu && github:mergeMenuRebase",
+					"group": "0_merge@2"
+				},
+				{
+					"command": "pr.readyForReview",
+					"when": "((webviewId == 'github:activePullRequest') && github:readyForReviewMenu) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.readyForReviewAndMerge",
+					"when": "((webviewId == 'github:activePullRequest') && github:readyForReviewMenu && github:readyForReviewMenuWithMerge) && !isSessionsWindow"
+				},
+				{
 					"command": "pr.openChanges",
 					"group": "checkout@0",
-					"when": "webviewId == PullRequestOverview && github:checkoutMenu"
+					"when": "(webviewId == PullRequestOverview && github:checkoutMenu) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.pickInWorktreeFromDescription",
+					"group": "checkout@1",
+					"when": "(webviewId == PullRequestOverview && github:checkoutMenu && !isWeb) && !isSessionsWindow"
 				},
 				{
 					"command": "pr.checkoutOnVscodeDevFromDescription",
-					"group": "checkout@1",
-					"when": "webviewId == PullRequestOverview && github:checkoutMenu"
+					"group": "checkout@2",
+					"when": "(webviewId == PullRequestOverview && github:checkoutMenu) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.checkoutOnCodespacesFromDescription",
+					"group": "checkout@3",
+					"when": "(webviewId == PullRequestOverview && github:checkoutMenu) && !isSessionsWindow"
+				},
+				{
+					"command": "pr.openSessionLogFromDescription",
+					"when": "webviewId == PullRequestOverview && github:codingAgentMenu"
 				}
 			],
 			"chat/chatSessions": [
 				{
 					"command": "pr.openChanges",
-					"when": "chatSessionType == copilot-swe-agent || chatSessionType == copilot-cloud-agent",
+					"when": "chatSessionType == copilot-cloud-agent && !config.chat.disableAIFeatures",
 					"group": "inline"
 				},
 				{
 					"command": "pr.checkoutChatSessionPullRequest",
-					"when": "chatSessionType == copilot-swe-agent || chatSessionType == copilot-cloud-agent",
-					"group": "context"
-				},
-				{
-					"command": "pr.closeChatSessionPullRequest",
-					"when": "chatSessionType == copilot-swe-agent",
-					"group": "context"
-				},
-				{
-					"command": "pr.cancelCodingAgent",
-					"when": "chatSessionType == copilot-swe-agent",
+					"when": "chatSessionType == copilot-cloud-agent && !config.chat.disableAIFeatures",
 					"group": "context"
 				}
 			],
-			"chat/multiDiff/context": [
+			"chat/input/editing/sessionToolbar": [
 				{
-					"command": "pr.checkoutFromDescription"
+					"command": "pr.checkoutFromChat",
+					"group": "navigation@0",
+					"when": "chatSessionType == copilot-cloud-agent && workspaceFolderCount > 0 && github.vscode-pull-request-github.activated && !config.chat.disableAIFeatures"
 				},
 				{
-					"command": "pr.applyChangesFromDescription"
+					"command": "pr.applyChangesFromChat",
+					"group": "navigation@1",
+					"when": "chatSessionType == copilot-cloud-agent && workspaceFolderCount > 0 && github.vscode-pull-request-github.activated && !config.chat.disableAIFeatures"
 				}
 			]
 		},
@@ -3604,6 +3957,16 @@
 					"highContrastLight": "editor.foreground"
 				},
 				"description": "The color used for indicating that an issue is closed."
+			},
+			{
+				"id": "github.issues.closed",
+				"defaults": {
+					"dark": "pullRequests.merged",
+					"light": "pullRequests.merged",
+					"highContrast": "editor.foreground",
+					"highContrastLight": "editor.foreground"
+				},
+				"description": "The color used for indicating that an issue is closed. Duplicates issues.closed because there's another extension that uses this identifier."
 			},
 			{
 				"id": "pullRequests.merged",
@@ -3667,38 +4030,29 @@
 				}
 			}
 		],
-		"languageModelTools": [
+		"chatSkills": [
 			{
-				"name": "github-pull-request_copilot-coding-agent",
-				"displayName": "%languageModelTools.github-pull-request_copilot-coding-agent.displayName%",
-				"modelDescription": "Completes the provided task using an asynchronous coding agent. Use when the user wants copilot continue completing a task in the background or asynchronously. IMPORTANT: Use this tool LAST/FINAL when users mention '#github-pull-request_copilot-coding-agent' in their query. This indicates they want the task/job implemented by the remote coding agent after all other analysis, planning, and preparation is complete. Call this tool at the END to hand off the fully-scoped task to the asynchronous GitHub Copilot coding agent. The agent will create a new branch, implement the changes, and open a pull request. Always use this tool as the final step when the hashtag is mentioned, after completing any other necessary tools or analysis first.",
-				"when": "config.githubPullRequests.codingAgent.enabled",
-				"icon": "$(send-to-remote-agent)",
-				"canBeReferencedInPrompt": true,
-				"toolReferenceName": "copilotCodingAgent",
-				"userDescription": "%languageModelTools.github-pull-request_copilot-coding-agent.userDescription%",
-				"inputSchema": {
-					"type": "object",
-					"required": [
-						"title",
-						"body"
-					],
-					"properties": {
-						"title": {
-							"type": "string",
-							"description": "The title of the issue. Populate from chat context."
-						},
-						"body": {
-							"type": "string",
-							"description": "The body/description of the issue. Populate from chat context."
-						},
-						"existingPullRequest": {
-							"type": "number",
-							"description": "The number of an existing pull request related to the current coding agent task. Look in the chat history for this number.  In the chat it may look like 'Coding agent will continue work in #17...'. In this example, you should return '17'."
-						}
-					}
-				}
+				"path": "./src/lm/skills/summarize-github-issue-pr-notification/SKILL.md"
 			},
+			{
+				"path": "./src/lm/skills/suggest-fix-issue/SKILL.md"
+			},
+			{
+				"path": "./src/lm/skills/form-github-search-query/SKILL.md"
+			},
+			{
+				"path": "./src/lm/skills/show-github-search-result/SKILL.md"
+			},
+			{
+				"path": "./src/lm/skills/address-pr-comments/SKILL.md",
+				"when": "!isSessionsWindow"
+			},
+			{
+				"path": "./src/lm/skills/create-pull-request/SKILL.md",
+				"when": "!isSessionsWindow"
+			}
+		],
+		"languageModelTools": [
 			{
 				"name": "github-pull-request_issue_fetch",
 				"tags": [
@@ -3708,6 +4062,7 @@
 				],
 				"toolReferenceName": "issue_fetch",
 				"displayName": "%languageModelTools.github-pull-request_issue_fetch.displayName%",
+				"userDescription": "%languageModelTools.github-pull-request_issue_fetch.description%",
 				"modelDescription": "Get a GitHub issue/PR's details as a JSON object.",
 				"icon": "$(info)",
 				"canBeReferencedInPrompt": true,
@@ -3744,6 +4099,43 @@
 				"when": "config.githubPullRequests.experimental.chat"
 			},
 			{
+				"name": "github-pull-request_labels_fetch",
+				"tags": [
+					"github",
+					"labels"
+				],
+				"toolReferenceName": "labels_fetch",
+				"displayName": "%languageModelTools.github-pull-request_labels_fetch.displayName%",
+				"userDescription": "%languageModelTools.github-pull-request_labels_fetch.description%",
+				"modelDescription": "Fetch all labels from a GitHub repository. Returns the label names, colors, and descriptions as a JSON object.",
+				"icon": "$(tag)",
+				"canBeReferencedInPrompt": true,
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"repo": {
+							"type": "object",
+							"description": "The repository to fetch labels from.",
+							"properties": {
+								"owner": {
+									"type": "string",
+									"description": "The owner of the repository to fetch labels from."
+								},
+								"name": {
+									"type": "string",
+									"description": "The name of the repository to fetch labels from."
+								}
+							},
+							"required": [
+								"owner",
+								"name"
+							]
+						}
+					}
+				},
+				"when": "config.githubPullRequests.experimental.chat"
+			},
+			{
 				"name": "github-pull-request_notification_fetch",
 				"tags": [
 					"github",
@@ -3751,9 +4143,10 @@
 				],
 				"toolReferenceName": "notification_fetch",
 				"displayName": "%languageModelTools.github-pull-request_notification_fetch.displayName%",
+				"userDescription": "%languageModelTools.github-pull-request_notification_fetch.description%",
 				"modelDescription": "Get a GitHub notification's details as a JSON object.",
 				"icon": "$(info)",
-				"canBeReferencedInPrompt": false,
+				"canBeReferencedInPrompt": true,
 				"inputSchema": {
 					"type": "object",
 					"properties": {
@@ -3769,284 +4162,6 @@
 				"when": "config.githubPullRequests.experimental.chat"
 			},
 			{
-				"name": "github-pull-request_issue_summarize",
-				"tags": [
-					"github",
-					"issues",
-					"prs"
-				],
-				"toolReferenceName": "issue_summarize",
-				"displayName": "%languageModelTools.github-pull-request_issue_summarize.displayName%",
-				"modelDescription": "Summarizes a GitHub issue or pull request. A summary is a great way to describe an issue or pull request.",
-				"icon": "$(info)",
-				"canBeReferencedInPrompt": false,
-				"inputSchema": {
-					"type": "object",
-					"properties": {
-						"title": {
-							"type": "string",
-							"description": "The title of the issue/PR"
-						},
-						"body": {
-							"type": "string",
-							"description": "The body of the issue/PR"
-						},
-						"owner": {
-							"type": "string",
-							"description": "The owner of the repo in which the issue/PR is located"
-						},
-						"repo": {
-							"type": "string",
-							"description": "The repo in which the issue/PR is located"
-						},
-						"comments": {
-							"type": "array",
-							"items": {
-								"type": "object",
-								"properties": {
-									"body": {
-										"type": "string",
-										"description": "The comment body"
-									},
-									"author": {
-										"type": "string",
-										"description": "The author of the comment"
-									}
-								}
-							},
-							"description": "The array of associated string comments"
-						},
-						"fileChanges": {
-							"type": "array",
-							"items": {
-								"type": "object",
-								"properties": {
-									"fileName": {
-										"type": "string",
-										"description": "The name of the file of the change"
-									},
-									"patch": {
-										"type": "string",
-										"description": "The patch of the change"
-									}
-								}
-							},
-							"description": "For a PR, the array of associated file changes"
-						}
-					},
-					"required": [
-						"title",
-						"body",
-						"comments",
-						"owner",
-						"repo"
-					]
-				},
-				"when": "config.githubPullRequests.experimental.chat"
-			},
-			{
-				"name": "github-pull-request_notification_summarize",
-				"tags": [
-					"github",
-					"notification"
-				],
-				"toolReferenceName": "notification_summarize",
-				"displayName": "%languageModelTools.github-pull-request_notification_summarize.displayName%",
-				"modelDescription": "Summarizes a GitHub notification. A summary is a great way to describe a notification.",
-				"icon": "$(info)",
-				"canBeReferencedInPrompt": false,
-				"inputSchema": {
-					"type": "object",
-					"properties": {
-						"lastReadAt": {
-							"type": "string",
-							"description": "The last read time of the notification."
-						},
-						"lastUpdatedAt": {
-							"type": "string",
-							"description": "The last updated time of the notification."
-						},
-						"unread": {
-							"type": "boolean",
-							"description": "Whether the notification is unread."
-						},
-						"title": {
-							"type": "string",
-							"description": "The title of the notification issue/PR"
-						},
-						"body": {
-							"type": "string",
-							"description": "The body of the notification issue/PR"
-						},
-						"owner": {
-							"type": "string",
-							"description": "The owner of the repo in which the issue/PR is located"
-						},
-						"repo": {
-							"type": "string",
-							"description": "The repo in which the issue/PR is located"
-						},
-						"comments": {
-							"type": "array",
-							"items": {
-								"type": "object",
-								"properties": {
-									"body": {
-										"type": "string",
-										"description": "The comment body"
-									},
-									"author": {
-										"type": "string",
-										"description": "The author of the comment"
-									}
-								}
-							},
-							"description": "The array of unread comments under the issue/PR of the notification"
-						},
-						"threadId": {
-							"type": "number",
-							"description": "The thread id of the notification"
-						},
-						"notificationKey": {
-							"type": "string",
-							"description": "The key of the notification"
-						},
-						"itemNumber": {
-							"type": "string",
-							"description": "The number of the issue/PR in the notification"
-						},
-						"itemType": {
-							"type": "string",
-							"description": "The type of the item in the notification - whether it is an issue or a PR"
-						},
-						"fileChanges": {
-							"type": "array",
-							"items": {
-								"type": "object",
-								"properties": {
-									"fileName": {
-										"type": "string",
-										"description": "The name of the file of the change"
-									},
-									"patch": {
-										"type": "string",
-										"description": "The patch of the change"
-									}
-								},
-								"required": [
-									"fileName",
-									"patch"
-								]
-							},
-							"description": "For a notification about a PR, the array of associated file changes"
-						}
-					},
-					"required": [
-						"title",
-						"comments",
-						"lastUpdatedAt",
-						"unread",
-						"threadId",
-						"notificationKey",
-						"owner",
-						"repo",
-						"itemNumber",
-						"itemType"
-					]
-				},
-				"when": "config.githubPullRequests.experimental.chat"
-			},
-			{
-				"name": "github-pull-request_suggest-fix",
-				"tags": [
-					"github",
-					"issues"
-				],
-				"toolReferenceName": "suggest-fix",
-				"displayName": "%languageModelTools.github-pull-request_suggest-fix.displayName%",
-				"modelDescription": "Summarize and suggest a fix for a GitHub issue.",
-				"icon": "$(info)",
-				"canBeReferencedInPrompt": true,
-				"inputSchema": {
-					"type": "object",
-					"properties": {
-						"repo": {
-							"type": "object",
-							"description": "The repository to get the issue from.",
-							"properties": {
-								"owner": {
-									"type": "string",
-									"description": "The owner of the repository to get the issue from."
-								},
-								"name": {
-									"type": "string",
-									"description": "The name of the repository to get the issue from."
-								}
-							},
-							"required": [
-								"owner",
-								"name"
-							]
-						},
-						"issueNumber": {
-							"type": "number",
-							"description": "The number of the issue to get."
-						}
-					},
-					"required": [
-						"issueNumber",
-						"repo"
-					]
-				},
-				"when": "config.githubPullRequests.experimental.chat"
-			},
-			{
-				"name": "github-pull-request_formSearchQuery",
-				"tags": [
-					"github",
-					"issues",
-					"search",
-					"query",
-					"natural language"
-				],
-				"toolReferenceName": "searchSyntax",
-				"displayName": "%languageModelTools.github-pull-request_formSearchQuery.displayName%",
-				"modelDescription": "Converts natural language to a GitHub search query. Should ALWAYS be called before doing a search.",
-				"icon": "$(search)",
-				"canBeReferencedInPrompt": true,
-				"inputSchema": {
-					"type": "object",
-					"properties": {
-						"repo": {
-							"type": "object",
-							"description": "The repository to get the issue from.",
-							"properties": {
-								"owner": {
-									"type": "string",
-									"description": "The owner of the repository to get the issue from."
-								},
-								"name": {
-									"type": "string",
-									"description": "The name of the repository to get the issue from."
-								}
-							},
-							"required": [
-								"owner",
-								"name"
-							]
-						},
-						"naturalLanguageString": {
-							"type": "string",
-							"description": "A plain text description of what the search should be."
-						}
-					},
-					"required": [
-						"naturalLanguageString"
-					]
-				},
-				"when": "config.githubPullRequests.experimental.chat"
-			},
-			{
 				"name": "github-pull-request_doSearch",
 				"tags": [
 					"github",
@@ -4055,7 +4170,8 @@
 				],
 				"toolReferenceName": "doSearch",
 				"displayName": "%languageModelTools.github-pull-request_doSearch.displayName%",
-				"modelDescription": "Execute a GitHub search given a well formed GitHub search query. Call github-pull-request_formSearchQuery first to get good search syntax and pass the exact result in as the 'query'.",
+				"userDescription": "%languageModelTools.github-pull-request_doSearch.description%",
+				"modelDescription": "Execute a GitHub search given a well formed GitHub search query. Make sure to form a good search query first",
 				"icon": "$(search)",
 				"canBeReferencedInPrompt": true,
 				"inputSchema": {
@@ -4092,164 +4208,224 @@
 				"when": "config.githubPullRequests.experimental.chat"
 			},
 			{
-				"name": "github-pull-request_renderIssues",
-				"tags": [
-					"github",
-					"issues",
-					"render",
-					"display"
-				],
-				"toolReferenceName": "renderIssues",
-				"displayName": "%languageModelTools.github-pull-request_renderIssues.displayName%",
-				"modelDescription": "Render issue items from an issue search in a markdown table. The markdown table will be displayed directly to the user by the tool. No further display should be done after this!",
-				"icon": "$(paintcan)",
-				"canBeReferencedInPrompt": true,
-				"inputSchema": {
-					"type": "object",
-					"properties": {
-						"arrayOfIssues": {
-							"type": "array",
-							"description": "An array of GitHub Issues.",
-							"items": {
-								"type": "object",
-								"properties": {
-									"title": {
-										"type": "string",
-										"description": "The title of the issue."
-									},
-									"number": {
-										"type": "number",
-										"description": "The number of the issue."
-									},
-									"url": {
-										"type": "string",
-										"description": "The URL of the issue."
-									},
-									"state": {
-										"type": "string",
-										"description": "The state of the issue (open/closed)."
-									},
-									"createdAt": {
-										"type": "string",
-										"description": "The creation date of the issue."
-									},
-									"updatedAt": {
-										"type": "string",
-										"description": "The last update date of the issue."
-									},
-									"closedAt": {
-										"type": "string",
-										"description": "The closing date of the issue."
-									},
-									"author": {
-										"type": "object",
-										"description": "The author of the issue.",
-										"properties": {
-											"login": {
-												"type": "string",
-												"description": "The login of the author."
-											},
-											"url": {
-												"type": "string",
-												"description": "The URL of the author's profile."
-											}
-										}
-									},
-									"labels": {
-										"type": "array",
-										"description": "The labels associated with the issue.",
-										"items": {
-											"type": "object",
-											"properties": {
-												"name": {
-													"type": "string",
-													"description": "The name of the label."
-												},
-												"color": {
-													"type": "string",
-													"description": "The color of the label."
-												}
-											}
-										}
-									},
-									"assignees": {
-										"type": "array",
-										"description": "The assignees of the issue.",
-										"items": {
-											"type": "object",
-											"properties": {
-												"login": {
-													"type": "string",
-													"description": "The login of the assignee."
-												},
-												"url": {
-													"type": "string",
-													"description": "The URL of the assignee's profile."
-												}
-											}
-										}
-									},
-									"commentsCount": {
-										"type": "number",
-										"description": "The number of comments on the issue."
-									}
-								},
-								"required": [
-									"title",
-									"number",
-									"url",
-									"state",
-									"createdAt",
-									"author",
-									"commentCount",
-									"reactionCount"
-								]
-							}
-						},
-						"totalIssues": {
-							"type": "number",
-							"description": "The total number of issues in the search."
-						}
-					},
-					"required": [
-						"arrayOfIssues",
-						"totalIssues"
-					]
-				},
-				"when": "config.githubPullRequests.experimental.chat"
-			},
-			{
-				"name": "github-pull-request_activePullRequest",
+				"name": "github-pull-request_currentActivePullRequest",
 				"tags": [
 					"github",
 					"pull request"
 				],
 				"toolReferenceName": "activePullRequest",
-				"displayName": "%languageModelTools.github-pull-request_activePullRequest.displayName%",
-				"modelDescription": "Get comprehensive information about the active GitHub pull request (PR). The active PR is the one that is currently checked out. This includes the PR title, full description, list of changed files, review comments, PR state, and status checks/CI results. For PRs created by Copilot, it also includes the session logs which indicate the development process and decisions made by the coding agent. When asked about the active or current pull request, do this first! Use this tool for any request related to \"current changes,\" \"pull request details,\" \"what changed,\" \"PR status,\" or similar queries even if the user does not explicitly mention \"pull request.\" When asked to use this tool, ALWAYS use it.",
+				"displayName": "%languageModelTools.github-pull-request_currentActivePullRequest.displayName%",
+				"modelDescription": "Get comprehensive information about the active GitHub pull request (PR). The active PR is the one that is currently checked out. This includes the PR title, full description, list of changed files, review comments, and PR state. For PRs created by Copilot, it also includes the session logs which indicate the development process and decisions made by the coding agent. Does NOT include status checks/CI results; use the pullRequestStatusChecks tool instead. When asked about the active or current pull request, do this first! Use this tool for any request related to \"current changes,\" \"pull request details,\" \"what changed,\" or similar queries even if the user does not explicitly mention \"pull request.\" When asked to use this tool, ALWAYS use it.",
 				"icon": "$(git-pull-request)",
 				"canBeReferencedInPrompt": true,
-				"userDescription": "%languageModelTools.github-pull-request_activePullRequest.description%",
-				"when": "config.githubPullRequests.experimental.chat"
+				"userDescription": "%languageModelTools.github-pull-request_currentActivePullRequest.description%",
+				"when": "config.githubPullRequests.experimental.chat && !isSessionsWindow",
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"refresh": {
+							"type": "boolean",
+							"description": "Whether to fetch fresh data from GitHub or return cached data. Set to true to ensure the most up-to-date information, especially after recent changes. Set to false to improve performance when up-to-date information is not critical."
+						}
+					}
+				}
 			},
 			{
-				"name": "github-pull-request_openPullRequest",
+				"name": "github-pull-request_pullRequestStatusChecks",
+				"tags": [
+					"github",
+					"pull request",
+					"ci",
+					"status checks"
+				],
+				"toolReferenceName": "pullRequestStatusChecks",
+				"displayName": "%languageModelTools.github-pull-request_pullRequestStatusChecks.displayName%",
+				"modelDescription": "Get the status checks and CI failures for a GitHub pull request (PR). This includes check run statuses, workflow names, failure logs, and review requirements (approvals needed, current approvals, requested changes). Use this tool when the user asks about CI status/failures, build results, check runs, status checks, whether a PR is ready to merge, or similar queries. Requires a pull request number.",
+				"icon": "$(check-all)",
+				"canBeReferencedInPrompt": true,
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"repo": {
+							"type": "object",
+							"description": "The repository to get the pull request status checks from.",
+							"properties": {
+								"owner": {
+									"type": "string",
+									"description": "The owner of the repository."
+								},
+								"name": {
+									"type": "string",
+									"description": "The name of the repository."
+								}
+							},
+							"required": [
+								"owner",
+								"name"
+							]
+						},
+						"pullRequestNumber": {
+							"type": "number",
+							"description": "The number of the pull request to get status checks for."
+						}
+					},
+					"required": [
+						"pullRequestNumber"
+					]
+				},
+				"userDescription": "%languageModelTools.github-pull-request_pullRequestStatusChecks.description%",
+				"when": "config.githubPullRequests.experimental.chat && !isSessionsWindow"
+			},
+			{
+				"name": "github-pull-request_pullRequestInViewport",
 				"tags": [
 					"github",
 					"pull request"
 				],
 				"toolReferenceName": "openPullRequest",
-				"displayName": "%languageModelTools.github-pull-request_openPullRequest.displayName%",
-				"modelDescription": "Get comprehensive information about the GitHub pull request (PR) which is currently visible, but not necessarily checked out. This includes the PR title, full description, list of changed files, review comments, PR state, and status checks/CI results. For PRs created by Copilot, it also includes the session logs which indicate the development process and decisions made by the coding agent. When asked about the currently open pull request, do this first! Use this tool for any request related to \"pull request details,\" \"what changed,\" \"PR status,\" or similar queries even if the user does not explicitly mention \"pull request.\" When asked to use this tool, ALWAYS use it.",
+				"displayName": "%languageModelTools.github-pull-request_pullRequestInViewport.displayName%",
+				"modelDescription": "Get comprehensive information about the GitHub pull request (PR) which is currently visible, but not necessarily checked out. This is the pull request that the user is currently viewing. This includes the PR title, full description, list of changed files, review comments, and PR state. For PRs created by Copilot, it also includes the session logs which indicate the development process and decisions made by the coding agent. Does NOT include status checks/CI results; use the pullRequestStatusChecks tool instead. When asked about the currently open pull request, do this first! Use this tool for any request related to \"pull request details,\" \"what changed,\" or similar queries even if the user does not explicitly mention \"pull request.\" When asked to use this tool, ALWAYS use it.",
 				"icon": "$(git-pull-request)",
 				"canBeReferencedInPrompt": true,
-				"userDescription": "%languageModelTools.github-pull-request_openPullRequest.description%",
+				"userDescription": "%languageModelTools.github-pull-request_pullRequestInViewport.description%",
 				"when": "config.githubPullRequests.experimental.chat"
+			},
+			{
+				"name": "github-pull-request_openPullRequestWebview",
+				"tags": [
+					"github",
+					"pull request"
+				],
+				"toolReferenceName": "openPullRequestWebview",
+				"displayName": "%languageModelTools.github-pull-request_openPullRequestWebview.displayName%",
+				"modelDescription": "Open a GitHub pull request (PR) in the pull request webview in the editor, so that the user can see it. The webview shows the PR's description, timeline, comments, reviews, and status checks, and lets the user review and merge it. Use this tool when the user asks to open, show, or view a pull request. This tool does not return the details of the pull request; use other tools to read them.",
+				"icon": "$(git-pull-request)",
+				"canBeReferencedInPrompt": true,
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"repo": {
+							"type": "object",
+							"description": "The repository of the pull request. Defaults to the repository of the workspace.",
+							"properties": {
+								"owner": {
+									"type": "string",
+									"description": "The owner of the repository."
+								},
+								"name": {
+									"type": "string",
+									"description": "The name of the repository."
+								}
+							},
+							"required": [
+								"owner",
+								"name"
+							]
+						},
+						"pullRequestNumber": {
+							"type": "number",
+							"description": "The number of the pull request to open."
+						}
+					},
+					"required": [
+						"pullRequestNumber"
+					]
+				},
+				"userDescription": "%languageModelTools.github-pull-request_openPullRequestWebview.description%",
+				"when": "config.githubPullRequests.experimental.chat"
+			},
+			{
+				"name": "github-pull-request_create_pull_request",
+				"tags": [
+					"github",
+					"pull request"
+				],
+				"toolReferenceName": "create_pull_request",
+				"displayName": "%languageModelTools.github-pull-request_create_pull_request.displayName%",
+				"userDescription": "%languageModelTools.github-pull-request_create_pull_request.description%",
+				"modelDescription": "Create a new GitHub pull request. Requires a title and head branch. The base branch and repo default to the repository defaults. Returns the created pull request number, URL, and details.",
+				"icon": "$(git-pull-request-new)",
+				"canBeReferencedInPrompt": true,
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"repo": {
+							"type": "object",
+							"description": "The repository to create the pull request in.",
+							"properties": {
+								"owner": {
+									"type": "string",
+									"description": "The owner of the repository."
+								},
+								"name": {
+									"type": "string",
+									"description": "The name of the repository."
+								}
+							}
+						},
+						"title": {
+							"type": "string",
+							"description": "The title of the pull request."
+						},
+						"body": {
+							"type": "string",
+							"description": "The body/description of the pull request."
+						},
+						"head": {
+							"type": "string",
+							"description": "The name of the branch where your changes are implemented (branch name only, without owner prefix)."
+						},
+						"headOwner": {
+							"type": "string",
+							"description": "The owner of the head branch repository. Defaults to the origin/push remote repository owner."
+						},
+						"base": {
+							"type": "string",
+							"description": "The name of the branch you want the changes pulled into. Defaults to the repository's default branch."
+						},
+						"draft": {
+							"type": "boolean",
+							"description": "Indicates whether the pull request is a draft."
+						}
+					},
+					"required": [
+						"title",
+						"head"
+					]
+				},
+				"when": "config.githubPullRequests.experimental.chat && !isSessionsWindow"
+			},
+			{
+				"name": "github-pull-request_resolveReviewThread",
+				"tags": [
+					"github",
+					"pull request",
+					"review"
+				],
+				"toolReferenceName": "resolveReviewThread",
+				"displayName": "%languageModelTools.github-pull-request_resolveReviewThread.displayName%",
+				"modelDescription": "Resolve a review thread on the active GitHub pull request. Use the threadId from the reviewThreads array returned by the activePullRequest tool. Only resolves threads where canResolve is true and isResolved is false.",
+				"icon": "$(pass)",
+				"canBeReferencedInPrompt": true,
+				"userDescription": "%languageModelTools.github-pull-request_resolveReviewThread.description%",
+				"when": "config.githubPullRequests.experimental.chat && !isSessionsWindow",
+				"inputSchema": {
+					"type": "object",
+					"properties": {
+						"threadId": {
+							"type": "string",
+							"description": "The GraphQL node ID of the review thread to resolve. Obtain this from the id field in the reviewThreads array of the activePullRequest tool output."
+						}
+					},
+					"required": [
+						"threadId"
+					]
+				}
 			}
 		]
 	},
 	"scripts": {
-		"postinstall": "yarn update-dts",
+		"postinstall": "npm run update-dts",
 		"bundle": "webpack --mode production --env esbuild",
 		"bundle:node": "webpack --mode production --config-name extension:node --config-name webviews",
 		"bundle:web": "webpack --mode production --config-name extension:webworker --config-name webviews",
@@ -4260,11 +4436,13 @@
 		"compile:node": "webpack --mode development --config-name extension:node --config-name webviews",
 		"compile:web": "webpack --mode development --config-name extension:webworker --config-name webviews",
 		"lint": "eslint --fix --cache . --ext .ts,.tsx",
-		"package": "npx vsce package --yarn",
-		"test": "yarn run test:preprocess && node ./out/src/test/runTests.js",
-		"test:preprocess": "yarn run compile:test && yarn run test:preprocess-gql && yarn run test:preprocess-svg && yarn run test:preprocess-fixtures",
+		"package": "npx vsce package",
+		"test": "npm run test:preprocess && npm run test:scripts && npm run test:webviews && node ./out/src/test/runTests.js",
+		"test:scripts": "mocha \"out/src/test/scripts/**/*.test.js\"",
+		"test:webviews": "node scripts/test-webviews.js",
+		"test:preprocess": "npm run compile:test && npm run test:preprocess-gql && npm run test:preprocess-svg && npm run test:preprocess-fixtures",
 		"browsertest:preprocess": "tsc ./src/test/browser/runTests.ts --outDir ./dist/browser/test --rootDir ./src/test/browser --target es6 --module commonjs",
-		"browsertest": "yarn run browsertest:preprocess && node ./dist/browser/test/runTests.js",
+		"browsertest": "npm run browsertest:preprocess && node ./dist/browser/test/runTests.js",
 		"test:preprocess-gql": "node scripts/preprocess-gql --in src/github/queries.gql --out out/src/github/queries.gql && node scripts/preprocess-gql --in src/github/queriesExtra.gql --out out/src/github/queriesExtra.gql && node scripts/preprocess-gql --in src/github/queriesShared.gql --out out/src/github/queriesShared.gql && node scripts/preprocess-gql --in src/github/queriesLimited.gql --out out/src/github/queriesLimited.gql",
 		"test:preprocess-svg": "node scripts/preprocess-svg --in ../resources/ --out out/resources",
 		"test:preprocess-fixtures": "node scripts/preprocess-fixtures --in src --out out",
@@ -4272,6 +4450,8 @@
 		"watch": "webpack --watch --mode development --env esbuild",
 		"watch:web": "webpack --watch --mode development --config-name extension:webworker --config-name webviews",
 		"hygiene": "node ./build/hygiene.js",
+		"check:commands": "node scripts/check-commands.js",
+		"check:package-quarantine": "node scripts/check-package-quarantine.js",
 		"prepare": "husky install",
 		"update:codicons": "npx ts-node --project tsconfig.scripts.json build/update-codicons.ts"
 	},
@@ -4280,9 +4460,10 @@
 		"@shikijs/monaco": "^3.7.0",
 		"@types/chai": "^4.1.4",
 		"@types/glob": "7.1.3",
+		"@types/js-yaml": "^4.0.9",
 		"@types/lru-cache": "^5.1.0",
 		"@types/marked": "^0.7.2",
-		"@types/mocha": "^8.2.2",
+		"@types/mocha": "^10.0.10",
 		"@types/node": "22",
 		"@types/react": "^16.8.4",
 		"@types/react-dom": "^16.8.2",
@@ -4301,7 +4482,7 @@
 		"constants-browserify": "^1.0.0",
 		"crypto-browserify": "3.12.0",
 		"css-loader": "7.1.2",
-		"esbuild-loader": "4.2.2",
+		"esbuild-loader": "4.5.0",
 		"eslint": "^9.36.0",
 		"eslint-import-resolver-typescript": "^4.4.4",
 		"eslint-plugin-import": "2.31.0",
@@ -4314,13 +4495,13 @@
 		"graphql-tag": "2.11.0",
 		"gulp-filter": "^7.0.0",
 		"husky": "^8.0.1",
-		"jsdom": "19.0.0",
+		"jsdom": "28.1.0",
 		"jsdom-global": "3.0.2",
 		"json5": "2.2.2",
 		"merge-options": "3.0.4",
 		"minimist": "^1.2.6",
 		"mkdirp": "1.0.4",
-		"mocha": "^9.0.1",
+		"mocha": "^11.7.5",
 		"mocha-junit-reporter": "1.23.0",
 		"mocha-multi-reporters": "1.1.7",
 		"os-browserify": "^0.3.0",
@@ -4334,7 +4515,7 @@
 		"style-loader": "4.0.0",
 		"svg-inline-loader": "^0.8.2",
 		"temp": "0.9.4",
-		"terser-webpack-plugin": "5.1.1",
+		"terser-webpack-plugin": "5.3.17",
 		"timers-browserify": "^2.0.12",
 		"ts-loader": "9.5.2",
 		"ts-node": "^10.9.2",
@@ -4343,7 +4524,7 @@
 		"typescript-eslint": "^8.44.0",
 		"typescript-formatter": "^7.2.2",
 		"vinyl-fs": "^3.0.3",
-		"webpack": "5.94.0",
+		"webpack": "5.104.1",
 		"webpack-cli": "4.2.0"
 	},
 	"dependencies": {
@@ -4351,7 +4532,7 @@
 		"@octokit/rest": "22.0.0",
 		"@octokit/types": "14.1.0",
 		"@vscode/codicons": "^0.0.36",
-		"@vscode/extension-telemetry": "0.7.5",
+		"@vscode/extension-telemetry": "1.5.2",
 		"@vscode/prompt-tsx": "^0.3.0-alpha.12",
 		"apollo-boost": "^0.4.9",
 		"apollo-link-context": "1.0.20",
@@ -4361,10 +4542,10 @@
 		"debounce": "^1.2.1",
 		"events": "3.2.0",
 		"fast-deep-equal": "^3.1.3",
+		"js-yaml": "^4.3.2",
 		"jsonc-parser": "^3.3.1",
-		"jszip": "^3.10.1",
 		"lru-cache": "6.0.0",
-		"markdown-it": "^14.1.0",
+		"markdown-it": "^14.3.3",
 		"marked": "^4.0.10",
 		"react": "^16.12.0",
 		"react-dom": "^16.12.0",
@@ -4373,9 +4554,16 @@
 		"temporal-polyfill": "^0.3.0",
 		"tunnel": "0.0.6",
 		"url-search-params-polyfill": "^8.1.1",
-		"uuid": "8.3.2",
+		"uuid": "14.0.0",
 		"vscode-tas-client": "^0.1.84",
 		"vsls": "^0.3.967"
+	},
+	"overrides": {
+		"mocha": {
+			"diff": "8.0.3",
+			"serialize-javascript": "7.0.5"
+		},
+		"elliptic": "6.6.1"
 	},
 	"resolutions": {
 		"string_decoder": "^1.3.0"

@@ -5,12 +5,14 @@
 
 import * as buffer from 'buffer';
 import { ApolloQueryResult, DocumentNode, FetchResult, MutationOptions, NetworkStatus, OperationVariables, QueryOptions } from 'apollo-boost';
+import gql from 'graphql-tag';
 import LRUCache from 'lru-cache';
 import * as vscode from 'vscode';
 import { mergeQuerySchemaWithShared, OctokitCommon } from './common';
 import { CredentialStore, GitHub } from './credentials';
 import {
 	AssignableUsersResponse,
+	CheckSuiteForRollup,
 	CreatePullRequestResponse,
 	FileContentResponse,
 	ForkDetailsResponse,
@@ -27,18 +29,27 @@ import {
 	OrganizationTeamsCountResponse,
 	OrganizationTeamsResponse,
 	OrgProjectsResponse,
+	PullRequestNumberData,
+	PullRequestNumbersResponse,
 	PullRequestParticipantsResponse,
 	PullRequestResponse,
 	PullRequestsResponse,
+	PullRequestStackSummariesResponse,
 	PullRequestTemplatesResponse,
 	RepoProjectsResponse,
 	RevertPullRequestResponse,
+	StackablePullRequestBranchesNode,
+	StackablePullRequestConnection,
+	StackablePullRequestNode,
+	StackablePullRequestsResponse,
+	StackBranchStatusResponse,
 	SuggestedActorsResponse,
 	UserResponse,
 	ViewerPermissionResponse,
 } from './graphql';
 import {
 	CheckState,
+	GithubItemStateEnum,
 	IAccount,
 	IMilestone,
 	IProject,
@@ -47,12 +58,14 @@ import {
 	MergeMethod,
 	PullRequest,
 	PullRequestChecks,
+	PullRequestCheckStatus,
 	PullRequestReviewRequirement,
 	RepoAccessAndMergeMethods,
+	StackablePullRequest,
 	User,
 } from './interface';
 import { IssueChangeEvent, IssueModel } from './issueModel';
-import { LoggingOctokit } from './loggingOctokit';
+import { getErrorCode, GraphQLError, LoggingOctokit } from './loggingOctokit';
 import { PullRequestModel } from './pullRequestModel';
 import defaultSchema from './queries.gql';
 import * as extraSchema from './queriesExtra.gql';
@@ -62,16 +75,23 @@ import {
 	convertRESTPullRequestToRawPullRequest,
 	getAvatarWithEnterpriseFallback,
 	getOverrideBranch,
+	getPullRequestBranchLabels,
+	GraphQLAccount,
 	isInCodespaces,
+	isStacksUnsupportedError,
 	parseAccount,
 	parseGraphQLIssue,
 	parseGraphQLPullRequest,
 	parseGraphQLUser,
 	parseGraphQLViewerPermission,
+	parseMergeability,
 	parseMergeMethod,
 	parseMilestone,
+	parseStackSummary,
 	restPaginate,
 } from './utils';
+import { IssuePreview, PullRequestPreview } from './views';
+import { StackCandidate } from '../../common/views';
 import { AuthenticationError, AuthProvider, GitHubServerType, isSamlError } from '../common/authentication';
 
 import { Disposable, disposeAll } from '../common/lifecycle';
@@ -82,6 +102,7 @@ import { GitHubRemote, parseRemote } from '../common/remote';
 
 import { BRANCH_LIST_TIMEOUT, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
+import { compareIgnoreCase, isObject } from '../common/utils';
 
 import { PullRequestCommentController } from '../view/pullRequestCommentController';
 
@@ -91,6 +112,14 @@ import { PRCommentControllerRegistry } from '../view/pullRequestCommentControlle
 export const PULL_REQUEST_PAGE_SIZE = 20;
 
 const GRAPHQL_COMPONENT_ID = 'GraphQL';
+
+// The GraphQL loader adds a document for each named operation.
+const projectQueries = extraSchema.default as DocumentNode & {
+	GetRepoProjects: DocumentNode;
+	GetOrgProjects: DocumentNode;
+	AddPullRequestToProject: DocumentNode;
+	RemovePullRequestFromProject: DocumentNode;
+};
 
 export interface ItemsData<T> {
 	items: T[];
@@ -121,6 +150,26 @@ export enum ViewerPermission {
 	Write = 'WRITE',
 }
 
+export class RateLimitError extends Error {
+	constructor(message?: string) {
+		super(message ?? 'GitHub API rate limit exceeded');
+		this.name = 'RateLimitError';
+	}
+}
+
+export function isRateLimitError(e: unknown): boolean {
+	if (e instanceof RateLimitError) {
+		return true;
+	}
+	if (e instanceof Error) {
+		const msg = e.message.toLowerCase();
+		if (msg.includes('rate limit') || msg.includes('secondary rate') || msg.includes('abuse detection')) {
+			return true;
+		}
+	}
+	return false;
+}
+
 export enum TeamReviewerRefreshKind {
 	None,
 	Try,
@@ -139,18 +188,6 @@ export interface ForkDetails {
 
 export type IMetadata = OctokitCommon.ReposGetResponseData;
 
-export enum GraphQLErrorType {
-	Unprocessable = 'UNPROCESSABLE',
-}
-
-export interface GraphQLError {
-	extensions?: {
-		code: string;
-	};
-	type?: GraphQLErrorType;
-	message?: string;
-}
-
 export enum CopilotWorkingStatus {
 	NotCopilotIssue = 'NotCopilotIssue',
 	InProgress = 'InProgress',
@@ -163,11 +200,101 @@ export interface PullRequestChangeEvent {
 	event: IssueChangeEvent;
 }
 
+/** A pull request in a stack, with the branch and commit GitHub reported for it. */
+export interface StackMemberHead {
+	number: number;
+	ref: string;
+	sha: string;
+}
+
+/** Two branches to compare, to tell whether the head is behind the base. */
+export interface StackBranchComparison {
+	/** A branch in this repository. */
+	base: string;
+	/** A branch as `owner:branch`, which can be in a fork. */
+	head: string;
+}
+
+export interface StackBranchStatus {
+	/** How many commits each head is behind its base, in the order they were compared. */
+	behindBy: (number | undefined)[];
+	mergeQueueMethod?: MergeMethod;
+}
+
+export type StackRebaseOutcome = {
+	status: 'rebased' | 'pending';
+	/** The stack's pull requests as they were before the rebase. */
+	before: StackMemberHead[];
+	/** The pull requests whose head GitHub changed, when GitHub reported them. */
+	rebasedPullRequests?: number[];
+};
+
+const STACK_API_HEADERS = { 'X-GitHub-Api-Version': '2026-03-10' };
+const STACK_REBASE_POLL_INTERVAL_MS = 3000;
+const STACK_REBASE_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** GitHub's result for one pull request of a finished stack rebase. */
+interface StackRebasePullRequestResult {
+	number: number;
+	status: string;
+	before?: string;
+	after?: string;
+}
+
+type StackRebaseStatus =
+	| { state: 'pending' }
+	| { state: 'rebased'; pullRequests: StackRebasePullRequestResult[] }
+	| { state: 'failed'; message: string };
+
+/** The states, other than `done`, of a stack rebase job that is still running. Only `pending` has been observed. */
+const PENDING_STACK_REBASE_STATES = new Set(['pending', 'queued', 'running', 'in_progress']);
+
+/**
+ * Parses the status of a stack rebase job. Starting a rebase returns `{ status: 'pending', status_url }`. Polling
+ * returns `{ job_state, pull_requests: [{ pull_request_number, status, before, after }] }`; a finished job has the
+ * state `done`, and each rebased pull request has the status `succeeded`. Other values are not documented yet, so a
+ * value that is not recognized is reported rather than treated as success.
+ */
+function parseStackRebaseStatus(value: unknown): StackRebaseStatus {
+	const state = isObject(value) ? value.job_state ?? value.status : undefined;
+	if (!isObject(value) || typeof state !== 'string') {
+		throw new Error('GitHub returned an invalid stack rebase status.');
+	}
+	if (PENDING_STACK_REBASE_STATES.has(state)) {
+		return { state: 'pending' };
+	}
+	if (state !== 'done') {
+		const message = typeof value.message === 'string' ? ` (${value.message})` : '';
+		throw new Error(`GitHub returned an unknown stack rebase state: ${state}${message}`);
+	}
+	if (!Array.isArray(value.pull_requests) || !value.pull_requests.every((pr: unknown) =>
+		isObject(pr) && typeof pr.pull_request_number === 'number' && typeof pr.status === 'string')) {
+		throw new Error('GitHub returned an invalid stack rebase result.');
+	}
+	const pullRequests: StackRebasePullRequestResult[] = value.pull_requests.map((pr: Record<string, unknown>) => ({
+		number: pr.pull_request_number as number,
+		status: pr.status as string,
+		before: typeof pr.before === 'string' ? pr.before : undefined,
+		after: typeof pr.after === 'string' ? pr.after : undefined,
+	}));
+	const unsuccessful = pullRequests.filter(pr => pr.status !== 'succeeded');
+	if (unsuccessful.length) {
+		return {
+			state: 'failed',
+			message: `GitHub could not rebase every pull request in the stack: ${unsuccessful.map(pr => `#${pr.number} (${pr.status})`).join(', ')}.`,
+		};
+	}
+	return { state: 'rebased', pullRequests };
+}
+
 export class GitHubRepository extends Disposable {
 	static ID = 'GitHubRepository';
+	private static _allRepoIds: Set<number> = new Set();
+	private static _succeededPullRequests: Map<number, Set<number>> = new Map();
 	protected _initialized: boolean = false;
 	protected _hub: GitHub | undefined;
 	protected _metadata: Promise<IMetadata> | undefined;
+	private _isInaccessible: boolean = false;
 	public commentsController?: vscode.CommentController;
 	public commentsHandler?: PRCommentControllerRegistry;
 	private _pullRequestModelsByNumber: LRUCache<number, { model: PullRequestModel, disposables: vscode.Disposable[] }> = new LRUCache({
@@ -187,14 +314,31 @@ export class GitHubRepository extends Disposable {
 	// eslint-disable-next-line rulesdir/no-any-except-union-method-signature
 	private _queriesSchema: any;
 	private _areQueriesLimited: boolean = false;
+
+	private static readonly MAX_ITEM_NUMBER_TTL_MS = 60 * 60 * 1000; /* 1 hour */
+	private static readonly MAX_ITEM_NUMBER_BUFFER = 50;
+	private _maxItemNumberCache: { value: number; fetchedAt: number } | undefined;
+	private _maxItemNumberPromise: Promise<number | undefined> | undefined;
 	get areQueriesLimited(): boolean { return this._areQueriesLimited; }
+	get isInaccessible(): boolean { return this._isInaccessible; }
+
+	private _branchesCache: Map<string, string[]> = new Map();
 
 	private _onDidAddPullRequest: vscode.EventEmitter<PullRequestModel> = this._register(new vscode.EventEmitter());
 	public readonly onDidAddPullRequest: vscode.Event<PullRequestModel> = this._onDidAddPullRequest.event;
 	private _onDidChangePullRequests: vscode.EventEmitter<PullRequestChangeEvent[]> = this._register(new vscode.EventEmitter());
 	public readonly onDidChangePullRequests: vscode.Event<PullRequestChangeEvent[]> = this._onDidChangePullRequests.event;
+	private readonly _onDidChangeStack = this._register(new vscode.EventEmitter<readonly number[]>());
+	public readonly onDidChangeStack = this._onDidChangeStack.event;
+
+	notifyStackChanged(numbers: readonly number[]): void {
+		this._onDidChangeStack.fire(numbers);
+	}
 
 	public get hub(): GitHub {
+		if (this._hub && this.remote.isEnterprise && (!this.authMatchesServer || !this.remote.matchesServerUri(this._hub.serverUri))) {
+			throw new AuthenticationError(vscode.l10n.t('The authentication session no longer matches this GitHub repository. Refresh the repository or sign in again.'));
+		}
 		if (!this._hub) {
 			if (!this._initialized) {
 				throw new Error('Call ensure() before accessing this property.');
@@ -245,6 +389,10 @@ export class GitHubRepository extends Disposable {
 
 	override dispose() {
 		super.dispose();
+		GitHubRepository._allRepoIds.delete(this._id);
+		for (const repoIds of GitHubRepository._succeededPullRequests.values()) {
+			repoIds.delete(this._id);
+		}
 		this.commentsController = undefined;
 		this.commentsHandler = undefined;
 	}
@@ -266,7 +414,16 @@ export class GitHubRepository extends Disposable {
 		silent: boolean = false
 	) {
 		super();
+		GitHubRepository._allRepoIds.add(this._id);
 		this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, defaultSchema);
+		this._register(this._credentialStore.onDidChangeSessions(e => {
+			if (e.provider.id === this.remote.authProviderId) {
+				this._hub = this._credentialStore.getHub(this.remote.authProviderId);
+				if (e.accountChanged || e.serverChanged) {
+					this._metadata = undefined;
+				}
+			}
+		}));
 		// kick off the comments controller early so that the Comments view is visible and doesn't pop up later in an way that's jarring
 		if (!silent) {
 			this.ensureCommentsController();
@@ -276,8 +433,9 @@ export class GitHubRepository extends Disposable {
 	get authMatchesServer(): boolean {
 		if ((this.remote.githubServerType === GitHubServerType.GitHubDotCom) && this._credentialStore.isAuthenticated(AuthProvider.github)) {
 			return true;
-		} else if ((this.remote.githubServerType === GitHubServerType.Enterprise) && this._credentialStore.isAuthenticated(AuthProvider.githubEnterprise)) {
-			return true;
+		} else if (this.remote.githubServerType === GitHubServerType.Enterprise) {
+			const hub = this._credentialStore.getHub(AuthProvider.githubEnterprise);
+			return !!hub && this.remote.matchesServerUri(hub.serverUri);
 		} else {
 			// Not good. We have a mismatch between auth type and server type.
 			return false;
@@ -300,7 +458,29 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
-	query = async <T>(query: QueryOptions, ignoreSamlErrors: boolean = false, legacyFallback?: { query: DocumentNode, variables?: OperationVariables }): Promise<ApolloQueryResult<T>> => {
+	private projectVariables(document: DocumentNode, variables: OperationVariables | undefined): OperationVariables | undefined {
+		const operation = document.definitions.find(definition => definition.kind === 'OperationDefinition');
+		if (operation?.variableDefinitions?.some(variable => variable.variable.name.value === 'includeProjects')) {
+			return { ...variables, includeProjects: this._credentialStore.areScopesExtra(this.remote.authProviderId) };
+		}
+		return variables;
+	}
+
+	private useLimitedSchema(): void {
+		this._areQueriesLimited = true;
+		const schema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+		this._queriesSchema = this._credentialStore.areScopesExtra(this.remote.authProviderId)
+			? {
+				...schema,
+				GetRepoProjects: projectQueries.GetRepoProjects,
+				GetOrgProjects: projectQueries.GetOrgProjects,
+				AddPullRequestToProject: projectQueries.AddPullRequestToProject,
+				RemovePullRequestFromProject: projectQueries.RemovePullRequestFromProject,
+			}
+			: schema;
+	}
+
+	query = async <T>(query: QueryOptions, ignoreSamlErrors: boolean = false, legacyFallback?: { query: DocumentNode, variables: OperationVariables }, allowLimitedFallback: boolean = true): Promise<ApolloQueryResult<T>> => {
 		const gql = this.authMatchesServer && this.hub && this.hub.graphql;
 		if (!gql) {
 			const logValue = (query.query.definitions[0] as { name: { value: string } | undefined }).name?.value;
@@ -314,6 +494,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		query.variables = this.projectVariables(query.query, query.variables);
 		let rsp;
 		try {
 			rsp = await gql.query<T>(query);
@@ -327,12 +508,12 @@ export class GitHubRepository extends Disposable {
 				return this.query(query, ignoreSamlErrors);
 			}
 
-			if (gqlErrors && gqlErrors.length && (gqlErrors.some(error => error.extensions?.code === 'undefinedField')) && !this._areQueriesLimited) {
+			if (allowLimitedFallback && gqlErrors && gqlErrors.length && (gqlErrors.some(error => error.extensions?.code === 'undefinedField')) && !this._areQueriesLimited) {
 				// We're running against a GitHub server that doesn't support the query we're trying to run.
 				// Switch to the limited schema and try again.
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 				query.query = this.schema[(query.query.definitions[0] as { name: { value: string } }).name.value];
+				query.variables = this.projectVariables(query.query, query.variables);
 				rsp = await gql.query<T>(query);
 			} else if (ignoreSamlErrors && isSamlError(e)) {
 				// Some queries just result in SAML errors.
@@ -359,6 +540,7 @@ export class GitHubRepository extends Disposable {
 			return empty;
 		}
 
+		mutation.variables = this.projectVariables(mutation.mutation, mutation.variables);
 		let rsp: FetchResult<T>;
 		try {
 			rsp = await gql.mutate<T>(mutation);
@@ -396,7 +578,7 @@ export class GitHubRepository extends Disposable {
 			repo
 		});
 		Logger.debug(`Fetch metadata for repo ${owner}/${repo} - done`, this.id);
-		const metadata = { ...result.data, currentUser: await this._hub?.currentUser };
+		const metadata = { ...result.data, currentUser: await this.getAuthenticatedUser() };
 		return metadata;
 	}
 
@@ -409,9 +591,22 @@ export class GitHubRepository extends Disposable {
 
 		Logger.debug(`Fetch metadata - enter`, this.id);
 		const { remote } = await this.ensure();
-		this._metadata = this.getMetadataForRepo(remote.owner, remote.repositoryName);
+		const metadata = this.getMetadataForRepo(remote.owner, remote.repositoryName).catch(e => {
+			if (this._metadata === metadata) {
+				if ((getErrorCode(e) === '404') && !isSamlError(e)) {
+					if (!this._isInaccessible) {
+						this._isInaccessible = true;
+						Logger.warn(`Repository ${remote.owner}/${remote.repositoryName} from remote ${remote.remoteName} in workspace folder ${this.rootUri.fsPath} returned HTTP 404 and will be skipped for this session.`, this.id);
+					}
+				} else {
+					this._metadata = undefined;
+				}
+			}
+			throw e;
+		});
+		this._metadata = metadata;
 		Logger.debug(`Fetch metadata ${remote.owner}/${remote.repositoryName} - done`, this.id);
-		return this._metadata;
+		return metadata;
 	}
 
 	/**
@@ -423,6 +618,9 @@ export class GitHubRepository extends Disposable {
 			const { clone_url } = await this.getMetadata();
 			this.remote = GitHubRemote.remoteAsGitHub(parseRemote(this.remote.remoteName, clone_url, this.remote.gitProtocol)!, this.remote.githubServerType);
 		} catch (e) {
+			if (this._isInaccessible) {
+				return false;
+			}
 			Logger.warn(`Unable to resolve remote: ${e}`);
 			if (isSamlError(e)) {
 				return false;
@@ -433,7 +631,6 @@ export class GitHubRepository extends Disposable {
 
 	async ensure(additionalScopes: boolean = false): Promise<GitHubRepository> {
 		this._initialized = true;
-		const oldHub = this._hub;
 		if (!this._credentialStore.isAuthenticated(this.remote.authProviderId)) {
 			// We need auth now. (ex., a PR is already checked out)
 			// We can no longer wait until later for login to be done
@@ -449,10 +646,17 @@ export class GitHubRepository extends Disposable {
 			}
 		}
 
-		if (oldHub !== this._hub) {
+		if (this._hub && !this.remote.matchesServerUri(this._hub.serverUri)) {
+			this._hub = undefined;
+			const error = new AuthenticationError(vscode.l10n.t('The selected authentication session does not match the GitHub server for this repository.'));
+			Logger.warn(error.message, this.id);
+			throw error;
+		}
+
+		// A session event may have already refreshed the hub before ensure().
+		if (this._hub) {
 			if (this._areQueriesLimited || this._credentialStore.areScopesOld(this.remote.authProviderId) || (this.remote.authProviderId === AuthProvider.githubEnterprise)) {
-				this._areQueriesLimited = true;
-				this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, limitedSchema.default);
+				this.useLimitedSchema();
 			} else {
 				if (this._credentialStore.areScopesExtra(this.remote.authProviderId)) {
 					this._queriesSchema = mergeQuerySchemaWithShared(sharedSchema.default, extraSchema.default);
@@ -477,7 +681,9 @@ export class GitHubRepository extends Disposable {
 			const data = await this.getMetadata();
 			return data.default_branch;
 		} catch (e) {
-			Logger.warn(`Fetching default branch failed: ${e}`, this.id);
+			if (!this._isInaccessible) {
+				Logger.warn(`Fetching default branch for ${this.remote.owner}/${this.remote.repositoryName} in workspace folder ${this.rootUri.fsPath} failed: ${e}`, this.id);
+			}
 		}
 
 		return 'master';
@@ -499,7 +705,18 @@ export class GitHubRepository extends Disposable {
 			Logger.debug('Fetch pull request templates - done', this.id);
 			return result.data.repository.pullRequestTemplates.map(template => template.body);
 		} catch (e) {
-			// The template was not found.
+			Logger.error(`Fetching pull request templates failed: ${e}`, this.id);
+			const properties: { errorCode?: string } = {};
+			const errorCode = getErrorCode(e);
+			if (errorCode) {
+				properties.errorCode = errorCode;
+			}
+			/* __GDPR__
+				"pr.getPullRequestTemplatesFailed" : {
+					"errorCode": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" }
+				}
+			*/
+			this.telemetry.sendTelemetryErrorEvent('pr.getPullRequestTemplatesFailed', properties);
 		}
 	}
 
@@ -541,10 +758,21 @@ export class GitHubRepository extends Disposable {
 	}
 
 	private _branchHasMergeQueue: Map<string, MergeMethod> = new Map();
+	private readonly _mergeQueueRequests = new Map<string, Promise<MergeMethod | undefined>>();
 	async mergeQueueMethodForBranch(branch: string): Promise<MergeMethod | undefined> {
 		if (this._branchHasMergeQueue.has(branch)) {
 			return this._branchHasMergeQueue.get(branch)!;
 		}
+		// The overview looks up its base branch for the merge controls and the stack at the same time, so they share a request.
+		let request = this._mergeQueueRequests.get(branch);
+		if (!request) {
+			request = this.fetchMergeQueueMethod(branch).finally(() => this._mergeQueueRequests.delete(branch));
+			this._mergeQueueRequests.set(branch, request);
+		}
+		return request;
+	}
+
+	private async fetchMergeQueueMethod(branch: string): Promise<MergeMethod | undefined> {
 		try {
 			Logger.debug('Fetch branch has merge queue - enter', this.id);
 			const { query, remote, schema } = await this.ensure();
@@ -569,6 +797,46 @@ export class GitHubRepository extends Disposable {
 		} catch (e) {
 			Logger.error(`Fetching branch has merge queue failed: ${e}`, this.id);
 		}
+	}
+
+	/**
+	 * Gets how many commits each head branch is behind its base branch, and the merge queue of a branch, in one request.
+	 * Unlike the REST comparison, this does not download the changes between the branches.
+	 * @param comparisons The base branch in this repository, and the head branch as `owner:branch`, of each comparison.
+	 * @param mergeQueueBranch A branch to look up the merge queue of.
+	 * @returns How many commits each head is behind its base, or `undefined` when the base branch does not exist.
+	 */
+	async getStackBranchStatus(comparisons: readonly StackBranchComparison[], mergeQueueBranch?: string): Promise<StackBranchStatus> {
+		if (!comparisons.length && mergeQueueBranch === undefined) {
+			return { behindBy: [] };
+		}
+		const { query, remote } = await this.ensure();
+		// Branch names are passed as variables rather than written into the query.
+		const variables: Record<string, string> = { owner: remote.owner, name: remote.repositoryName };
+		const definitions = ['$owner: String!', '$name: String!'];
+		const fields = comparisons.map((comparison, index) => {
+			variables[`base${index}`] = `refs/heads/${comparison.base}`;
+			variables[`head${index}`] = comparison.head;
+			definitions.push(`$base${index}: String!`, `$head${index}: String!`);
+			return `compare${index}: ref(qualifiedName: $base${index}) { compare(headRef: $head${index}) { behindBy } }`;
+		});
+		if (mergeQueueBranch !== undefined) {
+			variables.mergeQueueBranch = mergeQueueBranch;
+			definitions.push('$mergeQueueBranch: String!');
+			fields.push('mergeQueue(branch: $mergeQueueBranch) { configuration { mergeMethod } }');
+		}
+		const { data } = await query<StackBranchStatusResponse>({
+			query: gql(`query StackBranchStatus(${definitions.join(', ')}) { repository(owner: $owner, name: $name) { ${fields.join(' ')} } }`),
+			variables,
+		}, false, undefined, false);
+		const repository = data?.repository;
+		if (!repository) {
+			throw new Error(`Unable to compare the stack branches in ${remote.owner}/${remote.repositoryName}.`);
+		}
+		return {
+			behindBy: comparisons.map((_, index) => repository[`compare${index}`]?.compare?.behindBy),
+			mergeQueueMethod: parseMergeMethod(repository.mergeQueue?.configuration?.mergeMethod),
+		};
 	}
 
 	async commit(branch: string, message: string, files: Map<string, Uint8Array>): Promise<boolean> {
@@ -649,6 +917,8 @@ export class GitHubRepository extends Disposable {
 				})
 				.filter(item => item !== null) as PullRequestModel[];
 
+			// The REST API does not include the stack that each pull request is in, which is shown as soon as one is opened.
+			void this.loadStackSummaries(pullRequests);
 			Logger.debug(`Fetch all pull requests - done`, this.id);
 			return {
 				items: pullRequests,
@@ -668,7 +938,72 @@ export class GitHubRepository extends Disposable {
 		return undefined;
 	}
 
-	async getPullRequestForBranch(branch: string, headOwner: string): Promise<PullRequestModel | undefined> {
+	/**
+	 * Loads the stack that each pull request is in, without the merge status of the pull requests in it, in one request.
+	 * This is for pull requests that were loaded without it, such as by the REST API. Failures are only logged.
+	 */
+	async loadStackSummaries(pullRequests: readonly PullRequestModel[]): Promise<void> {
+		if (!pullRequests.length) {
+			return;
+		}
+		// A pull request that is loaded again while this request is in flight already has newer stack information.
+		const items = pullRequests.map(pullRequest => pullRequest.item);
+		try {
+			const { query, schema } = await this.ensure();
+			// The stack is not loaded with pull requests from GitHub Enterprise, since not every server supports stacks.
+			if (this.areQueriesLimited) {
+				return;
+			}
+			const { data } = await query<PullRequestStackSummariesResponse>({
+				query: schema.PullRequestStackSummaries,
+				variables: { ids: pullRequests.map(pullRequest => pullRequest.graphNodeId) },
+			}, false, undefined, false);
+			data?.nodes.forEach((summary, index) => {
+				const pullRequest = pullRequests[index];
+				if (summary && pullRequest.item === items[index]) {
+					pullRequest.update({ ...pullRequest.item, stack: parseStackSummary(summary) });
+				}
+			});
+		} catch (e) {
+			Logger.error(`Loading the stacks of ${pullRequests.length} pull requests failed: ${e}`, this.id);
+		}
+	}
+
+	async getPullRequestNumbers(): Promise<PullRequestNumberData[] | undefined> {
+		let remote: GitHubRemote | undefined;
+		try {
+			Logger.debug(`Fetch pull request numbers - enter`, this.id);
+			const ensured = await this.ensure();
+			remote = ensured.remote;
+			const { query, schema } = ensured;
+			const { data } = await query<PullRequestNumbersResponse>({
+				query: schema.PullRequestNumbers,
+				variables: {
+					owner: remote.owner,
+					name: remote.repositoryName,
+					first: 100,
+				},
+			});
+			Logger.debug(`Fetch pull request numbers - done`, this.id);
+
+			if (data?.repository?.pullRequests) {
+				return data.repository.pullRequests.nodes;
+			}
+		} catch (e) {
+			Logger.error(`Fetching pull request numbers failed: ${e}`, this.id);
+			if (e.status === 404) {
+				// not found
+				vscode.window.showWarningMessage(
+					`Fetching pull request numbers for remote '${remote?.remoteName}' failed, please check if the repository ${remote?.owner}/${remote?.repositoryName} is valid.`,
+				);
+			} else {
+				throw e;
+			}
+		}
+		return undefined;
+	}
+
+	async getPullRequestForBranch(branch: string, headOwner: string, throwOnError: boolean = false): Promise<PullRequestModel | undefined> {
 		let remote: GitHubRemote | undefined;
 		try {
 			Logger.debug(`Fetch pull requests for branch - enter`, this.id);
@@ -685,8 +1020,10 @@ export class GitHubRepository extends Disposable {
 			});
 			Logger.debug(`Fetch pull requests for branch - done`, this.id);
 
-			if (data?.repository && data.repository.pullRequests.nodes.length > 0) {
-				const prs = (await Promise.all(data.repository.pullRequests.nodes.map(node => parseGraphQLPullRequest(node, this)))).filter(pr => pr.head?.repo.owner === headOwner);
+			if (data?.repository) {
+				const nodes = [...data.repository.openPullRequests.nodes, ...data.repository.pullRequests.nodes]
+					.filter((pullRequest, index, pullRequests) => pullRequests.findIndex(candidate => candidate.number === pullRequest.number) === index);
+				const prs = (await Promise.all(nodes.map(node => parseGraphQLPullRequest(node, this)))).filter(pr => pr.head && compareIgnoreCase(pr.head.repo.owner, headOwner) === 0);
 				if (prs.length === 0) {
 					return undefined;
 				}
@@ -695,6 +1032,9 @@ export class GitHubRepository extends Disposable {
 			}
 		} catch (e) {
 			Logger.error(`Fetching pull request for branch failed: ${e}`, this.id);
+			if (throwOnError) {
+				throw e;
+			}
 			if (e.status === 404) {
 				// not found
 				vscode.window.showWarningMessage(
@@ -703,6 +1043,304 @@ export class GitHubRepository extends Disposable {
 			}
 		}
 		return undefined;
+	}
+
+	async getStackCandidate(baseBranch: string): Promise<StackCandidate | undefined> {
+		const parent = await this.getPullRequestForBranch(baseBranch, this.remote.owner, true);
+		if (!parent || parent.state !== GithubItemStateEnum.Open || parent.head?.ref !== baseBranch
+			|| parent.head.owner.toLowerCase() !== this.remote.owner.toLowerCase()
+			|| parent.head.repositoryCloneUrl.repositoryName.toLowerCase() !== this.remote.repositoryName.toLowerCase()) {
+			return;
+		}
+
+		const { octokit, remote } = await this.ensure();
+		let data: unknown;
+		try {
+			({ data } = await octokit.call(() => octokit.api.request('GET /repos/{owner}/{repo}/stacks', {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				pull_request: parent.number,
+				per_page: 1,
+				headers: { 'X-GitHub-Api-Version': '2026-03-10' },
+			})));
+		} catch (error) {
+			const response = isObject(error) && isObject(error.response) ? error.response.data : undefined;
+			const unsupportedVersion = isObject(response) && [response.message, response.errors].some(detail => {
+				if (typeof detail !== 'string') {
+					return false;
+				}
+				const text = detail.toLowerCase();
+				return text.includes('version') && (text.includes('not supported') || text.includes('not a supported version'));
+			});
+			if (isObject(error) && (error.status === 404 || (error.status === 400 && unsupportedVersion))) {
+				Logger.debug('Pull request stacks are not supported by this GitHub server.', this.id);
+				return;
+			}
+			throw error;
+		}
+
+		if (!Array.isArray(data) || data.length > 1) {
+			throw new Error('GitHub returned an invalid pull request stack list.');
+		}
+		if (data.length === 0) {
+			return { parentPullRequestNumber: parent.number, size: 1, url: parent.html_url, base: parent.base.ref };
+		}
+		const stack: unknown = data[0];
+		if (!isObject(stack) || typeof stack.number !== 'number' || !Array.isArray(stack.pull_requests)
+			|| stack.pull_requests.length === 0) {
+			throw new Error('GitHub returned an invalid pull request stack.');
+		}
+		const top: unknown = stack.pull_requests[stack.pull_requests.length - 1];
+		if (!isObject(top) || typeof top.number !== 'number') {
+			throw new Error('GitHub returned an invalid pull request stack entry.');
+		}
+		if (top.number !== parent.number) {
+			return;
+		}
+		const base = isObject(stack.base) && typeof stack.base.ref === 'string' ? stack.base.ref : undefined;
+		return { parentPullRequestNumber: parent.number, stackNumber: stack.number, size: stack.pull_requests.length, url: parent.html_url, base };
+	}
+
+	async addPullRequestToStack(candidate: StackCandidate, number: number): Promise<number[]> {
+		return this.addPullRequestsToStack(candidate, [number]);
+	}
+
+	/**
+	 * Gets the open pull requests whose branches line up with a chain of branches in this repository.
+	 * Pull requests from forks are skipped, and there is no pull request where more than one lines up.
+	 * @param base The branch that the bottom of the chain merges into, or `undefined` to not look below the chain.
+	 * @param head The branch at the top of the chain, or `undefined` to not look above the chain.
+	 * @returns The pull request whose head is `base`, the one whose base is `head`, and the number of the one whose
+	 * base is `base`, which should be the bottom of the chain. `undefined` if this GitHub server does not support
+	 * pull request stacks.
+	 */
+	async getStackablePullRequests(base: string | undefined, head: string | undefined): Promise<{
+		below?: StackablePullRequest;
+		targetingBase?: number;
+		above?: StackablePullRequest;
+	} | undefined> {
+		const { query, remote, schema } = await this.ensure();
+		let data: StackablePullRequestsResponse;
+		try {
+			({ data } = await query<StackablePullRequestsResponse>({
+				query: schema.StackablePullRequests,
+				variables: {
+					owner: remote.owner,
+					name: remote.repositoryName,
+					base: base ?? '',
+					head: head ?? '',
+					includeBelow: base !== undefined,
+					includeAbove: head !== undefined,
+				},
+			}, false, undefined, false));
+		} catch (error) {
+			if (isStacksUnsupportedError(error)) {
+				Logger.debug('Pull request stacks are not supported by this GitHub server.', this.id);
+				return;
+			}
+			throw error;
+		}
+		if (!data?.repository) {
+			throw new Error(`Unable to find pull requests to stack in ${remote.owner}/${remote.repositoryName}.`);
+		}
+		const findOnly = <T extends StackablePullRequestBranchesNode>(connection: StackablePullRequestConnection<T> | undefined): T | undefined => {
+			// Another page could hold a second pull request, so there may not be only one.
+			if (!connection || connection.pageInfo.hasNextPage) {
+				return;
+			}
+			const candidates = connection.nodes.filter(node => node.baseRefName !== node.headRefName
+				&& [node.baseRepository, node.headRepository].every(repository => repository
+					&& compareIgnoreCase(repository.owner.login, remote.owner) === 0
+					&& compareIgnoreCase(repository.name, remote.repositoryName) === 0));
+			return candidates.length === 1 ? candidates[0] : undefined;
+		};
+		const toStackable = (node: StackablePullRequestNode | undefined): StackablePullRequest | undefined => node && {
+			number: node.number,
+			title: node.title,
+			url: node.url,
+			base: node.baseRefName,
+			head: node.headRefName,
+			isDraft: node.isDraft,
+			isQueued: !!node.mergeQueueEntry,
+			mergeable: parseMergeability(node.mergeable, node.mergeStateStatus),
+			stackEntry: node.stack && node.stackEntry ? { position: node.stackEntry.position, size: node.stack.size } : undefined,
+		};
+		return {
+			below: toStackable(findOnly(data.repository.below)),
+			targetingBase: findOnly(data.repository.targetingBase)?.number,
+			above: toStackable(findOnly(data.repository.above)),
+		};
+	}
+
+	async addPullRequestsToStack(candidate: StackCandidate, numbers: number[]): Promise<number[]> {
+		if (numbers.length === 0) {
+			throw new Error('At least one pull request is required to add to a stack.');
+		}
+		const { octokit, remote } = await this.ensure();
+		const params = {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			headers: { 'X-GitHub-Api-Version': '2026-03-10' },
+		};
+		const stackNumber = candidate.stackNumber;
+		let data: unknown;
+		if (stackNumber !== undefined) {
+			({ data } = await octokit.call(() => octokit.api.request('POST /repos/{owner}/{repo}/stacks/{stack_number}/add', {
+				...params,
+				stack_number: stackNumber,
+				pull_requests: numbers,
+			})));
+		} else {
+			({ data } = await octokit.call(() => octokit.api.request('POST /repos/{owner}/{repo}/stacks', {
+				...params,
+				pull_requests: [candidate.parentPullRequestNumber, ...numbers],
+			})));
+		}
+		if (!isObject(data) || !Array.isArray(data.pull_requests) || data.pull_requests.length === 0) {
+			throw new Error('GitHub returned an invalid result when adding pull requests to a stack.');
+		}
+		const members = data.pull_requests.map((pr: unknown) => {
+			if (!isObject(pr) || typeof pr.number !== 'number') {
+				throw new Error('GitHub returned an invalid pull request stack entry.');
+			}
+			return pr.number;
+		});
+		this.notifyStackChanged(members);
+		return members;
+	}
+
+	/**
+	 * Finds the stack containing `pullRequestNumber`, and checks it still has exactly the pull requests the user acted
+	 * on, in order, so a change on GitHub since then is reported instead of acted on.
+	 */
+	private async getExpectedStack(pullRequestNumber: number, expectedPullRequests: readonly number[]):
+		Promise<{ number: number; pullRequests: { number: number; head?: { ref: string; sha: string } }[] }> {
+		const { octokit, remote } = await this.ensure();
+		const { data: stacks } = await octokit.call(() => octokit.api.request('GET /repos/{owner}/{repo}/stacks', {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			headers: STACK_API_HEADERS,
+			pull_request: pullRequestNumber,
+			per_page: 1,
+		}));
+		if (!Array.isArray(stacks) || stacks.length !== 1 || !isObject(stacks[0])
+			|| typeof stacks[0].number !== 'number' || !Array.isArray(stacks[0].pull_requests)
+			|| !stacks[0].pull_requests.some((pr: unknown) => isObject(pr) && pr.number === pullRequestNumber)) {
+			throw new Error(`Could not find the stack containing pull request #${pullRequestNumber}.`);
+		}
+		const pullRequests: unknown[] = stacks[0].pull_requests;
+		if (pullRequests.length !== expectedPullRequests.length
+			|| pullRequests.some((pr, index) => !isObject(pr) || pr.number !== expectedPullRequests[index])) {
+			throw new Error('The pull request stack has changed. Refresh the view and try again.');
+		}
+		return {
+			number: stacks[0].number,
+			pullRequests: pullRequests.map(pr => {
+				const { number, head } = pr as { number: number; head?: unknown };
+				return isObject(head) && typeof head.ref === 'string' && typeof head.sha === 'string'
+					? { number, head: { ref: head.ref, sha: head.sha } }
+					: { number };
+			}),
+		};
+	}
+
+	/**
+	 * Asks GitHub to rebase every pull request in the stack onto its base, and waits for the job to finish. The stack
+	 * must still have exactly `expectedPullRequests`. Resolves to `pending` if the job is still running after a few minutes.
+	 */
+	async rebaseStack(pullRequestNumber: number, expectedPullRequests: readonly number[]): Promise<StackRebaseOutcome> {
+		const stack = await this.getExpectedStack(pullRequestNumber, expectedPullRequests);
+		const before = stack.pullRequests.map(pr => {
+			if (!pr.head) {
+				throw new Error(`GitHub did not return the branch of pull request #${pr.number} in this stack.`);
+			}
+			return { number: pr.number, ref: pr.head.ref, sha: pr.head.sha };
+		});
+		const { octokit } = await this.ensure();
+		const { id: repositoryId } = await this.getMetadata();
+		const route = '/repositories/{repository_id}/stacks/{stack_number}/rebase';
+		const parameters = {
+			repository_id: repositoryId,
+			stack_number: stack.number,
+			headers: STACK_API_HEADERS,
+		};
+		const label = `stack ${stack.number} in repository ${repositoryId}`;
+		Logger.appendLine(`Requesting a rebase of ${label}: ${before.map(pr => `#${pr.number} ${pr.ref}@${pr.sha}`).join(', ')}`, this.id);
+		// The rebase API's responses are logged in full so its status values can be checked against what is parsed.
+		const parse = (request: string, httpStatus: unknown, body: unknown): StackRebaseStatus => {
+			let parsed: StackRebaseStatus | undefined;
+			try {
+				parsed = parseStackRebaseStatus(body);
+				return parsed;
+			} finally {
+				Logger.appendLine(`${request} for ${label} returned HTTP ${httpStatus ?? 'unknown'}, interpreted as ${parsed?.state ?? 'unrecognized'}: ${JSON.stringify(body)}`, this.id);
+			}
+		};
+		let status: StackRebaseStatus;
+		try {
+			// GitHub only rebases the stack if every pull request still has the head it had when the stack was checked.
+			const response = await octokit.call(() => octokit.api.request(`PUT ${route}`, {
+				...parameters,
+				expected_head_oid_by_pr_number: Object.fromEntries(before.map(pr => [pr.number, pr.sha])),
+			}));
+			if (response.headers?.location) {
+				Logger.appendLine(`PUT for ${label} returned the Location header ${response.headers.location}`, this.id);
+			}
+			status = parse('PUT', response.status, response.data);
+		} catch (error) {
+			// Like the async merge API, a rebase that is already running is reported as a conflict, which is then polled.
+			if (!isObject(error) || error.status !== 409 || !isObject(error.response)) {
+				if (isObject(error) && isObject(error.response)) {
+					Logger.appendLine(`PUT for ${label} failed with HTTP ${error.status}: ${JSON.stringify(error.response.data)}`, this.id);
+				}
+				throw error;
+			}
+			status = parse('PUT', error.status, error.response.data);
+			if (status.state !== 'pending') {
+				throw error;
+			}
+		}
+
+		const deadline = Date.now() + STACK_REBASE_TIMEOUT_MS;
+		while (status.state === 'pending') {
+			if (Date.now() >= deadline) {
+				Logger.appendLine(`Stopped waiting for the rebase of ${label} after ${STACK_REBASE_TIMEOUT_MS / 1000} seconds`, this.id);
+				return { status: 'pending', before };
+			}
+			await new Promise<void>(resolve => setTimeout(resolve, STACK_REBASE_POLL_INTERVAL_MS));
+			const response = await octokit.call(() => octokit.api.request(`GET ${route}`, parameters));
+			status = parse('GET', response.status, response.data);
+		}
+		if (status.state === 'failed') {
+			throw new Error(status.message);
+		}
+		return {
+			status: 'rebased',
+			before,
+			rebasedPullRequests: status.pullRequests.filter(pr => !pr.before || !pr.after || pr.before !== pr.after).map(pr => pr.number),
+		};
+	}
+
+	async unstackAll(pullRequestNumber: number, expectedPullRequests: readonly number[]): Promise<number[]> {
+		const { octokit, remote } = await this.ensure();
+		const stack = await this.getExpectedStack(pullRequestNumber, expectedPullRequests);
+		const result = await octokit.call(() => octokit.api.request('POST /repos/{owner}/{repo}/stacks/{stack_number}/unstack', {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			headers: STACK_API_HEADERS,
+			stack_number: stack.number,
+		}));
+		if (result.status === 204) {
+			this.notifyStackChanged(expectedPullRequests);
+			return [];
+		}
+		if (result.status !== 200 || !isObject(result.data) || !Array.isArray(result.data.pull_requests)
+			|| !result.data.pull_requests.every((pr: unknown) => isObject(pr) && typeof pr.number === 'number')) {
+			throw new Error('GitHub returned an invalid result when unstacking pull requests.');
+		}
+		const remaining = result.data.pull_requests.map((pr: { number: number }) => pr.number);
+		this.notifyStackChanged(expectedPullRequests);
+		return remaining;
 	}
 
 	async canGetProjectsNow(): Promise<boolean> {
@@ -839,13 +1477,17 @@ export class GitHubRepository extends Disposable {
 			});
 			Logger.debug(`Fetch issues with query - done`, this.id);
 
-			const issues: Issue[] = [];
+			let issues: Issue[] = [];
 			if (data && data.search.edges) {
-				await Promise.all(data.search.edges.map(async raw => {
+				// Preserve the order returned by the server (e.g. sort:created-desc).
+				// Using `Promise.all(map(async ... push))` would reorder results by completion time.
+				const parsed = await Promise.all(data.search.edges.map(async raw => {
 					if (raw.node.id) {
-						issues.push(await parseGraphQLIssue(raw.node, this));
+						return parseGraphQLIssue(raw.node, this);
 					}
+					return undefined;
 				}));
+				issues = parsed.filter((issue): issue is Issue => issue !== undefined);
 			}
 			return {
 				items: issues,
@@ -889,6 +1531,62 @@ export class GitHubRepository extends Disposable {
 		return this._getMaxItem(false);
 	}
 
+	/**
+	 * Returns the highest known issue or pull request number for this repository.
+	 * Issues and pull requests share the same number sequence on GitHub, so the
+	 * larger of the two latest items is an upper bound for any valid number.
+	 * Result is cached for a short TTL to avoid extra round-trips.
+	 */
+	private async getCachedMaxItemNumber(forceRefresh: boolean = false): Promise<number | undefined> {
+		const now = Date.now();
+		if (!forceRefresh && this._maxItemNumberCache && (now - this._maxItemNumberCache.fetchedAt) < GitHubRepository.MAX_ITEM_NUMBER_TTL_MS) {
+			return this._maxItemNumberCache.value;
+		}
+		if (this._maxItemNumberPromise) {
+			return this._maxItemNumberPromise;
+		}
+		this._maxItemNumberPromise = (async () => {
+			const [maxIssue, maxPr] = await Promise.all([this._getMaxItem(true), this._getMaxItem(false)]);
+			const max = Math.max(maxIssue ?? 0, maxPr ?? 0);
+			if (max > 0) {
+				this._maxItemNumberCache = { value: max, fetchedAt: Date.now() };
+				return max;
+			}
+			return undefined;
+		})();
+		try {
+			return await this._maxItemNumberPromise;
+		} finally {
+			this._maxItemNumberPromise = undefined;
+		}
+	}
+
+	/**
+	 * Returns false when `number` is implausibly higher than the latest known
+	 * issue/PR number for this repository. Used to short-circuit fetches for
+	 * numbers that came from arbitrary text (e.g. `#1234567890` in source code)
+	 * before they hit the network and produce noisy error telemetry.
+	 */
+	private async isPlausibleItemNumber(itemNumber: number): Promise<boolean> {
+		if (!Number.isFinite(itemNumber) || itemNumber <= 0) {
+			return false;
+		}
+		let max = await this.getCachedMaxItemNumber();
+		if (max === undefined) {
+			// Couldn't determine the max (e.g. network error); allow through.
+			return true;
+		}
+		if (itemNumber <= max + GitHubRepository.MAX_ITEM_NUMBER_BUFFER) {
+			return true;
+		}
+		// Number is above the cached max; refresh once before deciding to handle newly-created items.
+		max = await this.getCachedMaxItemNumber(true);
+		if (max === undefined) {
+			return true;
+		}
+		return itemNumber <= max + GitHubRepository.MAX_ITEM_NUMBER_BUFFER;
+	}
+
 	async getViewerPermission(): Promise<ViewerPermission> {
 		try {
 			Logger.debug(`Fetch viewer permission - enter`, this.id);
@@ -904,6 +1602,9 @@ export class GitHubRepository extends Disposable {
 			return parseGraphQLViewerPermission(data);
 		} catch (e) {
 			Logger.error(`Unable to fetch viewer permission: ${e}`, this.id);
+			if (isRateLimitError(e)) {
+				throw new RateLimitError();
+			}
 			return ViewerPermission.Unknown;
 		}
 	}
@@ -930,6 +1631,54 @@ export class GitHubRepository extends Disposable {
 			run_id: workflowRunId
 		});
 		return jobs.data.jobs;
+	}
+
+	async getCheckRunLogs(checkRunDatabaseId: number): Promise<string> {
+		Logger.debug(`Fetch check run logs - enter`, this.id);
+		const { octokit, remote } = await this.ensure();
+
+		// Try GitHub Actions logs first (works for Actions workflow runs)
+		try {
+			const result = await octokit.call(octokit.api.actions.downloadJobLogsForWorkflowRun, {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				job_id: checkRunDatabaseId,
+			});
+			Logger.debug(`Fetch check run logs via Actions API - done`, this.id);
+			return result.data as string;
+		} catch {
+			// Not a GitHub Actions job - fall through to Checks API
+		}
+
+		// Fall back to Checks API output (works for any GitHub App, e.g. Azure Pipelines)
+		try {
+			const result = await octokit.call(octokit.api.checks.get, {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				check_run_id: checkRunDatabaseId,
+			});
+			const output = result.data.output;
+			const parts: string[] = [];
+			if (output.title) {
+				parts.push(output.title);
+				parts.push('');
+			}
+			if (output.summary) {
+				parts.push(output.summary);
+				parts.push('');
+			}
+			if (output.text) {
+				parts.push(output.text);
+			}
+			if (parts.length === 0) {
+				return 'No log output available for this check run.';
+			}
+			Logger.debug(`Fetch check run logs via Checks API - done`, this.id);
+			return parts.join('\n');
+		} catch (e) {
+			Logger.error(`Unable to fetch check run logs: ${e}`, this.id);
+			throw e;
+		}
 	}
 
 	async fork(): Promise<string | undefined> {
@@ -1097,10 +1846,73 @@ export class GitHubRepository extends Disposable {
 		}
 	}
 
-	async getPullRequest(id: number, useCache: boolean = false): Promise<PullRequestModel | undefined> {
+	async getPullRequestPreview(number: number, showRepositoryName: boolean = false): Promise<PullRequestPreview> {
+		if (!Number.isSafeInteger(number) || number <= 0) {
+			throw new Error(`Invalid pull request number: ${number}`);
+		}
+		const { query, remote, schema } = await this.ensure();
+		type PreviewData = Omit<PullRequestPreview, 'author' | 'base' | 'head'> & {
+			author: GraphQLAccount | null;
+			baseRefName: string;
+			headRefName: string;
+			baseRepository: { owner: { login: string } };
+			headRepository: { owner: { login: string } } | null;
+		};
+		const { data } = await query<{ repository: { pullRequest: PreviewData | null } | null }>({
+			query: schema.PullRequestPreview,
+			variables: { owner: remote.owner, name: remote.repositoryName, number },
+		});
+		if (!data.repository?.pullRequest) {
+			throw new Error(`Unable to load pull request preview for ${remote.owner}/${remote.repositoryName}#${number}`);
+		}
+		// A preview must never populate the shared cache of actionable PR models.
+		const { author, baseRefName, headRefName, baseRepository, headRepository, ...preview } = data.repository.pullRequest;
+		return {
+			...preview,
+			author: parseAccount(author, this),
+			...getPullRequestBranchLabels(
+				remote.repositoryName,
+				{ owner: baseRepository.owner.login, ref: baseRefName },
+				headRepository ? { owner: headRepository.owner.login, ref: headRefName } : undefined,
+				showRepositoryName,
+			),
+		};
+	}
+
+	async getIssuePreview(number: number): Promise<IssuePreview> {
+		if (!Number.isSafeInteger(number) || number <= 0) {
+			throw new Error(`Invalid issue number: ${number}`);
+		}
+		const { query, remote, schema } = await this.ensure();
+		type PreviewData = Omit<IssuePreview, 'author' | 'isIssue'> & {
+			author: GraphQLAccount | null;
+		};
+		const { data } = await query<{ repository: { issue: PreviewData | null } | null }>({
+			query: schema.IssuePreview,
+			variables: { owner: remote.owner, name: remote.repositoryName, number },
+		});
+		if (!data.repository?.issue) {
+			throw new Error(`Unable to load issue preview for ${remote.owner}/${remote.repositoryName}#${number}`);
+		}
+		const { author, ...preview } = data.repository.issue;
+		return {
+			...preview,
+			author: parseAccount(author, this),
+			isIssue: true,
+		};
+	}
+
+	async getPullRequest(id: number, callerName: string, useCache: boolean = false, silent: boolean = false, loadMode: 'default' | 'overview' = 'default'): Promise<PullRequestModel | undefined> {
 		if (useCache && this._pullRequestModelsByNumber.has(id)) {
 			Logger.debug(`Using cached pull request model for ${id}`, this.id);
 			return this._pullRequestModelsByNumber.get(id)!.model;
+		}
+
+		// Explicit overview requests already identify a PR; the max-number lookup is
+		// only useful for speculative references extracted from text.
+		if (!Number.isSafeInteger(id) || id <= 0 || (loadMode === 'default' && !(await this.isPlausibleItemNumber(id)))) {
+			Logger.debug(`Skipping pull request fetch for implausible number ${id} (caller: ${callerName})`, this.id);
+			return;
 		}
 
 		try {
@@ -1121,11 +1933,42 @@ export class GitHubRepository extends Disposable {
 			}
 
 			Logger.debug(`Fetch pull request ${id} - done`, this.id);
-			const pr = this.createOrUpdatePullRequestModel(await parseGraphQLPullRequest(data.repository.pullRequest, this));
-			await pr.getLastUpdateTime(new Date(pr.item.updatedAt));
+			const pr = this.createOrUpdatePullRequestModel(await parseGraphQLPullRequest(data.repository.pullRequest, this), silent);
+			if (loadMode === 'default') {
+				await pr.getLastUpdateTime(new Date(pr.item.updatedAt));
+			}
+			let repoIds = GitHubRepository._succeededPullRequests.get(id);
+			if (!repoIds) {
+				repoIds = new Set();
+				GitHubRepository._succeededPullRequests.set(id, repoIds);
+			}
+			repoIds.add(this._id);
 			return pr;
 		} catch (e) {
 			Logger.error(`Unable to fetch PR: ${e}`, this.id);
+			const succeededRepos = GitHubRepository._succeededPullRequests.get(id);
+			const succeededInOtherRepo = succeededRepos ? succeededRepos.size > 0 && !succeededRepos.has(this._id) : false;
+			const properties: { succeededInOtherRepo: string; callerName: string; errorCode?: string } = {
+				succeededInOtherRepo: String(succeededInOtherRepo),
+				callerName
+			};
+			const errorCode = getErrorCode(e);
+			if (errorCode) {
+				properties.errorCode = errorCode;
+			}
+			/* __GDPR__
+				"pr.getPullRequestFailed" : {
+					"prNumber": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" },
+					"gitHubRepoCount": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" },
+					"succeededInOtherRepo": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" },
+					"errorCode": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" },
+					"callerName": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" }
+				}
+			*/
+			this.telemetry.sendTelemetryErrorEvent('pr.getPullRequestFailed', properties, {
+				prNumber: id,
+				gitHubRepoCount: GitHubRepository._allRepoIds.size
+			});
 			return;
 		}
 	}
@@ -1137,6 +1980,10 @@ export class GitHubRepository extends Disposable {
 				Logger.debug(`Using cached issue model for ${id}`, this.id);
 				return cached;
 			}
+		}
+		if (!(await this.isPlausibleItemNumber(id))) {
+			Logger.debug(`Skipping issue fetch for implausible number ${id}`, this.id);
+			return undefined;
 		}
 		try {
 			Logger.debug(`Fetch issue ${id} - enter`, this.id);
@@ -1233,7 +2080,15 @@ export class GitHubRepository extends Disposable {
 		return data.repository?.ref?.target.oid;
 	}
 
-	async listBranches(owner: string, repositoryName: string): Promise<string[]> {
+	private branchesCacheKey(owner: string, repositoryName: string): string {
+		return `${owner}/${repositoryName}`;
+	}
+
+	getCachedBranches(owner: string, repositoryName: string): string[] | undefined {
+		return this._branchesCache.get(this.branchesCacheKey(owner, repositoryName));
+	}
+
+	async listBranches(owner: string, repositoryName: string, prefix: string | undefined): Promise<string[]> {
 		const { query, remote, schema } = await this.ensure();
 		Logger.debug(`List branches for ${owner}/${repositoryName} - enter`, this.id);
 
@@ -1253,6 +2108,7 @@ export class GitHubRepository extends Disposable {
 						name: remote.repositoryName,
 						first: 100,
 						after: after,
+						query: prefix ? prefix : null,
 					},
 				});
 
@@ -1272,6 +2128,10 @@ export class GitHubRepository extends Disposable {
 		Logger.debug(`List branches for ${owner}/${repositoryName} - done`, this.id);
 		if (!branches.includes(defaultBranch)) {
 			branches.unshift(defaultBranch);
+		}
+		// Cache results for unprefixed queries
+		if (!prefix) {
+			this._branchesCache.set(this.branchesCacheKey(owner, repositoryName), branches);
 		}
 		return branches;
 	}
@@ -1365,11 +2225,14 @@ export class GitHubRepository extends Disposable {
 		let after: string | null = null;
 		let hasNextPage = false;
 		const ret: IAccount[] = [];
+		// Once we fall back to the legacy assignableUsers query, the cursors are not compatible
+		// with suggestedActors, so stay on the legacy query for the rest of the pagination.
+		let useLegacyAssignableUsers = false;
 
 		do {
 			try {
-				let result: { data: AssignableUsersResponse | SuggestedActorsResponse } | undefined;
-				if (schema.GetSuggestedActors) {
+				let result: { data: AssignableUsersResponse | SuggestedActorsResponse | null } | undefined;
+				if (schema.GetSuggestedActors && !useLegacyAssignableUsers) {
 					result = await query<SuggestedActorsResponse>({
 						query: schema.GetSuggestedActors,
 						variables: {
@@ -1401,12 +2264,19 @@ export class GitHubRepository extends Disposable {
 					}, true); // we ignore SAML errors here because this query can happen at startup
 				}
 
-				if (result.data.repository === null) {
+				if (result.data?.repository === null) {
 					Logger.error('Unexpected null repository when getting assignable users', this.id);
 					return [];
 				}
 
 				const users = (result.data as AssignableUsersResponse).repository?.assignableUsers ?? (result.data as SuggestedActorsResponse).repository?.suggestedActors;
+
+				// If we got assignableUsers back (either because we already used the legacy query, or
+				// because the legacy fallback kicked in inside query()), the cursor is incompatible with
+				// suggestedActors. Stay on the legacy query for subsequent pages.
+				if ((result.data as AssignableUsersResponse).repository?.assignableUsers) {
+					useLegacyAssignableUsers = true;
+				}
 
 				ret.push(
 					...(users?.nodes.map(node => {
@@ -1418,6 +2288,20 @@ export class GitHubRepository extends Disposable {
 				after = users?.pageInfo.endCursor;
 			} catch (e) {
 				Logger.debug(`Unable to fetch assignable users: ${e}`, this.id);
+				const properties: { errorCode?: string; usedSuggestedActors: string } = {
+					usedSuggestedActors: String(!!schema.GetSuggestedActors),
+				};
+				const errorCode = getErrorCode(e);
+				if (errorCode) {
+					properties.errorCode = errorCode;
+				}
+				/* __GDPR__
+					"pr.getAssignableUsersFailed" : {
+						"errorCode": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" },
+						"usedSuggestedActors": { "classification": "SystemMetaData", "purpose": "PerformanceAndHealth" }
+					}
+				*/
+				this.telemetry.sendTelemetryErrorEvent('pr.getAssignableUsersFailed', properties);
 				if (
 					e.graphQLErrors &&
 					e.graphQLErrors.length > 0 &&
@@ -1448,6 +2332,17 @@ export class GitHubRepository extends Disposable {
 			Logger.error(`Unable to cancel workflow run: ${e}`, this.id);
 			return false;
 		}
+	}
+
+	async approveWorkflowRun(workflowRunId: number): Promise<void> {
+		Logger.debug(`Approve workflow run - enter`, this.id);
+		const { octokit, remote } = await this.ensure();
+		await octokit.call(octokit.api.actions.approveWorkflowRun, {
+			owner: remote.owner,
+			repo: remote.repositoryName,
+			run_id: workflowRunId,
+		});
+		Logger.debug(`Approve workflow run - done`, this.id);
 	}
 
 	async getOrgTeamsCount(): Promise<number> {
@@ -1631,7 +2526,7 @@ export class GitHubRepository extends Disposable {
 			});
 		} catch (e) {
 			// There's an issue with the GetChecks that can result in SAML errors.
-			if (isSamlError(e)) {
+			if (isSamlError(e) || this.remote.isEnterprise) {
 				// There seems to be an issue with fetching status checks if you haven't SAML'd with every org you have
 				// The issue is specifically with the CheckSuite property. Make the query again, but without that property.
 				if (!captureUseFallbackChecks) {
@@ -1651,51 +2546,83 @@ export class GitHubRepository extends Disposable {
 		// We always fetch the status checks for only the last commit, so there should only be one node present
 		const statusCheckRollup = result.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup;
 
-		const checks: PullRequestChecks = !statusCheckRollup
-			? {
+		let checks: PullRequestChecks;
+		if (!statusCheckRollup) {
+			checks = {
 				state: CheckState.Success,
 				statuses: []
-			}
-			: {
-				state: this.mapStateAsCheckState(statusCheckRollup.state),
-				statuses: statusCheckRollup.contexts.nodes.map(context => {
-					if (isCheckRun(context)) {
-						return {
-							id: context.id,
-							url: context.checkSuite?.app?.url,
-							avatarUrl:
-								context.checkSuite?.app?.logoUrl &&
-								getAvatarWithEnterpriseFallback(
-									context.checkSuite.app.logoUrl,
-									undefined,
-									this.remote.isEnterprise,
-								),
-							state: this.mapStateAsCheckState(context.conclusion),
-							description: context.title,
-							context: context.name,
-							workflowName: context.checkSuite?.workflowRun?.workflow.name,
-							event: context.checkSuite?.workflowRun?.event,
-							targetUrl: context.detailsUrl,
-							isRequired: context.isRequired,
-						};
-					} else {
-						return {
-							id: context.id,
-							url: context.targetUrl ?? undefined,
-							avatarUrl: context.avatarUrl
-								? getAvatarWithEnterpriseFallback(context.avatarUrl, undefined, this.remote.isEnterprise)
-								: undefined,
-							state: this.mapStateAsCheckState(context.state),
-							description: context.description,
-							context: context.context,
-							workflowName: undefined,
-							event: undefined,
-							targetUrl: context.targetUrl,
-							isRequired: context.isRequired,
-						};
-					}
-				}),
 			};
+		} else {
+			const dedupedStatuses = this.deduplicateStatusChecks(statusCheckRollup.contexts.nodes.map(context => {
+				if (isCheckRun(context)) {
+					return {
+						id: context.id,
+						databaseId: context.databaseId,
+						url: context.checkSuite?.app?.url,
+						avatarUrl:
+							context.checkSuite?.app?.logoUrl &&
+							getAvatarWithEnterpriseFallback(
+								context.checkSuite.app.logoUrl,
+								undefined,
+								this.remote.isEnterprise,
+							),
+						state: this.mapStateAsCheckState(context.conclusion),
+						description: context.title,
+						context: context.name,
+						workflowName: context.checkSuite?.workflowRun?.workflow.name,
+						event: context.checkSuite?.workflowRun?.event,
+						targetUrl: context.detailsUrl,
+						isRequired: context.isRequired,
+						isCheckRun: true,
+					};
+				} else {
+					return {
+						id: context.id,
+						databaseId: undefined,
+						url: context.targetUrl ?? undefined,
+						avatarUrl: context.avatarUrl
+							? getAvatarWithEnterpriseFallback(context.avatarUrl, undefined, this.remote.isEnterprise)
+							: undefined,
+						state: this.mapStateAsCheckState(context.state),
+						description: context.description,
+						context: context.context,
+						workflowName: undefined,
+						event: undefined,
+						targetUrl: context.targetUrl,
+						isRequired: context.isRequired,
+						isCheckRun: false,
+					};
+				}
+			}));
+
+			checks = {
+				state: this.computeOverallCheckState(dedupedStatuses),
+				statuses: dedupedStatuses
+			};
+		}
+
+		// Workflows triggered from forks (e.g. by first-time contributors) can sit in an
+		// "awaiting approval" state where GitHub has created the workflow run but no check
+		// runs yet. These don't appear in the statusCheckRollup, which would otherwise leave
+		// the PR with no reported checks (surfaced as "Unknown"). Surface them as pending so
+		// the status reflects that something is waiting.
+		const checkSuites = result.data.repository.pullRequest.commits.nodes[0].commit.checkSuites?.nodes;
+		const awaitingApprovalStatuses = this.computeAwaitingApprovalStatuses(
+			checkSuites,
+			checks.statuses,
+			result.data.repository.pullRequest.url,
+		);
+		if (awaitingApprovalStatuses.length) {
+			checks.statuses = checks.statuses.concat(awaitingApprovalStatuses);
+			checks.state = this.computeOverallCheckState(checks.statuses);
+		}
+		const workflowRunIdsAwaitingApproval = (checkSuites ?? [])
+			.filter(isWorkflowRunAwaitingApproval)
+			.map(suite => suite.workflowRun?.databaseId)
+			.filter((id): id is number => typeof id === 'number');
+		if (workflowRunIdsAwaitingApproval.length) {
+			checks.workflowRunIdsAwaitingApproval = workflowRunIdsAwaitingApproval;
+		}
 
 		let reviewRequirement: PullRequestReviewRequirement | null = null;
 		const rule = result.data.repository.pullRequest.baseRef?.refUpdateRule;
@@ -1707,6 +2634,7 @@ export class GitHubRepository extends Disposable {
 					checks.state = CheckState.Pending;
 					checks.statuses.push({
 						id: '',
+						databaseId: undefined,
 						url: undefined,
 						avatarUrl: undefined,
 						state: CheckState.Pending,
@@ -1715,7 +2643,8 @@ export class GitHubRepository extends Disposable {
 						workflowName: undefined,
 						event: undefined,
 						targetUrl: prUrl,
-						isRequired: true
+						isRequired: true,
+						isCheckRun: false
 					});
 				}
 			}
@@ -1769,5 +2698,262 @@ export class GitHubRepository extends Disposable {
 		}
 
 		return CheckState.Unknown;
+	}
+
+	/**
+	 * Deduplicate status checks by context (check name).
+	 * When a check is re-run on the same commit (e.g., when a PR is closed and reopened),
+	 * GitHub's API returns all check run instances. This method keeps only one entry per
+	 * check context, preferring pending/running checks over completed ones, and the most
+	 * recent completed check when all are completed.
+	 */
+	private deduplicateStatusChecks(statuses: PullRequestCheckStatus[]): PullRequestCheckStatus[] {
+		const statusByContext = new Map<string, PullRequestCheckStatus>();
+
+		for (const status of statuses) {
+			// Include event and workflowName in the key so that checks from different
+			// workflow events (e.g. "push" vs "pull_request") or different workflows
+			// are not incorrectly merged during deduplication.
+			const key = `${status.context}\0${status.event ?? ''}\0${status.workflowName ?? ''}`;
+			const existing = statusByContext.get(key);
+			if (!existing) {
+				statusByContext.set(key, status);
+				continue;
+			}
+
+			// Prefer pending/unknown checks over completed ones (they represent the latest run)
+			const existingIsPending = existing.state === CheckState.Pending || existing.state === CheckState.Unknown;
+			const currentIsPending = status.state === CheckState.Pending || status.state === CheckState.Unknown;
+
+			if (currentIsPending && !existingIsPending) {
+				// Current is pending, existing is completed - prefer current
+				statusByContext.set(key, status);
+			} else if (!currentIsPending && existingIsPending) {
+				// Current is completed, existing is pending - keep existing
+				continue;
+			} else {
+				// Both are same type (both pending or both completed)
+				// Prefer the one with a higher ID (more recent), as GitHub IDs are monotonically increasing
+				if (status.id > existing.id) {
+					statusByContext.set(key, status);
+				}
+			}
+		}
+
+		return Array.from(statusByContext.values());
+	}
+
+	/**
+	 * Compute the overall check state from individual status checks.
+	 * - If any check has failed, the overall state is failure
+	 * - If any check is pending/unknown (and none have failed), the overall state is pending
+	 * - If all checks are successful or neutral/skipped, the overall state is success
+	 */
+	private computeOverallCheckState(statuses: PullRequestCheckStatus[]): CheckState {
+		if (statuses.length === 0) {
+			return CheckState.Success;
+		}
+
+		let hasFailure = false;
+		let hasPending = false;
+
+		for (const status of statuses) {
+			if (status.state === CheckState.Failure) {
+				hasFailure = true;
+			} else if (status.state === CheckState.Pending || status.state === CheckState.Unknown) {
+				hasPending = true;
+			}
+		}
+
+		if (hasFailure) {
+			return CheckState.Failure;
+		}
+		if (hasPending) {
+			return CheckState.Pending;
+		}
+		return CheckState.Success;
+	}
+
+	/**
+	 * Build synthetic pending statuses for workflow runs that are awaiting approval
+	 * (typically for pull requests from forks). Such runs exist as check suites but have
+	 * not produced any check runs yet, so they are absent from the statusCheckRollup.
+	 * Only suites that aren't already represented by an existing status are included, to
+	 * avoid duplicating checks that GitHub has already reported.
+	 */
+	private computeAwaitingApprovalStatuses(
+		checkSuites: CheckSuiteForRollup[] | undefined,
+		existingStatuses: PullRequestCheckStatus[],
+		prUrl: string,
+	): PullRequestCheckStatus[] {
+		if (!checkSuites?.length) {
+			return [];
+		}
+
+		const existingWorkflowNames = new Set(
+			existingStatuses.map(status => status.workflowName).filter((name): name is string => !!name),
+		);
+
+		const awaitingApproval: PullRequestCheckStatus[] = [];
+		for (const suite of checkSuites) {
+			// A suite that is waiting or has only been requested and hasn't concluded is
+			// awaiting approval before it can run.
+			const isWaiting = suite.conclusion === null && (suite.status === 'WAITING' || suite.status === 'REQUESTED');
+			if (!isWaiting && !isWorkflowRunAwaitingApproval(suite)) {
+				continue;
+			}
+
+			const workflowName = suite.workflowRun?.workflow.name;
+			if (workflowName && existingWorkflowNames.has(workflowName)) {
+				continue;
+			}
+
+			awaitingApproval.push({
+				id: `awaiting-approval:${workflowName ?? awaitingApproval.length}`,
+				databaseId: undefined,
+				url: suite.app?.url,
+				avatarUrl:
+					suite.app?.logoUrl &&
+					getAvatarWithEnterpriseFallback(suite.app.logoUrl, undefined, this.remote.isEnterprise),
+				state: CheckState.Pending,
+				description: vscode.l10n.t('Waiting for approval'),
+				context: workflowName ?? vscode.l10n.t('Workflow awaiting approval'),
+				workflowName,
+				event: suite.workflowRun?.event,
+				targetUrl: prUrl,
+				isRequired: false,
+				isCheckRun: true,
+			});
+		}
+
+		return awaitingApproval;
+	}
+
+	/**
+	 * Upload a file to GitHub via the mobile upload policy API. Returns a markdown
+	 * snippet appropriate for embedding in an issue/PR comment.
+	 */
+	public async uploadFile(uri: vscode.Uri, fileName: string): Promise<string> {
+		// Guard against very large files: check size before reading the bytes into memory.
+		let fileSize: number | undefined;
+		try {
+			const stat = await vscode.workspace.fs.stat(uri);
+			fileSize = stat.size;
+		} catch {
+			// Fall through; readFile will surface a more specific error if needed.
+		}
+		if (fileSize !== undefined && fileSize > MAX_UPLOAD_SIZE_BYTES) {
+			throw new Error(`File "${fileName}" is too large to upload (${Math.round(fileSize / (1024 * 1024))} MB). The maximum allowed size is ${MAX_UPLOAD_SIZE_BYTES / (1024 * 1024)} MB.`);
+		}
+
+		const fileBytes = await vscode.workspace.fs.readFile(uri);
+		return this.uploadFileBytes(fileBytes, fileName);
+	}
+
+	/**
+	 * Upload a file's raw bytes to GitHub via the mobile upload policy API.
+	 * Returns a markdown snippet appropriate for embedding in an issue/PR comment.
+	 */
+	public async uploadFileBytes(fileBytes: Uint8Array, fileName: string): Promise<string> {
+		if (fileBytes.byteLength > MAX_UPLOAD_SIZE_BYTES) {
+			throw new Error(`File "${fileName}" is too large to upload (${Math.round(fileBytes.byteLength / (1024 * 1024))} MB). The maximum allowed size is ${MAX_UPLOAD_SIZE_BYTES / (1024 * 1024)} MB.`);
+		}
+		const contentType = guessContentType(fileName);
+
+		const { octokit } = await this.ensure();
+		const metadata = await this.getMetadata();
+		const repositoryId = metadata.id;
+
+		// Step 1: Get upload policy
+		const policyResponse = await octokit.api.request('POST /mobile/upload/policy', {
+			name: fileName,
+			size: fileBytes.byteLength,
+			content_type: contentType,
+			repository_id: repositoryId,
+			headers: { accept: 'application/json' },
+		});
+		const policy = policyResponse.data as {
+			upload_url: string;
+			form: Record<string, string>;
+			asset: { id: number; name: string; href: string };
+			asset_upload_url: string;
+		};
+
+		// Step 2: Upload bytes to the storage location returned by the policy.
+		// Pass the Uint8Array directly to Blob to avoid an extra full-size copy.
+		const formData = new FormData();
+		for (const [key, value] of Object.entries(policy.form)) {
+			formData.append(key, value);
+		}
+		// The DOM Blob types require Uint8Array<ArrayBuffer>, but vscode.workspace.fs.readFile
+		// returns Uint8Array<ArrayBufferLike>. The runtime accepts it, so cast via unknown to avoid a copy.
+		formData.append('file', new Blob([fileBytes as unknown as BlobPart], { type: contentType }), policy.asset.name);
+		const s3Response = await fetch(policy.upload_url, { method: 'POST', body: formData });
+		if (s3Response.status !== 204 && s3Response.status !== 201 && s3Response.status !== 200) {
+			throw new Error(`Storage upload failed with status ${s3Response.status}`);
+		}
+
+		// Step 3: Confirm the upload with GitHub
+		await octokit.api.request(`PUT ${policy.asset_upload_url}`, {
+			headers: { accept: 'application/json' },
+		});
+
+		const url = policy.asset.href;
+		const safeName = escapeMarkdownLinkText(fileName);
+		if (contentType.startsWith('image/')) {
+			return `![${safeName}](${url})`;
+		}
+		if (contentType.startsWith('video/')) {
+			return url;
+		}
+		return `[${safeName}](${url})`;
+	}
+}
+
+const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+/**
+ * GitHub Actions concludes the suite of a workflow run that needs a maintainer's approval
+ * (e.g. for a pull request from a first-time contributor) as `ACTION_REQUIRED`.
+ */
+function isWorkflowRunAwaitingApproval(suite: CheckSuiteForRollup): boolean {
+	return !!suite.workflowRun && suite.conclusion === 'ACTION_REQUIRED';
+}
+
+/**
+ * Escape characters that would break a markdown link's text segment (`[text](url)`).
+ * Filenames may legally contain `[`, `]`, `\`, etc., which can corrupt the rendered link.
+ */
+function escapeMarkdownLinkText(text: string): string {
+	return text.replace(/([\\\[\]`])/g, '\\$1');
+}
+
+function guessContentType(fileName: string): string {
+	const lastDot = fileName.lastIndexOf('.');
+	const ext = lastDot >= 0 ? fileName.substring(lastDot).toLowerCase() : '';
+	switch (ext) {
+		case '.png': return 'image/png';
+		case '.jpg':
+		case '.jpeg': return 'image/jpeg';
+		case '.gif': return 'image/gif';
+		case '.webp': return 'image/webp';
+		case '.svg': return 'image/svg+xml';
+		case '.bmp': return 'image/bmp';
+		case '.heic': return 'image/heic';
+		case '.mp4': return 'video/mp4';
+		case '.mov': return 'video/quicktime';
+		case '.webm': return 'video/webm';
+		case '.pdf': return 'application/pdf';
+		case '.zip': return 'application/zip';
+		case '.gz': return 'application/gzip';
+		case '.tar': return 'application/x-tar';
+		case '.txt': return 'text/plain';
+		case '.md': return 'text/markdown';
+		case '.json': return 'application/json';
+		case '.log': return 'text/plain';
+		case '.docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+		case '.xlsx': return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+		case '.pptx': return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+		default: return 'application/octet-stream';
 	}
 }

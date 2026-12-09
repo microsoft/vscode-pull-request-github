@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { basename } from 'path';
+import * as yaml from 'js-yaml';
 import * as vscode from 'vscode';
 import { CurrentIssue } from './currentIssue';
 import { IssueCompletionProvider } from './issueCompletionProvider';
@@ -20,6 +21,7 @@ import {
 	ISSUE_COMPLETIONS,
 	ISSUES_SETTINGS_NAMESPACE,
 	USER_COMPLETIONS,
+	WORKING_BASE_BRANCH,
 } from '../common/settingKeys';
 import { editQuery } from '../common/settingsUtils';
 import { ITelemetry } from '../common/telemetry';
@@ -56,17 +58,17 @@ import {
 	PermalinkInfo,
 	pushAndCreatePR,
 	USER_EXPRESSION,
+	YamlIssueTemplate,
 } from './util';
-import { truncate } from '../common/utils';
 import { OctokitCommon } from '../github/common';
-import { CopilotRemoteAgentManager } from '../github/copilotRemoteAgent';
 import { FolderRepositoryManager, PullRequestDefaults } from '../github/folderRepositoryManager';
 import { IProject } from '../github/interface';
 import { IssueModel } from '../github/issueModel';
 import { IssueOverviewPanel } from '../github/issueOverview';
+import { openIssueOrPullRequestOnGitHub } from '../github/openOnGitHub';
+import { PullRequestModel } from '../github/pullRequestModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
 import { ISSUE_OR_URL_EXPRESSION, parseIssueExpressionOutput } from '../github/utils';
-import { chatCommand } from '../lm/utils';
 import { ReviewManager } from '../view/reviewManager';
 import { ReviewsManager } from '../view/reviewsManager';
 import { PRNode } from '../view/treeNodes/pullRequestNode';
@@ -75,7 +77,6 @@ const CREATING_ISSUE_FROM_FILE_CONTEXT = 'issues.creatingFromFile';
 
 export class IssueFeatureRegistrar extends Disposable {
 	private static readonly ID = 'IssueFeatureRegistrar';
-	private _stateManager: StateManager;
 	private _newIssueCache: NewIssueCache;
 
 	private createIssueInfo:
@@ -93,10 +94,9 @@ export class IssueFeatureRegistrar extends Disposable {
 		private reviewsManager: ReviewsManager,
 		private context: vscode.ExtensionContext,
 		private telemetry: ITelemetry,
-		private copilotRemoteAgentManager: CopilotRemoteAgentManager,
+		private readonly _stateManager: StateManager
 	) {
 		super();
-		this._stateManager = new StateManager(gitAPI, this.manager, this.context);
 		this._newIssueCache = new NewIssueCache(context);
 	}
 
@@ -139,19 +139,6 @@ export class IssueFeatureRegistrar extends Disposable {
 			*/
 					this.telemetry.sendTelemetryEvent('issue.createIssueFromClipboard');
 					return this.createTodoIssueClipboard();
-				},
-				this,
-			),
-		);
-		this._register(
-			vscode.commands.registerCommand(
-				'issue.startCodingAgentFromTodo',
-				(todoInfo?: { document: vscode.TextDocument; lineNumber: number; line: string; insertIndex: number; range: vscode.Range }) => {
-					/* __GDPR__
-						"issue.startCodingAgentFromTodo" : {}
-					*/
-					this.telemetry.sendTelemetryEvent('issue.startCodingAgentFromTodo');
-					return this.startCodingAgentFromTodo(todoInfo);
 				},
 				this,
 			),
@@ -307,6 +294,47 @@ export class IssueFeatureRegistrar extends Disposable {
 			*/
 				this.telemetry.sendTelemetryEvent('issue.openIssue');
 				return this.openIssue(issueModel);
+			}),
+		);
+		this._register(
+			vscode.commands.registerCommand('issue.openIssueOnGitHub', async () => {
+				const editor = vscode.window.activeTextEditor;
+				if (!editor) {
+					vscode.window.showWarningMessage(vscode.l10n.t('No active editor. Open a file and place the cursor on an issue reference.'));
+					return;
+				}
+
+				const document = editor.document;
+				const position = editor.selection.active;
+
+				const wordRange = document.getWordRangeAtPosition(position, ISSUE_OR_URL_EXPRESSION);
+				if (!wordRange) {
+					vscode.window.showWarningMessage(vscode.l10n.t('No issue reference found at cursor position.'));
+					return;
+				}
+
+				const word = document.getText(wordRange);
+				const match = word.match(ISSUE_OR_URL_EXPRESSION);
+				const parsed = parseIssueExpressionOutput(match);
+
+				if (!parsed) {
+					vscode.window.showWarningMessage(vscode.l10n.t('Invalid issue reference.'));
+					return;
+				}
+
+				const folderManager = this.manager.getManagerForFile(document.uri) ?? this.manager.folderManagers[0];
+				if (!folderManager) {
+					vscode.window.showWarningMessage(vscode.l10n.t('No repository found for current file.'));
+					return;
+				}
+
+				const issue = await getIssue(this._stateManager, folderManager, word, parsed);
+				if (!issue) {
+					vscode.window.showWarningMessage(vscode.l10n.t('Unable to resolve issue.'));
+					return;
+				}
+
+				return this.openIssue(issue);
 			}),
 		);
 		this._register(
@@ -524,7 +552,6 @@ export class IssueFeatureRegistrar extends Disposable {
 				return openCodeLink(issueModel, this.manager);
 			}),
 		);
-		const chatCommandID = chatCommand();
 		this._register(
 			vscode.commands.registerCommand('issue.chatSummarizeIssue', (issue: any) => {
 				if (!(issue instanceof IssueModel || issue instanceof PRNode)) {
@@ -535,11 +562,13 @@ export class IssueFeatureRegistrar extends Disposable {
 			*/
 				this.telemetry.sendTelemetryEvent('issue.chatSummarizeIssue');
 				if (issue instanceof IssueModel) {
-					commands.executeCommand(chatCommandID, vscode.l10n.t('@githubpr Summarize issue {0}/{1}#{2}', issue.remote.owner, issue.remote.repositoryName, issue.number));
+					commands.executeCommand(commands.NEW_CHAT, { inputValue: vscode.l10n.t('Summarize issue {0}/{1}#{2}', issue.remote.owner, issue.remote.repositoryName, issue.number) });
+					commands.executeCommand(commands.SHOW_CHAT);
 				} else {
 					const pullRequestModel = issue.pullRequestModel;
 					const remote = pullRequestModel.githubRepository.remote;
-					commands.executeCommand(chatCommandID, vscode.l10n.t('@githubpr Summarize pull request {0}/{1}#{2}', remote.owner, remote.repositoryName, pullRequestModel.number));
+					commands.executeCommand(commands.NEW_CHAT, { inputValue: vscode.l10n.t('Summarize pull request {0}/{1}#{2}', remote.owner, remote.repositoryName, pullRequestModel.number) });
+					commands.executeCommand(commands.SHOW_CHAT);
 				}
 			}),
 		);
@@ -552,7 +581,8 @@ export class IssueFeatureRegistrar extends Disposable {
 				"issue.chatSuggestFix" : {}
 			*/
 				this.telemetry.sendTelemetryEvent('issue.chatSuggestFix');
-				commands.executeCommand(chatCommandID, vscode.l10n.t('@githubpr Find a fix for issue {0}/{1}#{2}', issue.remote.owner, issue.remote.repositoryName, issue.number));
+				commands.executeCommand(commands.NEW_CHAT, { inputValue: vscode.l10n.t('Find a fix for issue {0}/{1}#{2}', issue.remote.owner, issue.remote.repositoryName, issue.number) });
+				commands.executeCommand(commands.SHOW_CHAT);
 			}),
 		);
 		this._register(vscode.commands.registerCommand('issues.configureIssuesViewlet', async () => {
@@ -576,12 +606,9 @@ export class IssueFeatureRegistrar extends Disposable {
 			this._register(
 				vscode.languages.registerHoverProvider('*', new UserHoverProvider(this.manager, this.telemetry)),
 			);
-			const todoProvider = new IssueTodoProvider(this.context, this.copilotRemoteAgentManager);
+			const todoProvider = new IssueTodoProvider(this.context);
 			this._register(
 				vscode.languages.registerCodeActionsProvider('*', todoProvider, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
-			);
-			this._register(
-				vscode.languages.registerCodeLensProvider('*', todoProvider),
 			);
 		});
 	}
@@ -740,9 +767,11 @@ export class IssueFeatureRegistrar extends Disposable {
 				...options,
 				title: template.title,
 				body: template.body,
+				labels: template.labels,
+				assignees: template.assignees,
 			};
 		}
-		this.makeNewIssueFile(uri, options);
+		await this.makeNewIssueFile(uri, options);
 	}
 
 	async createIssueFromFile() {
@@ -796,7 +825,11 @@ export class IssueFeatureRegistrar extends Disposable {
 
 	openIssue(issueModel: any) {
 		if (issueModel instanceof IssueModel) {
-			return vscode.env.openExternal(vscode.Uri.parse(issueModel.html_url));
+			return openIssueOrPullRequestOnGitHub(
+				vscode.Uri.parse(issueModel.html_url),
+				issueModel instanceof PullRequestModel ? 'pullRequest' : 'issue',
+				this.telemetry,
+			);
 		}
 		return undefined;
 	}
@@ -810,7 +843,7 @@ export class IssueFeatureRegistrar extends Disposable {
 		let githubRepository = issueModel.githubRepository;
 		let remote = issueModel.remote;
 		if (!repoManager) {
-			repoManager = await this.chooseRepo(vscode.l10n.t('Choose which repository you want to work on this isssue in.'));
+			repoManager = await this.chooseRepo(vscode.l10n.t('Choose which repository you want to work on this issue in.'));
 			if (!repoManager) {
 				return;
 			}
@@ -825,10 +858,40 @@ export class IssueFeatureRegistrar extends Disposable {
 			}
 		}
 
+		// Determine whether to checkout the default branch based on workingBaseBranch setting
+		const workingBaseBranchConfig = vscode.workspace.getConfiguration(ISSUES_SETTINGS_NAMESPACE).get<string>(WORKING_BASE_BRANCH);
+		let checkoutDefaultBranch = false;
+
+		if (workingBaseBranchConfig === 'defaultBranch') {
+			checkoutDefaultBranch = true;
+		} else if (workingBaseBranchConfig === 'prompt') {
+			const currentBranchName = repoManager.repository.state.HEAD?.name;
+			const defaults = await repoManager.getPullRequestDefaults();
+			const defaultBranchName = defaults.base;
+
+			if (!currentBranchName) {
+				// If we can't determine the current branch, default to the default branch
+				checkoutDefaultBranch = true;
+			} else if (currentBranchName === defaultBranchName) {
+				// If already on the default branch, no need to prompt
+				checkoutDefaultBranch = false;
+			} else {
+				const choice = await vscode.window.showQuickPick([currentBranchName, defaultBranchName], {
+					placeHolder: vscode.l10n.t('Which branch should be used as the base for the new issue branch?'),
+				});
+				if (choice === undefined) {
+					// User cancelled the prompt
+					return;
+				}
+				checkoutDefaultBranch = choice === defaultBranchName;
+			}
+		}
+		// else workingBaseBranchConfig === 'currentBranch', checkoutDefaultBranch remains false
+
 		await this._stateManager.setCurrentIssue(
 			repoManager,
 			new CurrentIssue(issueModel, repoManager, this._stateManager, remoteNameResult.remote, needsBranchPrompt),
-			true
+			checkoutDefaultBranch
 		);
 	}
 
@@ -1001,6 +1064,36 @@ export class IssueFeatureRegistrar extends Disposable {
 		if (matches && matches.length === 2 && (await this._stateManager.getUserMap(document.uri)).has(matches[1])) {
 			assignees = [matches[1]];
 		}
+
+		// Auto-assign to current user if they are assignable in the repository
+		const folderManager = this.manager.getManagerForFile(document.uri);
+		if (folderManager) {
+			try {
+				// Get the GitHub repository for the document
+				const githubRepository = folderManager.gitHubRepositories[0];
+				if (githubRepository) {
+					const currentUser = await folderManager.getCurrentUser(githubRepository);
+					if (currentUser?.login) {
+						// Check if the current user is assignable in this repository
+						const assignableUsers = await folderManager.getAssignableUsers();
+						const assignableUsersForRemote = assignableUsers[githubRepository.remote.remoteName] || [];
+						const isAssignable = assignableUsersForRemote.some(user => user.login === currentUser.login);
+						if (isAssignable) {
+							// Add current user to assignees if not already included
+							if (!assignees) {
+								assignees = [currentUser.login];
+							} else if (!assignees.includes(currentUser.login)) {
+								assignees.push(currentUser.login);
+							}
+						}
+					}
+				}
+			} catch (error) {
+				// If we can't get the current user or assignable users, just continue without auto-assignment
+				Logger.debug(`Failed to auto-assign current user: ${error}`, IssueFeatureRegistrar.ID);
+			}
+		}
+
 		let title: string | undefined;
 		const body: string | undefined = await this.createTodoIssueBody(newIssue, issueBody);
 
@@ -1029,7 +1122,7 @@ export class IssueFeatureRegistrar extends Disposable {
 			quickInput.busy = true;
 			this.createIssueInfo = { document, newIssue, lineNumber, insertIndex };
 
-			this.makeNewIssueFile(document.uri, { title, body, assignees });
+			await this.makeNewIssueFile(document.uri, { title, body, assignees });
 			quickInput.busy = false;
 			quickInput.hide();
 		});
@@ -1060,7 +1153,7 @@ export class IssueFeatureRegistrar extends Disposable {
 		await vscode.workspace.fs.delete(bodyPath);
 		const assigneeLine = `${ASSIGNEES} ${options?.assignees && options.assignees.length > 0 ? options.assignees.map(value => '@' + value).join(', ') + ' ' : ''
 			}`;
-		const labelLine = `${LABELS} `;
+		const labelLine = `${LABELS} ${options?.labels && options.labels.length > 0 ? options.labels.join(', ') + ' ' : ''}`;
 		const milestoneLine = `${MILESTONE} `;
 		const projectsLine = `${PROJECTS} `;
 		const cached = this._newIssueCache.get();
@@ -1207,14 +1300,14 @@ ${options?.body ?? ''}\n
 		return choice?.repo;
 	}
 
-	private async chooseTemplate(folderManager: FolderRepositoryManager): Promise<{ title: string | undefined, body: string | undefined } | undefined> {
+	private async chooseTemplate(folderManager: FolderRepositoryManager): Promise<IssueTemplate | undefined> {
 		const templateUris = await folderManager.getIssueTemplates();
 		if (templateUris.length === 0) {
-			return { title: undefined, body: undefined };
+			return { title: undefined, body: undefined, labels: undefined, assignees: undefined, name: undefined, about: undefined };
 		}
 
 		interface IssueChoice extends vscode.QuickPickItem {
-			template: { title: string | undefined, body: string | undefined } | undefined;
+			template: IssueTemplate | undefined;
 		}
 		const templates = await Promise.all(
 			templateUris
@@ -1240,7 +1333,7 @@ ${options?.body ?? ''}\n
 		});
 		choices.push({
 			label: vscode.l10n.t('Blank issue'),
-			template: { title: undefined, body: undefined }
+			template: { title: undefined, body: undefined, labels: undefined, assignees: undefined, name: undefined, about: undefined }
 		});
 
 		const selectedTemplate = await vscode.window.showQuickPick(choices, {
@@ -1251,11 +1344,84 @@ ${options?.body ?? ''}\n
 	}
 
 	private getDataFromTemplate(template: string): IssueTemplate {
+		// Try to parse as YAML first (YAML templates have a different structure)
+		try {
+			const parsed = yaml.load(template);
+			// Check if it looks like a YAML issue template (has name and body fields)
+			if (parsed && typeof parsed === 'object' && (parsed as YamlIssueTemplate).name && (parsed as YamlIssueTemplate).body) {
+				// This is a YAML template
+				return this.parseYamlTemplate(parsed as YamlIssueTemplate);
+			}
+		} catch (e) {
+			// Not a valid YAML, continue to Markdown parsing
+		}
+
+		// Parse as Markdown frontmatter template
 		const title = template.match(/title:\s*(.*)/)?.[1]?.replace(/^["']|["']$/g, '');
 		const name = template.match(/name:\s*(.*)/)?.[1]?.replace(/^["']|["']$/g, '');
 		const about = template.match(/about:\s*(.*)/)?.[1]?.replace(/^["']|["']$/g, '');
+		const labelsMatch = template.match(/labels:\s*(.*)/)?.[1];
+		const labels = labelsMatch ? labelsMatch.split(',').map(label => label.trim()).filter(label => label) : undefined;
+		const assigneesMatch = template.match(/assignees:\s*(.*)/)?.[1];
+		const assignees = assigneesMatch ? assigneesMatch.split(',').map(assignee => assignee.trim()).filter(assignee => assignee) : undefined;
 		const body = template.match(/---([\s\S]*)---([\s\S]*)/)?.[2];
-		return { title, name, about, body };
+		return { title, name, about, labels, assignees, body };
+	}
+
+	private parseYamlTemplate(parsed: YamlIssueTemplate): IssueTemplate {
+		const name = parsed.name;
+		const about = parsed.description || parsed.about;
+		const title = parsed.title;
+
+		// Extract labels and assignees from YAML
+		const labels = parsed.labels && Array.isArray(parsed.labels) ? parsed.labels : undefined;
+		const assignees = parsed.assignees && Array.isArray(parsed.assignees) ? parsed.assignees : undefined;
+
+		// Convert YAML body fields to markdown
+		let body = '';
+		if (parsed.body && Array.isArray(parsed.body)) {
+			for (const field of parsed.body) {
+				if (field.type === 'markdown' && field.attributes?.value) {
+					body += field.attributes.value + '\n\n';
+				} else if (field.type === 'textarea' && field.attributes?.label) {
+					body += `## ${field.attributes.label}\n\n`;
+					if (field.attributes.description) {
+						body += `${field.attributes.description}\n\n`;
+					}
+					if (field.attributes.placeholder) {
+						body += `${field.attributes.placeholder}\n\n`;
+					} else if (field.attributes.value) {
+						body += `${field.attributes.value}\n\n`;
+					}
+				} else if (field.type === 'input' && field.attributes?.label) {
+					body += `## ${field.attributes.label}\n\n`;
+					if (field.attributes.description) {
+						body += `${field.attributes.description}\n\n`;
+					}
+					if (field.attributes.placeholder) {
+						body += `${field.attributes.placeholder}\n\n`;
+					}
+				} else if (field.type === 'dropdown' && field.attributes?.label) {
+					body += `## ${field.attributes.label}\n\n`;
+					if (field.attributes.description) {
+						body += `${field.attributes.description}\n\n`;
+					}
+					if (field.attributes.options && Array.isArray(field.attributes.options)) {
+						body += field.attributes.options.map((opt: string | { label?: string }) => typeof opt === 'string' ? `- ${opt}` : `- ${opt.label || ''}`).join('\n') + '\n\n';
+					}
+				} else if (field.type === 'checkboxes' && field.attributes?.label) {
+					body += `## ${field.attributes.label}\n\n`;
+					if (field.attributes.description) {
+						body += `${field.attributes.description}\n\n`;
+					}
+					if (field.attributes.options && Array.isArray(field.attributes.options)) {
+						body += field.attributes.options.map((opt: { label?: string } | string) => `- [ ] ${typeof opt === 'string' ? opt : opt.label || ''}`).join('\n') + '\n\n';
+					}
+				}
+			}
+		}
+
+		return { title, name, about, labels, assignees, body: body.trim() || undefined };
 	}
 
 	private async doCreateIssue(
@@ -1364,7 +1530,12 @@ ${options?.body ?? ''}\n
 								await vscode.env.clipboard.writeText(issue.html_url);
 								break;
 							case openIssue:
-								await IssueOverviewPanel.createOrShow(this.telemetry, this.context.extensionUri, constFolderManager, issue);
+								const identity = {
+									owner: issue.remote.owner,
+									repo: issue.remote.repositoryName,
+									number: issue.number
+								};
+								await IssueOverviewPanel.createOrShow(this.telemetry, this.context.extensionUri, constFolderManager, identity, issue);
 								break;
 						}
 					});
@@ -1440,10 +1611,21 @@ ${options?.body ?? ''}\n
 		}
 	}
 
-	private getMarkdownLinkText(): string | undefined {
+	private getMarkdownLinkText(range?: vscode.Range | vscode.NotebookRange): string | undefined {
 		if (!vscode.window.activeTextEditor) {
 			return undefined;
 		}
+
+		// If a specific range is provided (e.g., from a gutter click), use that
+		// Note: NotebookRange is excluded because getText() only accepts vscode.Range
+		if (range && !(range instanceof vscode.NotebookRange)) {
+			const text = vscode.window.activeTextEditor.document.getText(range);
+			if (text) {
+				return text;
+			}
+		}
+
+		// Otherwise fall back to the current selection
 		let editorSelection: vscode.Range | undefined = vscode.window.activeTextEditor.selection;
 		if (editorSelection.start.line !== editorSelection.end.line) {
 			editorSelection = new vscode.Range(
@@ -1466,8 +1648,13 @@ ${options?.body ?? ''}\n
 		const links = await this.getPermalinkWithError(repositoriesManager, includeRange, true, context);
 		const withPermalinks: (PermalinkInfo & { permalink: string })[] = links.filter((link): link is PermalinkInfo & { permalink: string } => !!link.permalink);
 
-		if (withPermalinks.length === 1) {
-			const selection = this.getMarkdownLinkText();
+		// Only use selection text when the context is from a gutter click (not a vscode.Uri) or editor selection,
+		// not when from a file tab context menu (context is just a vscode.Uri).
+		const firstContext = context.length > 0 ? context[0] : undefined;
+		const contextIsFromTab = firstContext instanceof vscode.Uri;
+
+		if (withPermalinks.length === 1 && !contextIsFromTab) {
+			const selection = this.getMarkdownLinkText(withPermalinks[0].range);
 			if (selection) {
 				return vscode.env.clipboard.writeText(`[${selection.trim()}](${withPermalinks[0].permalink})`);
 			}
@@ -1485,35 +1672,6 @@ ${options?.body ?? ''}\n
 			return vscode.env.openExternal(vscode.Uri.parse(withPermalinks[0].permalink));
 		}
 		return undefined;
-	}
-
-	async startCodingAgentFromTodo(todoInfo?: { document: vscode.TextDocument; lineNumber: number; line: string; insertIndex: number; range: vscode.Range }) {
-		if (!todoInfo) {
-			return;
-		}
-
-		const { document, line, insertIndex } = todoInfo;
-		const todoText = line.substring(insertIndex).trim();
-		if (!todoText) {
-			vscode.window.showWarningMessage(vscode.l10n.t('No task description found in TODO comment'));
-			return;
-		}
-
-		const relativePath = vscode.workspace.asRelativePath(document.uri);
-		const prompt = vscode.l10n.t('Work on TODO: {0} (from {1})', todoText, relativePath);
-		return vscode.window.withProgress({
-			location: vscode.ProgressLocation.Notification,
-			title: vscode.l10n.t('Delegating \'{0}\' to coding agent', truncate(todoText, 20))
-		}, async (_progress) => {
-			try {
-				await this.copilotRemoteAgentManager.commandImpl({
-					userPrompt: prompt,
-					source: 'todo'
-				});
-			} catch (error) {
-				vscode.window.showErrorMessage(vscode.l10n.t('Failed to start coding agent session: {0}', error.message));
-			}
-		});
 	}
 
 	async assignToCodingAgent(issueModel: any) {

@@ -53,6 +53,14 @@ export interface Remote {
 	readonly isReadOnly: boolean;
 }
 
+export interface Worktree {
+	readonly name: string;
+	readonly path: string;
+	readonly ref: string;
+	readonly main: boolean;
+	readonly detached: boolean;
+}
+
 export { Status } from './api1';
 
 export interface Change {
@@ -71,11 +79,13 @@ export interface RepositoryState {
 	readonly HEAD: Branch | undefined;
 	readonly remotes: Remote[];
 	readonly submodules: Submodule[];
+	readonly worktrees?: Worktree[];
 	readonly rebaseCommit: Commit | undefined;
 
 	readonly mergeChanges: Change[];
 	readonly indexChanges: Change[];
 	readonly workingTreeChanges: Change[];
+	readonly untrackedChanges?: Change[];
 
 	readonly onDidChange: Event<void>;
 }
@@ -91,6 +101,7 @@ export interface CommitOptions {
 	signoff?: boolean;
 	signCommit?: boolean;
 	empty?: boolean;
+	noVerify?: boolean;
 }
 
 export interface FetchOptions {
@@ -201,6 +212,8 @@ export interface Repository {
 	fetch(remote?: string, ref?: string, depth?: number): Promise<void>;
 	pull(unshallow?: boolean): Promise<void>;
 	push(remoteName?: string, branchName?: string, setUpstream?: boolean): Promise<void>;
+	pushRefWithLease?(remote: string, branch: string, newSha: string, expectedSha: string): Promise<void>;
+	getRemoteRefs?(remote: string, opts?: { heads?: boolean; tags?: boolean }): Promise<Ref[]>;
 
 	blame(path: string): Promise<string>;
 	log(options?: LogOptions): Promise<Commit[]>;
@@ -209,6 +222,15 @@ export interface Repository {
 	add(paths: string[]): Promise<void>;
 	merge(ref: string): Promise<void>;
 	mergeAbort(): Promise<void>;
+	rebase?(upstream: string, options?: { onto?: string; rebaseMerges?: boolean }): Promise<void>;
+	rebaseAbort?(): Promise<void>;
+	/** Continues an in-progress rebase after its conflicts have been resolved and staged. */
+	rebaseContinue?(): Promise<void>;
+	updateRef?(ref: string, newSha: string, oldSha: string): Promise<void>;
+	resetKeep?(ref: string): Promise<void>;
+
+	createWorktree?(options?: { path?: string; commitish?: string; branch?: string }): Promise<string>;
+	deleteWorktree?(path: string, options?: { force?: boolean }): Promise<void>;
 }
 
 /**
@@ -240,11 +262,12 @@ export interface IGit {
 
 	registerPostCommitCommandsProvider?(provider: PostCommitCommandsProvider): Disposable;
 	getRepositoryWorkspace?(uri: Uri): Promise<Uri[] | null>;
+	openWorktreeRepository?(uri: Uri): Promise<Repository | null>;
 	clone?(uri: Uri, options?: CloneOptions): Promise<Uri | null>;
 }
 
 export interface TitleAndDescriptionProvider {
-	provideTitleAndDescription(context: { commitMessages: string[], patches: string[] | { patch: string, fileUri: string, previousFileUri?: string }[], issues?: { reference: string, content: string }[], template?: string }, token: CancellationToken): Promise<{ title: string, description?: string } | undefined>;
+	provideTitleAndDescription(context: { commitMessages: string[], patches: string[] | { patch: string, fileUri: string, previousFileUri?: string }[], issues?: { reference: string, content: string }[], template?: string, compareBranch?: string }, token: CancellationToken): Promise<{ title: string, description?: string } | undefined>;
 }
 
 export interface ReviewerComments {

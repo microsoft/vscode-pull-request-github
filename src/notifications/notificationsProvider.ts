@@ -8,14 +8,14 @@ import { NotificationTreeItem } from './notificationItem';
 import { AuthProvider } from '../common/authentication';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
-import { EXPERIMENTAL_NOTIFICATIONS_PAGE_SIZE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
+import { CHAT_SETTINGS_NAMESPACE, DISABLE_AI_FEATURES, EXPERIMENTAL_NOTIFICATIONS_PAGE_SIZE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { OctokitCommon } from '../github/common';
 import { CredentialStore, GitHub } from '../github/credentials';
 import { Issue, Notification, NotificationSubjectType } from '../github/interface';
 import { IssueModel } from '../github/issueModel';
 import { PullRequestModel } from '../github/pullRequestModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
-import { hasEnterpriseUri, parseNotification } from '../github/utils';
+import { parseNotification } from '../github/utils';
 import { concatAsyncIterable } from '../lm/tools/toolsUtils';
 
 export interface INotifications {
@@ -31,61 +31,50 @@ export interface INotificationPriority {
 	readonly priorityReasoning: string | undefined;
 }
 
+export function isSameNotificationSource(first: GitHub | undefined, second: GitHub | undefined): boolean {
+	return first === second || (!!first && !!second
+		&& first.serverUri.toString() === second.serverUri.toString()
+		&& first.session?.account.id === second.session?.account.id);
+}
+
 export class NotificationsProvider extends Disposable {
 	private static readonly ID = 'NotificationsProvider';
-	private _authProvider: AuthProvider | undefined;
 
 	constructor(
 		private readonly _credentialStore: CredentialStore,
 		private readonly _repositoriesManager: RepositoriesManager
 	) {
 		super();
-		const setAuthProvider = () => {
-			if (_credentialStore.isAuthenticated(AuthProvider.githubEnterprise) && hasEnterpriseUri()) {
-				this._authProvider = AuthProvider.githubEnterprise;
-			} else if (_credentialStore.isAuthenticated(AuthProvider.github)) {
-				this._authProvider = AuthProvider.github;
-			}
-		};
-		setAuthProvider();
-		this._register(
-			_credentialStore.onDidChangeSessions(_ => {
-				setAuthProvider();
-			})
-		);
 	}
 
-	private _getGitHub(): GitHub | undefined {
-		return (this._authProvider !== undefined) ?
-			this._credentialStore.getHub(this._authProvider) :
-			undefined;
-	}
-
-	public async markAsRead(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
+	/**
+	 * The account whose notifications are shown. Notifications are fetched from a single account at a time.
+	 */
+	public getSource(): GitHub | undefined {
+		const enterprise = this._credentialStore.getHub(AuthProvider.githubEnterprise);
+		const github = this._credentialStore.getHub(AuthProvider.github);
+		// An enterprise session can exist without any enterprise repositories in the workspace,
+		// so only prefer it when a workspace repository is hosted on that enterprise server.
+		if (enterprise && this._repositoriesManager.folderManagers.some(folderManager =>
+			folderManager.gitHubRepositories.some(repo => repo.remote.isEnterprise && repo.remote.matchesServerUri(enterprise.serverUri)))) {
+			return enterprise;
 		}
-		await gitHub.octokit.call(gitHub.octokit.api.activity.markThreadAsRead, {
-			thread_id: Number(notificationIdentifier.threadId)
+		return github ?? enterprise;
+	}
+
+	public async markAsRead(source: GitHub, threadId: string): Promise<void> {
+		await source.octokit.call(source.octokit.api.activity.markThreadAsRead, {
+			thread_id: Number(threadId)
 		});
 	}
 
-	public async markAsDone(notificationIdentifier: { threadId: string, notificationKey: string }): Promise<void> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
-		}
-		await gitHub.octokit.call(gitHub.octokit.api.activity.markThreadAsDone, {
-			thread_id: Number(notificationIdentifier.threadId)
+	public async markAsDone(source: GitHub, threadId: string): Promise<void> {
+		await source.octokit.call(source.octokit.api.activity.markThreadAsDone, {
+			thread_id: Number(threadId)
 		});
 	}
 
-	public async getNotifications(before: string, page: number): Promise<INotifications | undefined> {
-		const gitHub = this._getGitHub();
-		if (gitHub === undefined) {
-			return undefined;
-		}
+	public async getNotifications(gitHub: GitHub, before: string, page: number): Promise<INotifications | undefined> {
 		if (this._repositoriesManager.folderManagers.length === 0) {
 			return undefined;
 		}
@@ -137,6 +126,9 @@ export class NotificationsProvider extends Disposable {
 	}
 
 	async getNotificationsPriority(notifications: NotificationTreeItem[]): Promise<INotificationPriority[]> {
+		if (vscode.workspace.getConfiguration(CHAT_SETTINGS_NAMESPACE).get<boolean>(DISABLE_AI_FEATURES, false)) {
+			return [];
+		}
 		const notificationBatchSize = 5;
 		const notificationBatches: NotificationTreeItem[][] = [];
 		for (let i = 0; i < notifications.length; i += notificationBatchSize) {

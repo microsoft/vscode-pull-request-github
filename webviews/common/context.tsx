@@ -5,14 +5,48 @@
 
 import { createContext } from 'react';
 import { getState, setState, updateState } from './cache';
+import { COMMENT_TEXTAREA_ID, REVEAL_TIMELINE_EVENT, SELECT_MERGE_METHOD_EVENT } from './constants';
+import emitter from './events';
 import { getMessageHandler, MessageHandler } from './message';
-import { CloseResult, OpenCommitChangesArgs } from '../../common/views';
+import { CloseResult, DescriptionResult, OpenCommitChangesArgs, OpenLocalFileArgs } from '../../common/views';
 import { IComment } from '../../src/common/comment';
 import { EventType, ReviewEvent, SessionLinkInfo, TimelineEvent } from '../../src/common/timelineEvent';
-import { IProjectItem, MergeMethod, ReadyForReview } from '../../src/github/interface';
-import { CancelCodingAgentReply, ChangeAssigneesReply, DeleteReviewResult, MergeArguments, MergeResult, ProjectItemsReply, PullRequest, SubmitReviewReply } from '../../src/github/views';
+import { IProjectItem, MergeMethod, PullRequestCheckStatus, PullRequestMergeabilityResult, ReadyForReview, StackAutoMerge } from '../../src/github/interface';
+import { ApproveWorkflowRunsArgs, ApproveWorkflowRunsReply, CancelCodingAgentReply, ChangeAssigneesReply, ChangeBaseReply, ConvertToDraftReply, CreateRecommendedStackArgs, DeleteCommentReply, DeleteReviewResult, FileUploadCompletedMessage, MergeArguments, MergeResult, MergeStackArgs, OpenCheckDetailsArgs, OverviewItemPreview, ProjectItemsReply, PullRequest, ReadyForReviewReply, ReviewType, StackMergeResult, SubmitReviewArgs, SubmitReviewReply, UnstackAllResult, UpdateStackAutoMergeArgs, UpdateStackResult, UploadFilesReply } from '../../src/github/views';
+
+/**
+ * Encode a {@linkcode Uint8Array} as a base64 string. Uses fixed-size chunks to
+ * keep the conversion linear in time and avoid huge intermediate string
+ * allocations when handling large clipboard payloads.
+ */
+function bytesToBase64(bytes: Uint8Array): string {
+	const chunkSize = 0x8000;
+	const parts: string[] = [];
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		const chunk = bytes.subarray(i, i + chunkSize);
+		parts.push(String.fromCharCode.apply(null, chunk as unknown as number[]));
+	}
+	return btoa(parts.join(''));
+}
+
+// Keep in sync with MAX_UPLOAD_SIZE_BYTES on the extension host.
+const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024;
+
+const REVIEW_COMMANDS: Record<ReviewType, string> = {
+	[ReviewType.Comment]: 'pr.submit',
+	[ReviewType.Approve]: 'pr.approve',
+	[ReviewType.RequestChanges]: 'pr.request-changes',
+};
 
 export class PRContext {
+	public preview: OverviewItemPreview | undefined;
+	public onPreviewChange: ((preview: OverviewItemPreview | undefined) => void) | null = null;
+	/**
+	 * A review that the extension is submitting for a menu command, until `pr.append-review` says it is done. Reloading
+	 * the pull request replaces its state, which would otherwise stop showing the review in progress.
+	 */
+	private _submittingReview: { url: string; type: ReviewType } | undefined;
+
 	constructor(
 		public pr: PullRequest | undefined = getState(),
 		public onchange: ((ctx: PullRequest | undefined) => void) | null = null,
@@ -31,9 +65,17 @@ export class PRContext {
 	public setDescription = (description: string) =>
 		this.postMessage({ command: 'pr.edit-description', args: { text: description } });
 
+	/** Collapses or expands the description, and remembers it for the next pull request or issue that is opened. */
+	public setDescriptionCollapsed = (collapsed: boolean) => {
+		this.updatePR({ isDescriptionCollapsed: collapsed });
+		return this.postMessage({ command: 'pr.set-description-collapsed', args: collapsed });
+	};
+
 	public checkout = () => this.postMessage({ command: 'pr.checkout' });
 
 	public openChanges = (openToTheSide?: boolean) => this.postMessage({ command: 'pr.open-changes', args: { openToTheSide } });
+
+	public viewChanges = () => this.postMessage({ command: 'pr.view-changes' });
 
 	public copyPrLink = () => this.postMessage({ command: 'pr.copy-prlink' });
 
@@ -53,19 +95,11 @@ export class PRContext {
 
 	public gotoChangesSinceReview = () => this.postMessage({ command: 'pr.gotoChangesSinceReview' });
 
-	public refresh = async () =>{
-		if (this.pr) {
-			this.pr.busy = true;
-		}
-		this.updatePR(this.pr);
-		await this.postMessage({ command: 'pr.refresh' });
-		if (this.pr) {
-			this.pr.busy = false;
-		}
-		this.updatePR(this.pr);
-	};
+	/** The Refresh button shows the progress, so that refreshing doesn't end the progress of other actions. */
+	public refresh = () => this.postMessage({ command: 'pr.refresh' });
 
-	public checkMergeability = () => this.postMessage({ command: 'pr.checkMergeability' });
+	public checkMergeability = (): Promise<PullRequestMergeabilityResult> =>
+		this.postMessage({ command: 'pr.checkMergeability' });
 
 	public changeEmail = async (current: string) => {
 		const newEmail = await this.postMessage({ command: 'pr.change-email', args: current });
@@ -77,9 +111,38 @@ export class PRContext {
 		return result;
 	};
 
-	public openOnGitHub = () => this.postMessage({ command: 'pr.openOnGitHub' });
+	public mergeStack = (method: MergeMethod, upTo?: number): Promise<StackMergeResult> =>
+		this.postMessage({ command: 'pr.merge-stack', args: { method, upTo } satisfies MergeStackArgs });
 
-	public deleteBranch = () => this.postMessage({ command: 'pr.deleteBranch' });
+	public unstackAll = (): Promise<UnstackAllResult> =>
+		this.postMessage({ command: 'pr.unstack-all' });
+
+	public updateStack = (): Promise<UpdateStackResult> =>
+		this.postMessage({ command: 'pr.update-stack' });
+
+	public createRecommendedStack = async (pullRequests: number[]): Promise<void> => {
+		await this.postMessage({ command: 'pr.create-recommended-stack', args: { pullRequests } satisfies CreateRecommendedStackArgs });
+		// The stack replaces the recommendation once the extension reloads it.
+		this.updatePR({ stackRecommendation: null });
+	};
+
+	public dismissStackRecommendation = async (): Promise<void> => {
+		this.updatePR({ stackRecommendation: null });
+		await this.postMessage({ command: 'pr.dismiss-stack-recommendation' });
+	};
+
+	public openOnGitHub = () => this.postMessage({
+		command: 'pr.openOnGitHub',
+		args: this.preview ? { url: this.preview.url } : undefined,
+	});
+
+	public deleteBranch = async () => {
+		const result = await this.postMessage({ command: 'pr.deleteBranch' });
+		if (result?.command === 'pr.deleteBranch') {
+			this.handleMessage(result);
+		}
+		return result;
+	};
 
 	public revert = async () => {
 		this.updatePR({ busy: true });
@@ -91,7 +154,16 @@ export class PRContext {
 
 	public readyForReviewAndMerge = (args: { mergeMethod: MergeMethod }): Promise<ReadyForReview> => this.postMessage({ command: 'pr.readyForReviewAndMerge', args });
 
+	public convertToDraft = (): Promise<ConvertToDraftReply> => this.postMessage({ command: 'pr.convertToDraft' });
+
 	public addReviewers = () => this.postMessage({ command: 'pr.change-reviewers' });
+	public addReviewerCopilot = () => this.postMessage({ command: 'pr.add-reviewer-copilot' });
+	public changeBaseBranch = async () => {
+		const result: ChangeBaseReply = await this.postMessage({ command: 'pr.change-base-branch' });
+		if (result?.base) {
+			this.updatePR({ base: result.base, events: result.events });
+		}
+	};
 	public changeProjects = (): Promise<ProjectItemsReply> => this.postMessage({ command: 'pr.change-projects' });
 	public removeProject = (project: IProjectItem) => this.postMessage({ command: 'pr.remove-project', args: project });
 	public addMilestone = () => this.postMessage({ command: 'pr.add-milestone' });
@@ -103,7 +175,10 @@ export class PRContext {
 	public create = () => this.postMessage({ command: 'pr.open-create' });
 
 	public deleteComment = async (args: { id: number; pullRequestReviewId?: number }) => {
-		await this.postMessage({ command: 'pr.delete-comment', args });
+		const reply: DeleteCommentReply = await this.postMessage({ command: 'pr.delete-comment', args });
+		if (!reply.deleted) {
+			return;
+		}
 		const { pr } = this;
 		if (!pr) {
 			throw new Error('Unexpectedly no pull request when trying to delete comment');
@@ -135,6 +210,12 @@ export class PRContext {
 	public editComment = (args: { comment: IComment; text: string }) =>
 		this.postMessage({ command: 'pr.edit-comment', args });
 
+	public generateDescription = (): Promise<DescriptionResult> =>
+		this.postMessage({ command: 'pr.generate-description' });
+
+	public cancelGenerateDescription = () =>
+		this.postMessage({ command: 'pr.cancel-generate-description' });
+
 	public updateDraft = (id: number, body: string) => {
 		const pullRequest = getState();
 		const pendingCommentDrafts = pullRequest.pendingCommentDrafts || Object.create(null);
@@ -145,20 +226,125 @@ export class PRContext {
 		this.updatePR({ pendingCommentDrafts: pendingCommentDrafts });
 	};
 
-	private async submitReviewCommand(command: string, body: string) {
+	public submitReview = async (type: ReviewType, body: string, addAttestation: boolean = false): Promise<void> => {
 		try {
-			const result: SubmitReviewReply = await this.postMessage({ command, args: body });
-			return this.appendReview(result);
+			const result: SubmitReviewReply = await this.postMessage({ command: REVIEW_COMMANDS[type], args: { body, addAttestation } satisfies SubmitReviewArgs });
+			this.appendReview(result);
 		} catch (error) {
-			return this.updatePR({ busy: false });
+			this.updatePR({ busy: false });
+		}
+	};
+
+	private _uploadCompletionHandlers: Map<string, (message: FileUploadCompletedMessage) => void> = new Map();
+
+	/**
+	 * Asks the host to prompt the user for files to upload.
+	 *
+	 * @param insertPlaceholders called once with the textual placeholders to insert into the textarea
+	 * @param replacePlaceholder called as each upload finishes (or fails) to replace the placeholder with the resulting markdown (or remove it on error)
+	 */
+	public uploadFiles = async (
+		insertPlaceholders: (placeholders: string) => void,
+		replacePlaceholder: (placeholder: string, markdownOrEmpty: string) => void,
+	) => {
+		const result: UploadFilesReply | undefined = await this.postMessage({ command: 'pr.upload-files' });
+		this._registerUploadHandlers(result, insertPlaceholders, replacePlaceholder);
+	};
+
+	/**
+	 * Send a list of files (typically from a clipboard paste or drop) to the host for upload.
+	 */
+	public uploadPastedFiles = async (
+		files: readonly File[],
+		insertPlaceholders: (placeholders: string) => void,
+		replacePlaceholder: (placeholder: string, markdownOrEmpty: string) => void,
+	) => {
+		if (files.length === 0) {
+			return;
+		}
+		const oversized = files.find(f => f.size > MAX_UPLOAD_SIZE_BYTES);
+		if (oversized) {
+			const limitMb = MAX_UPLOAD_SIZE_BYTES / (1024 * 1024);
+			const sizeMb = Math.round(oversized.size / (1024 * 1024));
+			void this.postMessage({
+				command: 'alert',
+				args: `File "${oversized.name || 'pasted-file'}" is too large to upload (${sizeMb} MB). The maximum allowed size is ${limitMb} MB.`,
+			});
+			return;
+		}
+		const fileArgs = await Promise.all(files.map(async file => {
+			const buffer = new Uint8Array(await file.arrayBuffer());
+			const bytesBase64 = bytesToBase64(buffer);
+			return { name: file.name || 'pasted-file', type: file.type ?? '', bytesBase64 };
+		}));
+		const result: UploadFilesReply | undefined = await this.postMessage({
+			command: 'pr.upload-pasted-files',
+			args: { files: fileArgs },
+		});
+		this._registerUploadHandlers(result, insertPlaceholders, replacePlaceholder);
+	};
+
+	private _registerUploadHandlers(
+		result: UploadFilesReply | undefined,
+		insertPlaceholders: (placeholders: string) => void,
+		replacePlaceholder: (placeholder: string, markdownOrEmpty: string) => void,
+	) {
+		if (!result || !result.uploads || result.uploads.length === 0) {
+			return;
+		}
+		const placeholdersText = result.uploads.map(u => u.placeholder).join('\n');
+		insertPlaceholders(placeholdersText);
+		for (const upload of result.uploads) {
+			this._uploadCompletionHandlers.set(upload.placeholder, message => {
+				if (message.error) {
+					replacePlaceholder(message.placeholder, '');
+					this.postMessage({ command: 'alert', args: `Failed to upload ${message.name}: ${message.error}` });
+				} else {
+					replacePlaceholder(message.placeholder, message.markdown ?? '');
+				}
+			});
 		}
 	}
 
-	public requestChanges = (body: string) => this.submitReviewCommand('pr.request-changes', body);
+	/**
+	 * Convenience wrapper that uploads files into the current pending comment text in the PR state.
+	 */
+	public uploadFilesIntoPendingComment = () => {
+		return this.uploadFiles(
+			placeholders => this._appendToPendingComment(placeholders),
+			(placeholder, markdown) => this._replaceInPendingComment(placeholder, markdown),
+		);
+	};
 
-	public approve = (body: string) => this.submitReviewCommand('pr.approve', body);
+	/**
+	 * Convenience wrapper that uploads pasted files into the current pending comment text.
+	 */
+	public uploadPastedFilesIntoPendingComment = (files: readonly File[]) => {
+		return this.uploadPastedFiles(
+			files,
+			placeholders => this._appendToPendingComment(placeholders),
+			(placeholder, markdown) => this._replaceInPendingComment(placeholder, markdown),
+		);
+	};
 
-	public submit = (body: string) => this.submitReviewCommand('pr.submit', body);
+	private _appendToPendingComment(placeholders: string) {
+		const current = this.pr?.pendingCommentText ?? '';
+		const separator = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+		this.updatePR({ pendingCommentText: `${current}${separator}${placeholders}\n` });
+	}
+
+	private _replaceInPendingComment(placeholder: string, markdown: string) {
+		const current = this.pr?.pendingCommentText ?? '';
+		this.updatePR({ pendingCommentText: current.replace(placeholder, markdown) });
+	}
+
+	private completeFileUpload(message: FileUploadCompletedMessage) {
+		const handler = this._uploadCompletionHandlers.get(message.placeholder);
+		if (handler) {
+			this._uploadCompletionHandlers.delete(message.placeholder);
+			handler(message);
+		}
+	}
 
 	public deleteReview = async () => {
 		try {
@@ -173,6 +359,7 @@ export class PRContext {
 				// Update the PR state to reflect the deleted review
 				state.busy = false;
 				state.pendingCommentText = '';
+				state.pendingReviewSummaryText = '';
 				state.pendingCommentDrafts = {};
 				// Remove the deleted review from events
 				state.events = eventsWithoutPendingReview;
@@ -218,17 +405,17 @@ export class PRContext {
 		this.updatePR({ labels });
 	};
 
-	public applyPatch = async (comment: IComment) => {
+	public applyPatch = (comment: IComment): Promise<void> =>
 		this.postMessage({ command: 'pr.apply-patch', args: { comment } });
-	};
 
 	private appendReview(reply: SubmitReviewReply) {
 		const { pr: state } = this;
 		if (!state) {
 			throw new Error('Unexpectedly no pull request when trying to append review');
 		}
-		const { events, reviewers, reviewedEvent } = reply;
+		const { events, additionalEvents, reviewers, reviewedEvent } = reply;
 		state.busy = false;
+		state.pendingReviewType = undefined;
 		if (!events) {
 			this.updatePR(state);
 			return;
@@ -236,12 +423,43 @@ export class PRContext {
 		if (reviewers) {
 			state.reviewers = reviewers;
 		}
-		state.events = events.length === 0 ? [...state.events, reviewedEvent] : events;
+		// If the caller sent a fresh full timeline (`events.length > 0`), replace state
+		// with it. Otherwise append `additionalEvents` (if any) followed by the review.
+		state.events = events.length === 0
+			? [...state.events, ...(additionalEvents ?? []), reviewedEvent]
+			: events;
 		if (reviewedEvent.event === EventType.Reviewed) {
 			state.currentUserReviewState = reviewedEvent.state;
 		}
 		state.pendingCommentText = '';
-		state.pendingReviewType = undefined;
+		state.pendingReviewSummaryText = '';
+		state.pendingAttestation = false;
+		this.updatePR(state);
+	}
+
+	private readyForReviewComplete(reply: ReadyForReviewReply) {
+		const { pr: state } = this;
+		if (!state) {
+			throw new Error('Unexpectedly no pull request when trying to ready for review');
+		}
+		const { isDraft, reviewEvent, reviewers } = reply;
+		state.busy = false;
+		state.isDraft = isDraft;
+		if (!reviewEvent) {
+			this.updatePR(state);
+			return;
+		}
+		if (reviewers) {
+			state.reviewers = reviewers;
+		}
+		state.events = [...state.events, reviewEvent];
+		if (reviewEvent.event === EventType.Reviewed) {
+			state.currentUserReviewState = reviewEvent.state;
+		}
+		if (reply.autoMerge !== undefined) {
+			state.autoMerge = reply.autoMerge;
+			state.autoMergeMethod = state.defaultMergeMethod;
+		}
 		this.updatePR(state);
 	}
 
@@ -266,6 +484,11 @@ export class PRContext {
 		this.updatePR(state);
 	}
 
+	public updateStackAutoMerge = async (args: UpdateStackAutoMergeArgs): Promise<void> => {
+		const stackAutoMerge: StackAutoMerge | null = await this.postMessage({ command: 'pr.update-stack-automerge', args });
+		this.updatePR({ stackAutoMerge });
+	};
+
 	public updateBranch = async () => {
 		const { pr: state } = this;
 		if (!state) {
@@ -274,52 +497,80 @@ export class PRContext {
 		const result: Partial<PullRequest> = await this.postMessage({ command: 'pr.update-branch' });
 		state.events = result.events ?? state.events;
 		state.mergeable = result.mergeable ?? state.mergeable;
+		state.canUpdateBranch = result.canUpdateBranch ?? state.canUpdateBranch;
 		this.updatePR(state);
 	};
 
 	public dequeue = async () => {
-		const { pr: state } = this;
-		if (!state) {
+		const { pr } = this;
+		if (!pr) {
 			throw new Error('Unexpectedly no pull request when trying to dequeue');
 		}
-		const isDequeued = await this.postMessage({ command: 'pr.dequeue' });
-		if (isDequeued) {
-			state.mergeQueueEntry = undefined;
+		const isDequeued: boolean = await this.postMessage({ command: 'pr.dequeue' });
+		if (isDequeued && this.isStillShown(pr)) {
+			this.updatePR({ mergeQueueEntry: undefined });
 		}
-		this.updatePR(state);
 	};
 
 	public enqueue = async () => {
-		const { pr: state } = this;
-		if (!state) {
+		const { pr } = this;
+		if (!pr) {
 			throw new Error('Unexpectedly no pull request when trying to enqueue');
 		}
-		const result = await this.postMessage({ command: 'pr.enqueue' });
-		if (result.mergeQueueEntry) {
-			state.mergeQueueEntry = result.mergeQueueEntry;
+		const { mergeQueueEntry }: Pick<PullRequest, 'mergeQueueEntry'> = await this.postMessage({ command: 'pr.enqueue' });
+		if (mergeQueueEntry && this.isStillShown(pr)) {
+			this.updatePR({ mergeQueueEntry });
 		}
-		this.updatePR(state);
 	};
+
+	/** Whether a reply to a request made for `pr` can still be shown, since the active pull request view can change in the meantime. */
+	private isStillShown(pr: PullRequest): boolean {
+		return this.pr?.url === pr.url;
+	}
 
 	public openDiff = (comment: IComment) => this.postMessage({ command: 'pr.open-diff', args: { comment } });
 
-	public toggleResolveComment = (threadId: string, thread: IComment[], newResolved: boolean) => {
-		this.postMessage({
+	public toggleResolveComment = async (threadId: string, thread: IComment[], newResolved: boolean): Promise<void> => {
+		const timelineEvents: TimelineEvent[] | undefined = await this.postMessage({
 			command: 'pr.resolve-comment-thread',
 			args: { threadId: threadId, toResolve: newResolved, thread }
-		}).then((timelineEvents: TimelineEvent[] | undefined) => {
-			if (timelineEvents) {
-				this.updatePR({ events: timelineEvents });
-			}
-			else {
-				this.refresh();
-			}
 		});
+		if (timelineEvents) {
+			this.updatePR({ events: timelineEvents });
+		}
+		else {
+			await this.refresh();
+		}
 	};
 
 	public openSessionLog = (link: SessionLinkInfo) => this.postMessage({ command: 'pr.open-session-log', args: { link } });
 
-		public openCommitChanges = async (commitSha: string) => {
+	public openLocalFile = (file: string, startLine: number, endLine: number, href: string) => {
+		const args: OpenLocalFileArgs = { file, startLine, endLine, href };
+		this.postMessage({ command: 'pr.open-local-file', args });
+	};
+
+	public openDiffFromLink = (file: string, startLine: number, endLine: number, href: string) => {
+		const args: OpenLocalFileArgs = { file, startLine, endLine, href };
+		this.postMessage({ command: 'pr.open-diff-from-link', args });
+	};
+
+	public viewCheckLogs = (status: PullRequestCheckStatus) => this.postMessage({ command: 'pr.view-check-logs', args: { status } });
+
+	/** Opens the details of a check in the browser, which is where they are even when they link to the pull request. */
+	public openCheckDetails = (url: string): Promise<void> =>
+		this.postMessage({ command: 'pr.open-check-details', args: { url } satisfies OpenCheckDetailsArgs });
+
+	public fixChecksInSession = () => this.postMessage({ command: 'pr.fix-checks-in-session' });
+
+	public addressCommentsInSession = () => this.postMessage({ command: 'pr.address-comments-in-session' });
+
+	public approveWorkflowRuns = async (workflowRunIds: number[]) => {
+		const result: ApproveWorkflowRunsReply = await this.postMessage({ command: 'pr.approve-workflow-runs', args: { workflowRunIds } satisfies ApproveWorkflowRunsArgs });
+		this.updatePR({ status: result.status, reviewRequirement: result.reviewRequirement });
+	};
+
+	public openCommitChanges = async (commitSha: string) => {
 		this.updatePR({ loadingCommit: commitSha });
 		try {
 			const args: OpenCommitChangesArgs = { commitSha };
@@ -330,6 +581,8 @@ export class PRContext {
 	};
 
 	setPR = (pr: PullRequest | undefined) => {
+		this.preview = undefined;
+		this.onPreviewChange?.(undefined);
 		this.pr = pr;
 		setState(this.pr);
 		if (this.onchange) {
@@ -353,21 +606,32 @@ export class PRContext {
 
 	handleMessage = (message: any) => {
 		switch (message.command) {
+			case 'pr.preview':
+				if (!this.pr) {
+					this.preview = message.pullrequest;
+					this.onPreviewChange?.(this.preview);
+				}
+				return;
 			case 'pr.clear':
 				this.setPR(undefined);
 				return;
 			case 'pr.initialize':
-				return this.setPR(message.pullrequest);
+				return this.setPR(this.keepDescriptionCollapsed(this.keepSubmittingReview(message.pullrequest)));
+			case 'pr.update':
+				return this.updatePR(message.pullrequest);
 			case 'update-state':
 				return this.updatePR({ state: message.state });
 			case 'pr.update-checkout-status':
-				return this.updatePR({ isCurrentlyCheckedOut: message.isCurrentlyCheckedOut });
+				return this.updatePR({
+					isCurrentlyCheckedOut: message.isCurrentlyCheckedOut,
+					canUpdateStack: message.canUpdateStack,
+				});
 			case 'pr.deleteBranch':
 				const stateChange: { isLocalHeadDeleted?: boolean, isRemoteHeadDeleted?: boolean } = {};
 				message.branchTypes && message.branchTypes.map((branchType: string) => {
 					if (branchType === 'local') {
 						stateChange.isLocalHeadDeleted = true;
-					} else if ((branchType === 'remote') || (branchType === 'upstream')) {
+					} else if ((branchType === 'remoteHead') || (branchType === 'remote') || (branchType === 'upstream')) {
 						stateChange.isRemoteHeadDeleted = true;
 					}
 				});
@@ -378,18 +642,51 @@ export class PRContext {
 				window.scrollTo(message.scrollPosition.x, message.scrollPosition.y);
 				return;
 			case 'pr.scrollToPendingReview':
-				const pendingReview = document.getElementById('pending-review') ?? document.getElementById('comment-textarea');
+				emitter.emit(REVEAL_TIMELINE_EVENT);
+				const pendingReview = document.getElementById('pending-review') ?? document.getElementById(COMMENT_TEXTAREA_ID);
 				if (pendingReview) {
 					pendingReview.scrollIntoView();
 					pendingReview.focus();
 				}
 				return;
 			case 'pr.submitting-review':
-				return this.updatePR({ busy: true, lastReviewType: message.lastReviewType });
+				this._submittingReview = this.pr && { url: this.pr.url, type: message.lastReviewType };
+				return this.updatePR({ busy: true, lastReviewType: message.lastReviewType, pendingReviewType: message.lastReviewType });
 			case 'pr.append-review':
+				this._submittingReview = undefined;
 				return this.appendReview(message);
+			case 'pr.select-merge-method':
+				emitter.emit(SELECT_MERGE_METHOD_EVENT, message.method);
+				return;
+			case 'pr.readying-for-review':
+				return this.updatePR({ busy: true });
+			case 'pr.readied-for-review':
+				return this.readyForReviewComplete(message);
+			case 'pr.file-upload-completed':
+				return this.completeFileUpload(message);
 		}
 	};
+
+	/** Reloading a pull request doesn't end a review of it that the extension is still submitting. */
+	private keepSubmittingReview(pr: PullRequest): PullRequest {
+		const review = this._submittingReview;
+		if (!review || review.url !== pr.url) {
+			return pr;
+		}
+		return { ...pr, busy: true, lastReviewType: review.type, pendingReviewType: review.type };
+	}
+
+	/**
+	 * Reloading a pull request keeps its description as it is, even when it was collapsed or expanded in another overview
+	 * since. That is only for the next one that is opened.
+	 */
+	private keepDescriptionCollapsed(pr: PullRequest): PullRequest {
+		const shown = this.pr;
+		if (shown?.url !== pr.url || shown.isDescriptionCollapsed === undefined) {
+			return pr;
+		}
+		return { ...pr, isDescriptionCollapsed: shown.isDescriptionCollapsed };
+	}
 
 	public static instance = new PRContext();
 }

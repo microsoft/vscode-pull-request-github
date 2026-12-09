@@ -11,10 +11,11 @@ import { ConflictModel } from './conflictGuide';
 import { ConflictResolutionCoordinator } from './conflictResolutionCoordinator';
 import { Conflict, ConflictResolutionModel } from './conflictResolutionModel';
 import { CredentialStore } from './credentials';
-import { CopilotWorkingStatus, GitHubRepository, ItemsData, PULL_REQUEST_PAGE_SIZE, PullRequestChangeEvent, PullRequestData, TeamReviewerRefreshKind, ViewerPermission } from './githubRepository';
-import { PullRequestResponse, PullRequestState } from './graphql';
+import { CopilotWorkingStatus, GitHubRepository, isRateLimitError, ItemsData, PULL_REQUEST_PAGE_SIZE, PullRequestChangeEvent, PullRequestData, TeamReviewerRefreshKind, ViewerPermission } from './githubRepository';
+import { PullRequestState } from './graphql';
 import { IAccount, ILabel, IMilestone, IProject, IPullRequestsPagingOptions, Issue, ITeam, MergeMethod, PRType, PullRequestMergeability, RepoAccessAndMergeMethods, User } from './interface';
 import { IssueModel } from './issueModel';
+import { getErrorCode } from './loggingOctokit';
 import { PullRequestGitHelper, PullRequestMetadata } from './pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from './pullRequestModel';
 import {
@@ -22,39 +23,49 @@ import {
 	convertRESTPullRequestToRawPullRequest,
 	getOverrideBranch,
 	getPRFetchQuery,
+	getStateFromQuery,
 	loginComparator,
-	parseGraphQLPullRequest,
 	teamComparator,
 	variableSubstitution,
 } from './utils';
 import type { Branch, Commit, Repository, UpstreamRef } from '../api/api';
 import { GitApiImpl, GitErrorCodes } from '../api/api1';
 import { GitHubManager } from '../authentication/githubServer';
-import { AuthProvider, GitHubServerType } from '../common/authentication';
+import { AuthProvider, GitHubServerType, isSamlError } from '../common/authentication';
 import { commands, contexts } from '../common/executeCommands';
 import { InMemFileChange, SlimFileChange } from '../common/file';
 import { findLocalRepoRemoteFromGitHubRef } from '../common/githubRef';
+import { stripCoAuthoredByTrailers, unwrapCommitMessageBody } from '../common/gitUtils';
 import { Disposable, disposeAll } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { Protocol, ProtocolType } from '../common/protocol';
-import { GitHubRemote, parseRemote, parseRepositoryRemotes, Remote } from '../common/remote';
+import { GitHubRemote, parseRemote, parseRepositoryRemotesAsync, Remote, resolveGitUrl } from '../common/remote';
 import {
 	ALLOW_FETCH,
 	AUTO_STASH,
+	CHAT_SETTINGS_NAMESPACE,
+	CHECKOUT_DEFAULT_BRANCH,
+	CHECKOUT_PULL_REQUEST_BASE_BRANCH,
+	DEFAULT_DELETION_METHOD,
+	DISABLE_AI_FEATURES,
 	GIT,
+	GITHUB_ENTERPRISE,
 	POST_DONE,
 	PR_SETTINGS_NAMESPACE,
 	PULL_BEFORE_CHECKOUT,
 	PULL_BRANCH,
 	REMOTES,
+	SELECT_WORKTREE,
 	UPSTREAM_REMOTE,
+	URI,
+	URIS,
 } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { EventType } from '../common/timelineEvent';
 import { Schemes } from '../common/uri';
 import { AsyncPredicate, batchPromiseAll, compareIgnoreCase, formatError, Predicate } from '../common/utils';
 import { PULL_REQUEST_OVERVIEW_VIEW_TYPE } from '../common/webview';
-import { LAST_USED_EMAIL, NEVER_SHOW_PULL_NOTIFICATION, REPO_KEYS, ReposState } from '../extensionState';
+import { BRANCHES_ASSOCIATED_WITH_PRS, LAST_USED_EMAIL, NEVER_SHOW_PULL_NOTIFICATION, REPO_KEYS, ReposState } from '../extensionState';
 import { git } from '../gitProviders/gitCommands';
 import { IThemeWatcher } from '../themeWatcher';
 import { CreatePullRequestHelper } from '../view/createPullRequestHelper';
@@ -116,6 +127,8 @@ export interface ItemsResponseResult<T> {
 	hasMorePages: boolean;
 	hasUnsearchedRepositories: boolean;
 	totalCount?: number;
+	// Pages reached across repositories, including pages with no matching items.
+	paginationProgress?: number;
 }
 
 export class NoGitHubReposError extends Error {
@@ -174,20 +187,25 @@ enum PagedDataType {
 
 const CACHED_TEMPLATE_BODY = 'templateBody';
 
+type UserCacheKind = 'assignableUsers' | 'teamReviewers' | 'mentionableUsers' | 'orgProjects';
+
 export class FolderRepositoryManager extends Disposable {
 	static ID = 'FolderRepositoryManager';
 
 	private _state: ReposManagerState = ReposManagerState.Initializing;
 	private _activePullRequest?: PullRequestModel;
 	private _activeIssue?: IssueModel;
+	private _stashedOnCheckout: boolean = false;
 	private _githubRepositories: GitHubRepository[];
 	private _allGitHubRemotes: GitHubRemote[] = [];
+	private _unrecognizedRemotes: Remote[] = [];
 	private _mentionableUsers?: { [key: string]: IAccount[] };
 	private _fetchMentionableUsersPromise?: Promise<{ [key: string]: IAccount[] }>;
 	private _assignableUsers?: { [key: string]: IAccount[] };
 	private _teamReviewers?: { [key: string]: ITeam[] };
 	private _fetchAssignableUsersPromise?: Promise<{ [key: string]: IAccount[] }>;
 	private _fetchTeamReviewersPromise?: Promise<{ [key: string]: ITeam[] }>;
+	private _accountCacheToken = {};
 	private _gitBlameCache: { [key: string]: string } = {};
 	private _githubManager: GitHubManager;
 	private _repositoryPageInformation: Map<string, PageInformation> = new Map<string, PageInformation>();
@@ -203,12 +221,6 @@ export class FolderRepositoryManager extends Disposable {
 
 	private _onDidChangeRepositories = this._register(new vscode.EventEmitter<{ added: boolean }>());
 	readonly onDidChangeRepositories: vscode.Event<{ added: boolean }> = this._onDidChangeRepositories.event;
-
-	/**
-	 * Tracks whether changes were stashed when checking out the current PR.
-	 * Used to determine if we should pop the stash when returning to the default branch.
-	 */
-	private _stashedOnCheckout: boolean = false;
 
 	private _onDidChangeAssignableUsers = this._register(new vscode.EventEmitter<IAccount[]>());
 	readonly onDidChangeAssignableUsers: vscode.Event<IAccount[]> = this._onDidChangeAssignableUsers.event;
@@ -226,6 +238,7 @@ export class FolderRepositoryManager extends Disposable {
 	readonly onDidDispose: vscode.Event<void> = this._onDidDispose.event;
 
 	private _sessionIgnoredRemoteNames: Set<string> = new Set();
+	private _inaccessibleRepos: Set<string> = new Set();
 
 	constructor(
 		private readonly _id: number,
@@ -239,17 +252,20 @@ export class FolderRepositoryManager extends Disposable {
 	) {
 		super();
 		this._githubRepositories = [];
-		this._githubManager = new GitHubManager();
+		this._githubManager = new GitHubManager(this._credentialStore, this.telemetry);
 
 		this._register(
 			vscode.workspace.onDidChangeConfiguration(async e => {
-				if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${REMOTES}`)) {
+				if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${REMOTES}`)
+					|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URIS}`)
+					|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URI}`)) {
 					await this.updateRepositories();
 				}
 			}),
 		);
 
 		this._register(_credentialStore.onDidInitialize(() => this.updateRepositories()));
+		this._register(vscode.workspace.onDidGrantWorkspaceTrust(() => this.updateRepositories()));
 		this._register({ dispose: () => disposeAll(this._onDidChangePullRequestsEvents) });
 
 		this.cleanStoredRepoState();
@@ -282,10 +298,10 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	public async computeAllUnknownRemotes(): Promise<Remote[]> {
-		const remotes = parseRepositoryRemotes(this.repository);
+		const remotes = await parseRepositoryRemotesAsync(this.repository);
 		const potentialRemotes = remotes.filter(remote => remote.host);
 		const serverTypes = await Promise.all(
-			potentialRemotes.map(remote => this._githubManager.isGitHub(remote.gitProtocol.normalizeUri()!)),
+			potentialRemotes.map(remote => this._githubManager.isGitHub(remote)),
 		).catch(e => {
 			Logger.error(`Resolving GitHub remotes failed: ${e}`, this.id);
 			vscode.window.showErrorMessage(vscode.l10n.t('Resolving GitHub remotes failed: {0}', formatError(e)));
@@ -303,10 +319,10 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	public async computeAllGitHubRemotes(): Promise<GitHubRemote[]> {
-		const remotes = parseRepositoryRemotes(this.repository);
+		const remotes = await parseRepositoryRemotesAsync(this.repository);
 		const potentialRemotes = remotes.filter(remote => remote.host);
 		const serverTypes = await Promise.all(
-			potentialRemotes.map(remote => this._githubManager.isGitHub(remote.gitProtocol.normalizeUri()!)),
+			potentialRemotes.map(remote => this._githubManager.isGitHub(remote)),
 		).catch(e => {
 			Logger.error(`Resolving GitHub remotes failed: ${e}`, this.id);
 			vscode.window.showErrorMessage(vscode.l10n.t('Resolving GitHub remotes failed: {0}', formatError(e)));
@@ -323,12 +339,12 @@ export class FolderRepositoryManager extends Disposable {
 		return githubRemotes;
 	}
 
-	public async getActiveGitHubRemotes(allGitHubRemotes: GitHubRemote[]): Promise<GitHubRemote[]> {
+	public getActiveGitHubRemotes(allGitHubRemotes: readonly GitHubRemote[] = this._allGitHubRemotes): GitHubRemote[] {
 		const remotesSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string[]>(REMOTES);
 
 		if (!remotesSetting) {
 			Logger.error(`Unable to read remotes setting`, this.id);
-			return Promise.resolve([]);
+			return [];
 		}
 
 		const missingRemotes = remotesSetting.filter(remote => {
@@ -391,6 +407,14 @@ export class FolderRepositoryManager extends Disposable {
 		return this._repository;
 	}
 
+	async openWorktreeRepository(uri: vscode.Uri): Promise<Repository | null> {
+		const provider = this._git.getGitProvider(this._repository.rootUri);
+		if (!provider?.openWorktreeRepository) {
+			throw new Error(vscode.l10n.t('The Git provider cannot open a temporary worktree.'));
+		}
+		return provider.openWorktreeRepository(uri);
+	}
+
 	set repository(repository: Repository) {
 		this._repository = repository;
 	}
@@ -433,7 +457,7 @@ export class FolderRepositoryManager extends Disposable {
 
 	private async getActiveRemotes(): Promise<GitHubRemote[]> {
 		this._allGitHubRemotes = await this.computeAllGitHubRemotes();
-		const activeRemotes = await this.getActiveGitHubRemotes(this._allGitHubRemotes);
+		const activeRemotes = this.getActiveGitHubRemotes();
 
 		if (activeRemotes.length) {
 			await vscode.commands.executeCommand('setContext', 'github:hasGitHubRemotes', true);
@@ -449,11 +473,11 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	private _updatingRepositories: Promise<boolean> | undefined;
-	async updateRepositories(silent: boolean = false): Promise<boolean> {
+	async updateRepositories(silent: boolean = false, clearUserCache: boolean = false): Promise<boolean> {
 		if (this._updatingRepositories) {
 			await this._updatingRepositories;
 		}
-		this._updatingRepositories = this.doUpdateRepositories(silent);
+		this._updatingRepositories = this.doUpdateRepositories(silent, clearUserCache);
 		return this._updatingRepositories;
 	}
 
@@ -472,7 +496,7 @@ export class FolderRepositoryManager extends Disposable {
 		let isAuthenticated = this._credentialStore.isAuthenticated(AuthProvider.github) || this._credentialStore.isAuthenticated(AuthProvider.githubEnterprise);
 		if ((dotComCount > 0) && this._credentialStore.isAuthenticated(AuthProvider.github)) {
 			// good
-		} else if ((enterpriseCount > 0) && this._credentialStore.isAuthenticated(AuthProvider.githubEnterprise)) {
+		} else if ((enterpriseCount > 0) && activeRemotes.some(remote => this.matchesEnterpriseSession(remote))) {
 			// also good
 		} else if (isAuthenticated && ((dotComCount > 0) || (enterpriseCount > 0))) {
 			// Not good. We have a mismatch between auth type and server type.
@@ -482,8 +506,37 @@ export class FolderRepositoryManager extends Disposable {
 		return isAuthenticated;
 	}
 
+	private matchesEnterpriseSession(remote: Remote): boolean {
+		const hub = this._credentialStore.getHub(AuthProvider.githubEnterprise);
+		return remote.isEnterprise && !!hub && remote.matchesServerUri(hub.serverUri);
+	}
+
 	get state(): ReposManagerState {
 		return this._state;
+	}
+
+	/**
+	 * Remotes whose host was not recognized as GitHub and is not a known non-GitHub host or an unsupported GitHub
+	 * repository, for example an unconfigured GitHub Enterprise instance whose API could not be reached. Only computed
+	 * while signed in and the repository has no recognized GitHub remotes.
+	 */
+	get unrecognizedRemotes(): readonly Remote[] {
+		return this._unrecognizedRemotes;
+	}
+
+	clearForAuthChange(): void {
+		this._sessionIgnoredRemoteNames.clear();
+		this._inaccessibleRepos.clear();
+		this._repositoryPageInformation.clear();
+		this._gitBlameCache = {};
+		this._mentionableUsers = undefined;
+		this._fetchMentionableUsersPromise = undefined;
+		this._assignableUsers = undefined;
+		this._fetchAssignableUsersPromise = undefined;
+		this._teamReviewers = undefined;
+		this._fetchTeamReviewersPromise = undefined;
+		this._accountCacheToken = {};
+		this._updatingRepositories = undefined;
 	}
 
 	private set state(state: ReposManagerState) {
@@ -493,7 +546,7 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
-	private async doUpdateRepositories(silent: boolean): Promise<boolean> {
+	private async doUpdateRepositories(silent: boolean, clearUserCache: boolean): Promise<boolean> {
 		if (this._git.state === 'uninitialized') {
 			Logger.appendLine('Cannot updates repositories as git is uninitialized', this.id);
 
@@ -502,21 +555,33 @@ export class FolderRepositoryManager extends Disposable {
 
 		const activeRemotes = await this.getActiveRemotes();
 		const isAuthenticated = this.checkForAuthMatch(activeRemotes);
+		let unrecognizedRemotes: Remote[] = [];
 		if (this.credentialStore.isAnyAuthenticated() && (activeRemotes.length === 0)) {
 			const allUnknownRemotes = await this.computeAllUnknownRemotes();
-			const areAllNeverGitHub = allUnknownRemotes.every(remote => GitHubManager.isNeverGitHub(vscode.Uri.parse(remote.normalizedHost).authority));
-			if ((allUnknownRemotes.length > 0) && areAllNeverGitHub) {
-				Logger.appendLine('No GitHub remotes found and all remotes are marked as never GitHub.', this.id);
+			const enterpriseCandidates = allUnknownRemotes.filter(remote =>
+				!GitHubManager.isNeverGitHub(vscode.Uri.parse(remote.normalizedHost).authority) && !GitHubManager.isUnsupportedRepository(remote));
+			if ((allUnknownRemotes.length > 0) && (enterpriseCandidates.length === 0)) {
+				this._unrecognizedRemotes = [];
+				Logger.appendLine('No GitHub remotes found and all remotes are marked as never GitHub or are unsupported.', this.id);
 				this.state = ReposManagerState.RepositoriesLoaded;
 				return true;
 			}
+			// GitHub remotes excluded by the remotes setting need remote configuration, not Enterprise setup.
+			if (this._allGitHubRemotes.length === 0) {
+				unrecognizedRemotes = enterpriseCandidates;
+			}
 		}
+		this._unrecognizedRemotes = unrecognizedRemotes;
 		const repositories: GitHubRepository[] = [];
 		const resolveRemotePromises: Promise<boolean>[] = [];
 		const oldRepositories: GitHubRepository[] = [];
 		this._githubRepositories.forEach(repo => oldRepositories.push(repo));
 
-		const authenticatedRemotes = activeRemotes.filter(remote => this._credentialStore.isAuthenticated(remote.authProviderId));
+		const authenticatedRemotes = activeRemotes.filter(remote =>
+			this._credentialStore.isAuthenticated(remote.authProviderId)
+			&& (!remote.isEnterprise || this.matchesEnterpriseSession(remote))
+			&& !this._inaccessibleRepos.has(`${remote.owner.toLowerCase()}/${remote.repositoryName.toLowerCase()}`)
+		);
 		for (const remote of authenticatedRemotes) {
 			const repository = await this.createGitHubRepository(remote, this._credentialStore);
 			resolveRemotePromises.push(repository.resolveRemote());
@@ -535,26 +600,58 @@ export class FolderRepositoryManager extends Disposable {
 		};
 
 		return Promise.all(resolveRemotePromises).then(async (remoteResults: boolean[]) => {
+			const inaccessibleRepositories: GitHubRepository[] = [];
 			const missingSaml: GitHubRepository[] = [];
 			for (let i = 0; i < remoteResults.length; i++) {
 				if (!remoteResults[i]) {
-					missingSaml.push(repositories[i]);
+					if (repositories[i].isInaccessible) {
+						inaccessibleRepositories.push(repositories[i]);
+					} else {
+						missingSaml.push(repositories[i]);
+					}
 				}
+			}
+			for (const inaccessible of inaccessibleRepositories) {
+				this._sessionIgnoredRemoteNames.add(inaccessible.remote.remoteName);
+				this._inaccessibleRepos.add(`${inaccessible.remote.owner.toLowerCase()}/${inaccessible.remote.repositoryName.toLowerCase()}`);
+				this.removeGitHubRepository(inaccessible.remote);
+				const index = repositories.indexOf(inaccessible);
+				if (index > -1) {
+					repositories.splice(index, 1);
+				}
+				// The folder may have been closed while its remotes were resolving.
+				if (!this.isDisposed) {
+					void this._credentialStore.showAccountPreferencesForInaccessibleRepository(inaccessible.remote.authProviderId, `${inaccessible.remote.owner}/${inaccessible.remote.repositoryName}`);
+				}
+				inaccessible.dispose();
 			}
 			if (missingSaml.length > 0) {
 				const result = await this._credentialStore.showSamlMessageAndAuth(missingSaml.map(repo => repo.remote.owner));
 				// Make a test call to see if the user has SAML enabled.
 				const samlTest = result.canceled ? [] : await Promise.all(missingSaml.map(repo => repo.resolveRemote()));
-				const stillMissing = result.canceled ? missingSaml : samlTest.map((result, index) => !result ? missingSaml[index] : undefined).filter((repo): repo is GitHubRepository => !!repo);
+				let stillMissing = result.canceled ? missingSaml : samlTest.map((result, index) => !result ? missingSaml[index] : undefined).filter((repo): repo is GitHubRepository => !!repo);
 				// Make a test call to see if the user has SAML enabled.
 				if (stillMissing.length > 0) {
-					if (stillMissing.length === repositories.length) {
-						await vscode.window.showErrorMessage(vscode.l10n.t('SAML access was not provided. GitHub Pull Requests will not work.'), { modal: true });
-						this.dispose();
-						return true;
+					const reauthenticate = { title: vscode.l10n.t('Reauthenticate') };
+					const errorMessage = stillMissing.length === repositories.length
+						? vscode.l10n.t('SAML access was not provided. GitHub Pull Requests will not work.')
+						: vscode.l10n.t('SAML access was not provided. Some GitHub repositories will not be available.');
+					const choice = await vscode.window.showErrorMessage(errorMessage, { modal: true }, reauthenticate);
+					if (choice?.title === reauthenticate.title) {
+						const retryResult = await this._credentialStore.showSamlMessageAndAuth(stillMissing.map(repo => repo.remote.owner));
+						if (!retryResult.canceled) {
+							const retryTest = await Promise.all(stillMissing.map(repo => repo.resolveRemote()));
+							stillMissing = retryTest.map((result, index) => !result ? stillMissing[index] : undefined).filter((repo): repo is GitHubRepository => !!repo);
+						}
 					}
-					await vscode.window.showErrorMessage(vscode.l10n.t('SAML access was not provided. Some GitHub repositories will not be available.'), { modal: true });
-					cleanUpMissingSaml(stillMissing);
+
+					if (stillMissing.length > 0) {
+						if (stillMissing.length === repositories.length) {
+							this.dispose();
+							return true;
+						}
+						await cleanUpMissingSaml(stillMissing);
+					}
 				}
 			}
 
@@ -583,12 +680,24 @@ export class FolderRepositoryManager extends Disposable {
 				}
 			}
 
+			const shouldClearUserCache = clearUserCache || repositoriesAdded.length > 0;
 			if (this.activePullRequest) {
-				this.getMentionableUsers(repositoriesAdded.length > 0);
+				this.getMentionableUsers(shouldClearUserCache);
 			}
 
-			this.getAssignableUsers(repositoriesAdded.length > 0);
+			this.getAssignableUsers(shouldClearUserCache);
 			if (isAuthenticated && activeRemotes.length) {
+				this.state = ReposManagerState.RepositoriesLoaded;
+				// On first activation, associate local branches with PRs
+				// Do this asynchronously to not block the main flow
+				this.associateLocalBranchesWithPRsOnFirstActivation().catch(e => {
+					Logger.error(`Failed to associate branches with PRs: ${e}`, this.id);
+				});
+			} else if (isAuthenticated && (this._unrecognizedRemotes.length || this._allGitHubRemotes.length)) {
+				// Finish loading so the view can offer remote or GitHub Enterprise configuration instead of loading indefinitely.
+				if (this._unrecognizedRemotes.length) {
+					Logger.appendLine(`No GitHub remotes found. Hosts not recognized as GitHub: ${[...new Set(this._unrecognizedRemotes.map(remote => remote.normalizedHost))].join(', ')}`, this.id);
+				}
 				this.state = ReposManagerState.RepositoriesLoaded;
 			} else if (!isAuthenticated) {
 				this.state = ReposManagerState.NeedsAuthentication;
@@ -659,23 +768,15 @@ export class FolderRepositoryManager extends Disposable {
 		return undefined;
 	}
 
-	private async getCachedFromGlobalState<T>(userKind: 'assignableUsers' | 'teamReviewers' | 'mentionableUsers' | 'orgProjects'): Promise<{ [key: string]: T[] } | undefined> {
+	private async getCachedFromGlobalState<T>(userKind: UserCacheKind): Promise<{ [key: string]: T[] } | undefined> {
 		Logger.appendLine(`Trying to use globalState for ${userKind}.`, this.id);
-
-		const usersCacheLocation = vscode.Uri.joinPath(this.context.globalStorageUri, userKind);
-		let usersCacheExists;
-		try {
-			usersCacheExists = await vscode.workspace.fs.stat(usersCacheLocation);
-		} catch (e) {
-			// file doesn't exit
-		}
-		if (!usersCacheExists) {
-			Logger.appendLine(`GlobalState does not exist for ${userKind}.`, this.id);
-			return undefined;
-		}
 
 		const cache: { [key: string]: T[] } = {};
 		const hasAllRepos = (await Promise.all(this._githubRepositories.map(async (repo) => {
+			const usersCacheLocation = this.getAccountCacheLocation(userKind, repo);
+			if (!usersCacheLocation) {
+				return false;
+			}
 			const key = `${repo.remote.owner}/${repo.remote.repositoryName}.json`;
 			const repoSpecificFile = vscode.Uri.joinPath(usersCacheLocation, key);
 			let repoSpecificCache;
@@ -703,18 +804,40 @@ export class FolderRepositoryManager extends Disposable {
 		return undefined;
 	}
 
-	private async saveInGlobalState<T>(userKind: 'assignableUsers' | 'teamReviewers' | 'mentionableUsers' | 'orgProjects', cache: { [key: string]: T[] }): Promise<void> {
-		const cacheLocation = vscode.Uri.joinPath(this.context.globalStorageUri, userKind);
-		await Promise.all(this._githubRepositories.map(async (repo) => {
+	private getAccountCacheLocation(userKind: UserCacheKind, repo: GitHubRepository): vscode.Uri | undefined {
+		const accountId = this._credentialStore.getAccountId(repo.remote.authProviderId);
+		if (!accountId) {
+			return undefined;
+		}
+		if (repo.remote.isEnterprise) {
+			const hub = this._credentialStore.getHub(AuthProvider.githubEnterprise);
+			if (!hub || !repo.remote.matchesServerUri(hub.serverUri)) {
+				Logger.debug('Enterprise user cache is unavailable for this authentication session.', this.id);
+				return undefined;
+			}
+			return vscode.Uri.joinPath(this.context.globalStorageUri, userKind, encodeURIComponent(repo.remote.authProviderId), encodeURIComponent(hub.serverUri.toString()), encodeURIComponent(accountId));
+		}
+		return vscode.Uri.joinPath(this.context.globalStorageUri, userKind, encodeURIComponent(repo.remote.authProviderId), encodeURIComponent(accountId));
+	}
+
+	private async saveInGlobalState<T>(userKind: UserCacheKind, cache: { [key: string]: T[] }): Promise<void> {
+		const repositories = [...this._githubRepositories];
+		await Promise.all(repositories.map(async (repo) => {
+			const cacheLocation = this.getAccountCacheLocation(userKind, repo);
+			if (!cacheLocation) {
+				return;
+			}
 			const key = `${repo.remote.owner}/${repo.remote.repositoryName}.json`;
 			const repoSpecificFile = vscode.Uri.joinPath(cacheLocation, key);
+			await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(cacheLocation, repo.remote.owner));
 			await vscode.workspace.fs.writeFile(repoSpecificFile, new TextEncoder().encode(JSON.stringify(cache[repo.remote.remoteName])));
 		}));
 	}
 
 	private createFetchMentionableUsersPromise(): Promise<{ [key: string]: IAccount[] }> {
+		const accountCacheToken = this._accountCacheToken;
 		const cache: { [key: string]: IAccount[] } = {};
-		return new Promise<{ [key: string]: IAccount[] }>(resolve => {
+		return new Promise<{ [key: string]: IAccount[] }>((resolve, reject) => {
 			const promises = this._githubRepositories.map(async githubRepository => {
 				const data = await githubRepository.getMentionableUsers();
 				cache[githubRepository.remote.remoteName] = data;
@@ -722,17 +845,23 @@ export class FolderRepositoryManager extends Disposable {
 			});
 
 			Promise.all(promises).then(() => {
+				if (accountCacheToken !== this._accountCacheToken) {
+					resolve({});
+					return;
+				}
 				this._mentionableUsers = cache;
 				this._fetchMentionableUsersPromise = undefined;
 				this.saveInGlobalState('mentionableUsers', cache)
-					.then(() => resolve(cache));
-			});
+					.then(() => resolve(cache), reject);
+			}, reject);
 		});
 	}
 
 	async getMentionableUsers(clearCache?: boolean): Promise<{ [key: string]: IAccount[] }> {
+		const accountCacheToken = this._accountCacheToken;
 		if (clearCache) {
 			delete this._mentionableUsers;
+			delete this._fetchMentionableUsersPromise;
 		}
 
 		if (this._mentionableUsers) {
@@ -740,19 +869,24 @@ export class FolderRepositoryManager extends Disposable {
 			return this._mentionableUsers;
 		}
 
-		const globalStateMentionableUsers = await this.getCachedFromGlobalState<IAccount>('mentionableUsers');
+		const globalStateMentionableUsers = clearCache ? undefined : await this.getCachedFromGlobalState<IAccount>('mentionableUsers');
+		if (accountCacheToken !== this._accountCacheToken) {
+			return {};
+		}
 
 		if (!this._fetchMentionableUsersPromise) {
 			this._fetchMentionableUsersPromise = this.createFetchMentionableUsersPromise();
 			return globalStateMentionableUsers ?? this._fetchMentionableUsersPromise;
 		}
 
-		return this._fetchMentionableUsersPromise;
+		return globalStateMentionableUsers ?? this._fetchMentionableUsersPromise;
 	}
 
 	async getAssignableUsers(clearCache?: boolean): Promise<{ [key: string]: IAccount[] }> {
+		const accountCacheToken = this._accountCacheToken;
 		if (clearCache) {
 			delete this._assignableUsers;
+			delete this._fetchAssignableUsersPromise;
 		}
 
 		if (this._assignableUsers) {
@@ -760,12 +894,15 @@ export class FolderRepositoryManager extends Disposable {
 			return this._assignableUsers;
 		}
 
-		const globalStateAssignableUsers = await this.getCachedFromGlobalState<IAccount>('assignableUsers');
+		const globalStateAssignableUsers = clearCache ? undefined : await this.getCachedFromGlobalState<IAccount>('assignableUsers');
+		if (accountCacheToken !== this._accountCacheToken) {
+			return {};
+		}
 
 		if (!this._fetchAssignableUsersPromise) {
 			const cache: { [key: string]: IAccount[] } = {};
 			const allAssignableUsers: IAccount[] = [];
-			this._fetchAssignableUsersPromise = new Promise(resolve => {
+			this._fetchAssignableUsersPromise = new Promise((resolve, reject) => {
 				const promises = this._githubRepositories.map(async githubRepository => {
 					const data = await githubRepository.getAssignableUsers();
 					cache[githubRepository.remote.remoteName] = data.sort(loginComparator);
@@ -774,20 +911,30 @@ export class FolderRepositoryManager extends Disposable {
 				});
 
 				Promise.all(promises).then(() => {
+					if (accountCacheToken !== this._accountCacheToken) {
+						resolve({});
+						return;
+					}
 					this._assignableUsers = cache;
 					this._fetchAssignableUsersPromise = undefined;
-					this.saveInGlobalState('assignableUsers', cache);
-					resolve(cache);
-					this._onDidChangeAssignableUsers.fire(allAssignableUsers);
-				});
+					this.saveInGlobalState('assignableUsers', cache).then(() => {
+						if (accountCacheToken !== this._accountCacheToken) {
+							resolve({});
+							return;
+						}
+						resolve(cache);
+						this._onDidChangeAssignableUsers.fire(allAssignableUsers);
+					}, reject);
+				}, reject);
 			});
 			return globalStateAssignableUsers ?? this._fetchAssignableUsersPromise;
 		}
 
-		return this._fetchAssignableUsersPromise;
+		return globalStateAssignableUsers ?? this._fetchAssignableUsersPromise;
 	}
 
 	async getTeamReviewers(refreshKind: TeamReviewerRefreshKind): Promise<{ [key: string]: ITeam[] }> {
+		const accountCacheToken = this._accountCacheToken;
 		if (refreshKind === TeamReviewerRefreshKind.Force) {
 			delete this._teamReviewers;
 		}
@@ -798,14 +945,16 @@ export class FolderRepositoryManager extends Disposable {
 		}
 
 		const globalStateTeamReviewers = (refreshKind === TeamReviewerRefreshKind.Force) ? undefined : await this.getCachedFromGlobalState<ITeam>('teamReviewers');
+		if (accountCacheToken !== this._accountCacheToken) {
+			return {};
+		}
 		if (globalStateTeamReviewers) {
 			this._teamReviewers = globalStateTeamReviewers;
 			return globalStateTeamReviewers || {};
 		}
-
 		if (!this._fetchTeamReviewersPromise) {
 			const cache: { [key: string]: ITeam[] } = {};
-			return (this._fetchTeamReviewersPromise = new Promise(async (resolve) => {
+			return (this._fetchTeamReviewersPromise = new Promise(async (resolve, reject) => {
 				// Keep track of the org teams we have already gotten so we don't make duplicate calls
 				const orgTeams: Map<string, (ITeam & { repositoryNames: string[] })[]> = new Map();
 				// Go through one github repo at a time so that we don't make overlapping auth calls
@@ -822,10 +971,14 @@ export class FolderRepositoryManager extends Disposable {
 					cache[githubRepository.remote.remoteName] = allTeamsForOrg.filter(team => team.repositoryNames.includes(githubRepository.remote.repositoryName)).sort(teamComparator);
 				}
 
+				if (accountCacheToken !== this._accountCacheToken) {
+					resolve({});
+					return;
+				}
 				this._teamReviewers = cache;
 				this._fetchTeamReviewersPromise = undefined;
-				this.saveInGlobalState('teamReviewers', cache);
-				resolve(cache);
+				this.saveInGlobalState('teamReviewers', cache)
+					.then(() => resolve(accountCacheToken === this._accountCacheToken ? cache : {}), reject);
 			}));
 		}
 
@@ -833,8 +986,9 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	private createFetchOrgProjectsPromise(): Promise<{ [key: string]: IProject[] }> {
+		const accountCacheToken = this._accountCacheToken;
 		const cache: { [key: string]: IProject[] } = {};
-		return new Promise<{ [key: string]: IProject[] }>(async resolve => {
+		return new Promise<{ [key: string]: IProject[] }>(async (resolve, reject) => {
 			// Keep track of the org teams we have already gotten so we don't make duplicate calls
 			const orgProjects: Map<string, IProject[]> = new Map();
 			// Go through one github repo at a time so that we don't make overlapping auth calls
@@ -850,8 +1004,12 @@ export class FolderRepositoryManager extends Disposable {
 				cache[githubRepository.remote.remoteName] = orgProjects.get(githubRepository.remote.owner) ?? [];
 			}
 
-			await this.saveInGlobalState('orgProjects', cache);
-			resolve(cache);
+			if (accountCacheToken !== this._accountCacheToken) {
+				resolve({});
+				return;
+			}
+			this.saveInGlobalState('orgProjects', cache)
+				.then(() => resolve(accountCacheToken === this._accountCacheToken ? cache : {}), reject);
 		});
 	}
 
@@ -860,14 +1018,28 @@ export class FolderRepositoryManager extends Disposable {
 			return this.createFetchOrgProjectsPromise();
 		}
 
+		const accountCacheToken = this._accountCacheToken;
 		const globalStateProjects = await this.getCachedFromGlobalState<IProject>('orgProjects');
+		if (accountCacheToken !== this._accountCacheToken) {
+			return {};
+		}
 		return globalStateProjects ?? this.createFetchOrgProjectsPromise();
 	}
 
 	async getAllProjects(githubRepository: GitHubRepository, clearOrgCache?: boolean): Promise<IProject[]> {
 		const isInOrganization = !!(await githubRepository.getMetadata()).organization;
-		const [repoProjects, orgProjects] = (await Promise.all([githubRepository.getProjects(), (isInOrganization ? this.getOrgProjects(clearOrgCache) : undefined)]));
-		return [...(repoProjects ?? []), ...(orgProjects ? orgProjects[githubRepository.remote.remoteName] : [])];
+		const projectsAvailable = await githubRepository.canGetProjectsNow();
+		const repoProjectsPromise = githubRepository.getProjects();
+		const orgProjectsPromise = !isInOrganization ? undefined
+			: (projectsAvailable
+				? this.getOrgProjects(clearOrgCache)
+				: repoProjectsPromise.then(async () => (
+					(await githubRepository.canGetProjectsNow())
+						? this.getOrgProjects(true)
+						: undefined
+				)));
+		const [repoProjects, orgProjects] = await Promise.all([repoProjectsPromise, orgProjectsPromise]);
+		return [...(repoProjects ?? []), ...(orgProjects?.[githubRepository.remote.remoteName] ?? [])];
 	}
 
 	async getOrgTeamsCount(repository: GitHubRepository): Promise<number> {
@@ -898,7 +1070,7 @@ export class FolderRepositoryManager extends Disposable {
 		const remotes = githubRepositories.map(repo => repo.remote).flat();
 
 		const serverTypes = await Promise.all(
-			remotes.map(remote => this._githubManager.isGitHub(remote.gitProtocol.normalizeUri()!)),
+			remotes.map(remote => this._githubManager.isGitHub(remote)),
 		).catch(e => {
 			Logger.error(`Resolving GitHub remotes failed: ${e}`, this.id);
 			vscode.window.showErrorMessage(vscode.l10n.t('Resolving GitHub remotes failed: {0}', formatError(e)));
@@ -929,6 +1101,7 @@ export class FolderRepositoryManager extends Disposable {
 		const localBranches = (await this.repository.getRefs({ pattern: 'refs/heads/' }))
 			.filter(r => r.name !== undefined)
 			.map(r => r.name!);
+		const matchingMetadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this.repository, localBranches);
 
 		// Chunk localBranches into chunks of 100 to avoid hitting the GitHub API rate limit
 		const chunkedLocalBranches: string[][] = [];
@@ -941,10 +1114,7 @@ export class FolderRepositoryManager extends Disposable {
 		const models: (PullRequestModel | undefined)[] = [];
 		for (const chunk of chunkedLocalBranches) {
 			models.push(...await Promise.all(chunk.map(async localBranchName => {
-				const matchingPRMetadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranch(
-					this.repository,
-					localBranchName,
-				);
+				const matchingPRMetadata = matchingMetadata.get(localBranchName);
 
 				if (matchingPRMetadata) {
 					const { owner, prNumber } = matchingPRMetadata;
@@ -953,7 +1123,7 @@ export class FolderRepositoryManager extends Disposable {
 					);
 
 					if (githubRepo) {
-						const pullRequest: PullRequestModel | undefined = await githubRepo.getPullRequest(prNumber);
+						const pullRequest: PullRequestModel | undefined = await githubRepo.getPullRequest(prNumber, 'FolderRepositoryManager.getLocalPullRequests');
 
 						if (pullRequest) {
 							pullRequest.localBranchName = localBranchName;
@@ -965,6 +1135,112 @@ export class FolderRepositoryManager extends Disposable {
 		}
 
 		return models.filter(value => value !== undefined) as PullRequestModel[];
+	}
+
+	/**
+	 * On first activation, iterate through local branches and associate them with PRs if they match.
+	 * This helps discover PRs that were created before the extension was installed or in other ways.
+	 */
+	private async associateLocalBranchesWithPRsOnFirstActivation(): Promise<void> {
+		const stateKey = `${BRANCHES_ASSOCIATED_WITH_PRS}.${this.repository.rootUri.fsPath}`;
+		const hasRun = this.context.globalState.get<boolean>(stateKey, false);
+
+		if (hasRun) {
+			Logger.debug('Branch association has already run for this workspace folder', this.id);
+			return;
+		}
+
+		Logger.appendLine('First activation: associating local branches with PRs', this.id);
+
+		const githubRepositories = this._githubRepositories;
+		if (!githubRepositories || !githubRepositories.length || !this.repository.getRefs) {
+			Logger.debug('No GitHub repositories or getRefs not available, skipping branch association', this.id);
+			await this.context.globalState.update(stateKey, true);
+			return;
+		}
+
+		try {
+			// Only check the 10 most recently used branches to minimize API calls
+			const localBranches = (await this.repository.getRefs({
+				pattern: 'refs/heads/',
+				sort: 'committerdate',
+				count: 10
+			}))
+				.filter(r => r.name !== undefined)
+				.map(r => r.name!);
+
+			Logger.debug(`Found ${localBranches.length} local branches to check`, this.id);
+
+			const matchingMetadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this.repository, localBranches);
+			const associationResults: boolean[] = [];
+
+			// Process the selected branches in parallel
+			const chunkResults = await Promise.all(localBranches.map(async branchName => {
+				try {
+					// Check if this branch already has PR metadata
+					if (matchingMetadata.has(branchName)) {
+						// Branch already has PR metadata, skip
+						return false;
+					}
+
+					// Get the branch to check its upstream
+					const branch = await this.repository.getBranch(branchName);
+					if (!branch.upstream) {
+						// No upstream, can't match to a PR
+						return false;
+					}
+
+					// Try to find a matching PR on GitHub
+					const remoteName = branch.upstream.remote;
+					const upstreamBranchName = branch.upstream.name;
+					const upstreamMatch = await this.getUpstreamPullRequestMatch(branchName, upstreamBranchName);
+					if (upstreamMatch === 'none') {
+						return false;
+					}
+
+					const githubRepo = githubRepositories.find(
+						repo => repo.remote.remoteName === remoteName,
+					);
+
+					if (!githubRepo) {
+						return false;
+					}
+
+					// Get the metadata of the GitHub repository to find owner
+					const metadata = await githubRepo.getMetadata();
+					if (!metadata?.owner) {
+						return false;
+					}
+
+					// Search for a PR with this head branch
+					const matchingPR = await githubRepo.getPullRequestForBranch(upstreamBranchName, metadata.owner.login);
+
+					if (matchingPR && (upstreamMatch === 'all' || matchingPR.isOpen)) {
+						Logger.appendLine(`Found PR #${matchingPR.number} for branch ${branchName}, associating...`, this.id);
+						await PullRequestGitHelper.associateBranchWithPullRequest(
+							this.repository,
+							matchingPR,
+							branchName,
+						);
+						return true;
+					}
+					return false;
+				} catch (e) {
+					Logger.debug(`Error checking branch ${branchName}: ${e}`, this.id);
+					// Continue with other branches even if one fails
+					return false;
+				}
+			}));
+			associationResults.push(...chunkResults);
+
+			const associatedCount = associationResults.filter(r => r).length;
+			Logger.appendLine(`Branch association complete: ${associatedCount} branches associated with PRs`, this.id);
+		} catch (e) {
+			Logger.error(`Error during branch association: ${e}`, this.id);
+		} finally {
+			// Mark as complete even if there were errors
+			await this.context.globalState.update(stateKey, true);
+		}
 	}
 
 	async getLabels(issue?: IssueModel, repoInfo?: { owner: string; repo: string }): Promise<ILabel[]> {
@@ -1043,7 +1319,7 @@ export class FolderRepositoryManager extends Disposable {
 		this.telemetry.sendTelemetryEvent('branch.delete');
 	}
 
-	// Keep track of how many pages we've fetched for each query, so when we reload we pull the same ones.
+	// Track reached pages, including failed requests, so reloading retries all of them.
 	private totalFetchedPages = new Map<string, number>();
 
 	/**
@@ -1052,9 +1328,9 @@ export class FolderRepositoryManager extends Disposable {
 	 * 2) Fetch Next: fetch the next page from this remote, or if it has no more pages, the first page from the next remote that does have pages
 	 * 3) Restore: fetch all the pages you previously have fetched
 	 *
-	 * When `options.fetchNextPage === false`, we are in case 2.
+	 * When `options.fetchNextPage === true`, we are in case 2.
 	 * Otherwise:
-	 *   If `this.totalFetchQueries[queryId] === 0`, we are in case 1.
+	 *   If `this.totalFetchedPages.get(queryId)` is zero or unset, we are in case 1.
 	 *   Otherwise, we're in case 3.
 	 */
 	private async fetchPagedData<T>(
@@ -1070,7 +1346,8 @@ export class FolderRepositoryManager extends Disposable {
 				items: [],
 				hasMorePages: false,
 				hasUnsearchedRepositories: false,
-				totalCount: 0
+				totalCount: 0,
+				paginationProgress: 0
 			};
 		}
 
@@ -1098,7 +1375,11 @@ export class FolderRepositoryManager extends Disposable {
 			}
 		};
 
-		const activeGitHubRemotes = await this.getActiveGitHubRemotes(this._allGitHubRemotes);
+		const activeGitHubRemotes = this.getActiveGitHubRemotes();
+
+		// Check if user has explicitly configured remotes (not using defaults)
+		const remotesConfig = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).inspect<string[]>(REMOTES);
+		const hasUserConfiguredRemotes = !!(remotesConfig?.globalValue || remotesConfig?.workspaceValue || remotesConfig?.workspaceFolderValue);
 
 		const githubRepositories = this._githubRepositories.filter(repo => {
 			if (!activeGitHubRemotes.find(r => r.equals(repo.remote))) {
@@ -1109,6 +1390,12 @@ export class FolderRepositoryManager extends Disposable {
 			// If we are in case 1 or 3, don't filter out repos that are out of pages, as we will be querying from the start.
 			return info && (options.fetchNextPage === false || info.hasMorePages !== false);
 		});
+		const hasMorePages = () => githubRepositories.some(repo =>
+			this._repositoryPageInformation.get(repo.remote.url.toString() + queryId)?.hasMorePages === true
+		);
+		const paginationProgress = () => githubRepositoriesWithGitRemotes.reduce((total, repo) =>
+			total + (this._repositoryPageInformation.get(repo.remote.url.toString() + queryId)?.pullRequestPage ?? 0), 0
+		);
 
 		for (let i = 0; i < githubRepositories.length; i++) {
 			const githubRepository = githubRepositories[i];
@@ -1142,16 +1429,17 @@ export class FolderRepositoryManager extends Disposable {
 			};
 
 			if (options.fetchNextPage) {
-				// Case 2. Fetch a single new page, and increment the global number of pages fetched for this query.
+				// Case 2. Advance both counters before fetching so failures don't shorten the restore limit.
 				pageInformation.pullRequestPage++;
-				addPage(await fetchPage(pageInformation.pullRequestPage));
 				setTotalFetchedPages(getTotalFetchedPages() + 1);
+				addPage(await fetchPage(pageInformation.pullRequestPage));
 			} else {
 				// Case 1&3. Fetch all the pages we have fetched in the past, or in case 1, just a single page.
 
 				if (pageInformation.pullRequestPage === 0) {
 					// Case 1. Pretend we have previously fetched the first page, then hand off to the case 3 machinery to "fetch all pages we have fetched in the past"
 					pageInformation.pullRequestPage = 1;
+					setTotalFetchedPages(getTotalFetchedPages() + 1);
 				}
 
 				const pages = await Promise.all(
@@ -1162,41 +1450,40 @@ export class FolderRepositoryManager extends Disposable {
 
 			pageInformation.hasMorePages = itemData.hasMorePages;
 
-			// Break early if
+			// Determine if we should break early from the loop:
 			// 1) we've received data AND
 			// 2) either we're fetching just the next page (case 2)
 			//    OR we're fetching all (cases 1&3), and we've fetched as far as we had previously (or further, in case 1).
-			if (
-				itemData.items.length &&
-				(options.fetchNextPage ||
-					((options.fetchNextPage === false) && !options.fetchOnePagePerRepo && (pagesFetched >= getTotalFetchedPages())))
-			) {
-				if (getTotalFetchedPages() === 0) {
-					// We're in case 1, manually set number of pages we looked through until we found first results.
-					setTotalFetchedPages(pagesFetched);
-				}
+			// 3) AND the user hasn't explicitly configured remotes (if they have, we should search all of them)
+			const hasReceivedData = itemData.items.length > 0;
+			const isFetchingNextPage = options.fetchNextPage;
+			const hasReachedPreviousFetchLimit = (options.fetchNextPage === false) && !options.fetchOnePagePerRepo && (pagesFetched >= getTotalFetchedPages());
+			const shouldBreakEarly = hasReceivedData && (isFetchingNextPage || hasReachedPreviousFetchLimit) && !hasUserConfiguredRemotes;
 
+			if (shouldBreakEarly) {
 				return {
 					items: itemData.items,
-					hasMorePages: pageInformation.hasMorePages,
+					hasMorePages: hasMorePages(),
 					hasUnsearchedRepositories: i < githubRepositories.length - 1,
 					totalCount: itemData.totalCount,
+					paginationProgress: paginationProgress()
 				};
 			}
 		}
 
 		return {
 			items: itemData.items,
-			hasMorePages: false,
+			hasMorePages: hasMorePages(),
 			hasUnsearchedRepositories: false,
-			totalCount: itemData.totalCount
+			totalCount: itemData.totalCount,
+			paginationProgress: paginationProgress()
 		};
 	}
 
 	async getPullRequestsForCategory(githubRepository: GitHubRepository, categoryQuery: string, page?: number): Promise<PullRequestData | undefined> {
 		try {
 			Logger.debug(`Fetch pull request category ${categoryQuery} - enter`, this.id);
-			const { octokit, query, schema } = await githubRepository.ensure();
+			const { octokit } = await githubRepository.ensure();
 
 			/* __GDPR__
 				"pr.search.category" : {
@@ -1212,18 +1499,14 @@ export class FolderRepositoryManager extends Disposable {
 				page: page || 1,
 			});
 
-			const promises: Promise<{ data: PullRequestResponse, repo: GitHubRepository } | undefined>[] = data.items.map(async (item) => {
+			const promises: Promise<{ data: PullRequestModel | undefined, repo: GitHubRepository } | undefined>[] = data.items.map(async (item) => {
 				const protocol = new Protocol(item.repository_url);
 
 				const prRepo = await this.createGitHubRepositoryFromOwnerName(protocol.owner, protocol.repositoryName);
-				const { data } = await query<PullRequestResponse>({
-					query: schema.PullRequest,
-					variables: {
-						owner: prRepo.remote.owner,
-						name: prRepo.remote.repositoryName,
-						number: item.number
-					}
-				});
+				if (!prRepo) {
+					return undefined;
+				}
+				const data = await prRepo.getPullRequest(item.number, 'FolderRepositoryManager.getPullRequestsForCategory', false, true);
 				return { data, repo: prRepo };
 			});
 
@@ -1232,25 +1515,28 @@ export class FolderRepositoryManager extends Disposable {
 
 			const pullRequests = (await Promise.all(pullRequestResponses
 				.map(async response => {
-					if (!response?.data.repository) {
+					if (!response?.data) {
 						Logger.appendLine('Pull request doesn\'t appear to exist.', this.id);
 						return null;
 					}
 
-					// Pull requests fetched with a query can be from any repo.
-					// We need to use the correct GitHubRepository for this PR.
-					return response.repo.createOrUpdatePullRequestModel(
-						await parseGraphQLPullRequest(response.data.repository.pullRequest, response.repo), true
-					);
+					return response.data;
 				})))
 				.filter(item => item !== null) as PullRequestModel[];
+
+			// GitHub's search API can return stale results whose state doesn't match the query.
+			// Post-filter to ensure only PRs with the requested state are included.
+			const queryState = getStateFromQuery(categoryQuery);
+			const filteredPullRequests = queryState
+				? pullRequests.filter(pr => pr.state === queryState)
+				: pullRequests;
 
 			Logger.debug(`Fetch pull request category ${categoryQuery} - done`, this.id);
 
 			return {
-				items: pullRequests,
+				items: filteredPullRequests,
 				hasMorePages,
-				totalCount: data.total_count
+				totalCount: data.total_count - (pullRequests.length - filteredPullRequests.length)
 			};
 		} catch (e) {
 			Logger.error(`Fetching pull request with query failed: ${e}`, this.id);
@@ -1344,26 +1630,41 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
-	async getMaxIssue(): Promise<number> {
-		const maxIssues = await Promise.all(
-			this._githubRepositories.map(repository => {
-				return repository.getMaxIssue();
-			}),
-		);
-		let max: number = 0;
-		for (const issueNumber of maxIssues) {
-			if (issueNumber !== undefined) {
-				max = Math.max(max, issueNumber);
+	async getMaxIssue(repository: Repository): Promise<number> {
+		const remoteNames = new Set(repository.state.remotes.map(remote => remote.name));
+		const ghRepo = this._githubRepositories.find(repo => remoteNames.has(repo.remote.remoteName));
+		if (!ghRepo) {
+			return 0;
+		}
+
+		const reposToCheck: GitHubRepository[] = [ghRepo];
+		const metadata = await ghRepo.getMetadata();
+		if (metadata.fork) {
+			for (const repo of this._githubRepositories) {
+				if (repo !== ghRepo && repo.remote.repositoryName === ghRepo.remote.repositoryName) {
+					reposToCheck.push(repo);
+				}
+			}
+		}
+
+		const maxIssues = await Promise.all(reposToCheck.map(repo => repo.getMaxIssue()));
+		let max = 0;
+		for (const value of maxIssues) {
+			if (value !== undefined) {
+				max = Math.max(max, value);
 			}
 		}
 		return max;
 	}
 
 	async getIssueTemplates(): Promise<vscode.Uri[]> {
-		const pattern = '{docs,.github}/ISSUE_TEMPLATE/*.md';
-		return vscode.workspace.findFiles(
-			new vscode.RelativePattern(this._repository.rootUri, pattern), null
-		);
+		const mdPattern = '{docs,.github}/ISSUE_TEMPLATE/*.md';
+		const ymlPattern = '{docs,.github}/ISSUE_TEMPLATE/*.yml';
+		const [mdTemplates, ymlTemplates] = await Promise.all([
+			vscode.workspace.findFiles(new vscode.RelativePattern(this._repository.rootUri, mdPattern), null),
+			vscode.workspace.findFiles(new vscode.RelativePattern(this._repository.rootUri, ymlPattern), null)
+		]);
+		return [...mdTemplates, ...ymlTemplates];
 	}
 
 	async getPullRequestTemplateBody(owner: string): Promise<string | undefined> {
@@ -1377,6 +1678,29 @@ export class FolderRepositoryManager extends Disposable {
 			return this.getOwnerPullRequestTemplate(owner);
 		} catch (e) {
 			Logger.error(`Error fetching pull request template for ${owner}: ${e instanceof Error ? e.message : e}`, this.id);
+		}
+	}
+
+	async getAllPullRequestTemplates(owner: string): Promise<string[] | undefined> {
+		try {
+			const repository = this.gitHubRepositories.find(repo => repo.remote.owner === owner);
+			if (!repository) {
+				return undefined;
+			}
+			const templates = await repository.getPullRequestTemplates();
+			if (templates && templates.length > 0) {
+				return templates;
+			}
+
+			// If there's no local template, look for owner-wide templates
+			const githubRepository = await this.createGitHubRepositoryFromOwnerName(owner, '.github');
+			if (!githubRepository) {
+				return undefined;
+			}
+			return githubRepository.getPullRequestTemplates();
+		} catch (e) {
+			Logger.error(`Error fetching pull request templates for ${owner}: ${e instanceof Error ? e.message : e}`, this.id);
+			return undefined;
 		}
 	}
 
@@ -1495,30 +1819,23 @@ export class FolderRepositoryManager extends Disposable {
 		}
 
 		const upstreamRef = branch ? branch.upstream : this.upstreamRef;
-		if (upstreamRef) {
+		// A remote of "." means the branch tracks another local branch.
+		if (upstreamRef && upstreamRef.remote !== '.') {
 			// If our current branch has an upstream ref set, find its GitHubRepository.
 			const upstream = this.findRepo(byRemoteName(upstreamRef.remote));
+			if (upstream) {
+				return upstream;
+			}
 
 			// If the upstream wasn't listed in the remotes setting, create a GitHubRepository
 			// object for it if is does point to GitHub.
-			if (!upstream) {
-				const remote = (await this.getAllGitHubRemotes()).find(r => r.remoteName === upstreamRef.remote);
-				if (remote) {
-					return this.createAndAddGitHubRepository(remote, this._credentialStore);
-				}
-
-				Logger.error(`The remote '${upstreamRef.remote}' is not a GitHub repository.`, this.id);
-
-				// No GitHubRepository? We currently won't try pushing elsewhere,
-				// so fail.
-				throw new BadUpstreamError(this.repository.state.HEAD!.name!, upstreamRef, 'is not a GitHub repo');
+			const remote = (await this.getAllGitHubRemotes()).find(r => r.remoteName === upstreamRef.remote);
+			if (remote) {
+				return this.createAndAddGitHubRepository(remote, this._credentialStore);
 			}
-
-			// Otherwise, we'll push upstream.
-			return upstream;
 		}
 
-		// If no upstream is set, let's go digging.
+		// If no GitHub upstream is set, let's go digging.
 		const [first, ...rest] = this._githubRepositories;
 		return !rest.length // Is there only one GitHub remote?
 			? first // I GUESS THAT'S WHAT WE'RE GOING WITH, THEN.
@@ -1548,7 +1865,7 @@ export class FolderRepositoryManager extends Disposable {
 		return HEAD && HEAD.upstream;
 	}
 
-	async createPullRequest(params: OctokitCommon.PullsCreateParams): Promise<PullRequestModel | undefined> {
+	async createPullRequest(params: OctokitCommon.PullsCreateParams, isRetryAfterPush: boolean = false): Promise<PullRequestModel | undefined> {
 		const repo = this._githubRepositories.find(
 			r => r.remote.owner === params.owner && r.remote.repositoryName === params.repo,
 		);
@@ -1572,7 +1889,8 @@ export class FolderRepositoryManager extends Disposable {
 			this.telemetry.sendTelemetryEvent('pr.create.success', { isDraft: (params.draft || '').toString() });
 			return pullRequestModel;
 		} catch (e) {
-			if (e.message.indexOf('No commits between ') > -1) {
+			// If there are still no commits after pushing, then pushing again won't help.
+			if (!isRetryAfterPush && e.message.indexOf('No commits between ') > -1) {
 				// There are unpushed commits
 				if (this._repository.state.HEAD?.ahead) {
 					// Offer to push changes
@@ -1584,7 +1902,7 @@ export class FolderRepositoryManager extends Disposable {
 					);
 					if (shouldPush === pushCommits) {
 						await this._repository.push();
-						return this.createPullRequest(params);
+						return this.createPullRequest(params, true);
 					} else {
 						return;
 					}
@@ -1602,7 +1920,7 @@ export class FolderRepositoryManager extends Disposable {
 						await this._repository.add(this._repository.state.indexChanges.map(change => change.uri.fsPath));
 						await this.repository.commit(`${params.title}${params.body ? `\n${params.body}` : ''}`);
 						await this._repository.push();
-						return this.createPullRequest(params);
+						return this.createPullRequest(params, true);
 					} else {
 						return;
 					}
@@ -1948,23 +2266,10 @@ export class FolderRepositoryManager extends Disposable {
 			progress.report({ message: vscode.l10n.t('Deleted {0} of {1} branches', deletedBranches, totalBranches) });
 		};
 
-		const deleteConfig = async (branch: string) => {
-			await PullRequestGitHelper.associateBaseBranchWithBranch(this.repository, branch, undefined);
-			await PullRequestGitHelper.associateBranchWithPullRequest(this.repository, undefined, branch);
-		};
-
-		// delete configs first since that can't be parallelized
-		for (const pick of picks) {
-			await deleteConfig(pick.label);
-		}
-
 		// batch deleting the branches to avoid consuming all available resources
 		await batchPromiseAll(picks, 5, async (pick) => {
 			try {
 				await this.repository.deleteBranch(pick.label, true);
-				if ((await PullRequestGitHelper.getMatchingPullRequestMetadataForBranch(this.repository, pick.label))) {
-					console.log(`Branch ${pick.label} was not deleted`);
-				}
 				reportProgress();
 			} catch (e) {
 				if (typeof e.stderr === 'string' && e.stderr.includes('not found')) {
@@ -1978,9 +2283,64 @@ export class FolderRepositoryManager extends Disposable {
 				}
 			}
 		});
+
+		// Git removes the whole config section when deleting a branch, including keys with multiple values.
+		// Recreate deleted branches when a provider leaves config behind so Git can perform that cleanup again.
+		// The last dot separates the variable name from the section; a branch name can contain dots.
+		const configSection = (key: string) => key.slice(0, key.lastIndexOf('.'));
+		const sectionsAfterDeletion = new Set((await this.repository.getConfigs()).map(({ key }) => configSection(key)));
+		const branchesNeedingRetry = new Set(needsRetry?.map(pick => pick.label));
+		const branchesToClean = picks.filter(pick => !branchesNeedingRetry.has(pick.label));
+		const sectionsNeedingCleanup = new Set<string>();
+		for (const { label } of branchesToClean) {
+			const section = `branch.${label}`;
+			if (!sectionsAfterDeletion.has(section)) {
+				continue;
+			}
+			sectionsNeedingCleanup.add(section);
+			try {
+				await this.repository.createBranch(label, false, 'HEAD');
+				await this.repository.deleteBranch(label, true);
+			} catch (e) {
+				Logger.error(`Failed to remove leftover git config section for ${label}: ${e}`, this.id);
+			}
+		}
+
+		// Clear associations serially before refreshing the remaining config.
+		for (const { label } of branchesToClean) {
+			await PullRequestGitHelper.associateBaseBranchWithBranch(this.repository, label, undefined);
+			await PullRequestGitHelper.associateBranchWithPullRequest(this.repository, undefined, label);
+		}
+
+		// Refresh after the fallback deletions, then remove remaining keys serially.
+		if (this.repository.unsetConfig && sectionsNeedingCleanup.size) {
+			for (const { key } of await this.repository.getConfigs()) {
+				if (!sectionsNeedingCleanup.has(configSection(key))) {
+					continue;
+				}
+				try {
+					await this.repository.unsetConfig(key);
+				} catch (e) {
+					Logger.error(`Failed to remove leftover git config ${key}: ${e}`, this.id);
+				}
+			}
+		}
 		if (needsRetry && needsRetry.length) {
 			await this.deleteBranches(needsRetry, nonExistantBranches, progress, totalBranches, deletedBranches);
 		}
+	}
+
+	private async deleteRemotes(picks: readonly vscode.QuickPickItem[]): Promise<{ label: string; error: unknown }[]> {
+		const failures: { label: string; error: unknown }[] = [];
+		for (const pick of picks) {
+			try {
+				await this.repository.removeRemote(pick.label);
+			} catch (error) {
+				Logger.error(`Failed to delete remote ${pick.label}: ${formatError(error)}`, this.id);
+				failures.push({ label: pick.label, error });
+			}
+		}
+		return failures;
 	}
 
 	async deleteLocalBranchesNRemotes() {
@@ -2006,43 +2366,98 @@ export class FolderRepositoryManager extends Disposable {
 				quickPick.items = [{ label: vscode.l10n.t('No local branches to delete'), picked: false }];
 			}
 
-			let firstStep = true;
+			let step: 'branches' | 'worktrees' | 'remotes' = 'branches';
+			let nonExistantBranches = new Set<string>();
+			let branchPicks: readonly vscode.QuickPickItem[] = [];
+
+			const showWorktreeStep = (worktreeItems: (vscode.QuickPickItem & { worktreePath: string })[]) => {
+				quickPick.canSelectMany = true;
+				quickPick.value = '';
+				quickPick.placeholder = vscode.l10n.t('Do you want to delete the associated worktrees?');
+				quickPick.items = worktreeItems;
+				quickPick.selectedItems = worktreeItems.filter(item => item.picked);
+				step = 'worktrees';
+			};
+
+			const deleteBranchesAndShowRemoteStep = async () => {
+				if (branchPicks.length) {
+					await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Cleaning up') }, async (progress) => {
+						try {
+							await this.deleteBranches(branchPicks, nonExistantBranches, progress, branchPicks.length, 0, []);
+						} catch (e) {
+							quickPick.hide();
+							vscode.window.showErrorMessage(vscode.l10n.t('Deleting branches failed: {0} {1}', e.message, e.stderr));
+						}
+					});
+				}
+
+				const remoteItems = await this.getRemoteDeletionItems(nonExistantBranches);
+				if (remoteItems && remoteItems.length) {
+					quickPick.canSelectMany = true;
+					quickPick.placeholder = vscode.l10n.t('Choose remotes you want to delete permanently');
+					quickPick.items = remoteItems;
+					quickPick.selectedItems = remoteItems.filter(item => item.picked);
+					step = 'remotes';
+				} else {
+					quickPick.hide();
+				}
+			};
+
 			quickPick.onDidAccept(async () => {
 				quickPick.busy = true;
 
-				if (firstStep) {
-					const picks = quickPick.selectedItems;
-					const nonExistantBranches = new Set<string>();
+				if (step === 'branches') {
+					branchPicks = quickPick.selectedItems;
+					nonExistantBranches = new Set<string>();
+
+					// Find which selected branches have worktrees (must be deleted before the branch)
+					const preferredWorktreeDeletion = !!vscode.workspace
+						.getConfiguration(PR_SETTINGS_NAMESPACE)
+						.get<boolean>(`${DEFAULT_DELETION_METHOD}.${SELECT_WORKTREE}`);
+					const worktreeItems: (vscode.QuickPickItem & { worktreePath: string })[] = [];
+					for (const pick of branchPicks) {
+						const worktreeUri = this.getWorktreeForBranch(pick.label);
+						if (worktreeUri && !vscode.workspace.workspaceFolders?.some(folder =>
+							folder.uri.fsPath === worktreeUri.fsPath ||
+							(process.platform === 'win32' && folder.uri.fsPath.toLowerCase() === worktreeUri.fsPath.toLowerCase())
+						)) {
+							worktreeItems.push({
+								label: pick.label,
+								description: worktreeUri.fsPath,
+								picked: preferredWorktreeDeletion,
+								worktreePath: worktreeUri.fsPath,
+							});
+						}
+					}
+
+					if (worktreeItems.length && this.repository.deleteWorktree) {
+						showWorktreeStep(worktreeItems);
+					} else {
+						await deleteBranchesAndShowRemoteStep();
+					}
+				} else if (step === 'worktrees') {
+					const picks = quickPick.selectedItems as readonly (vscode.QuickPickItem & { worktreePath: string })[];
 					if (picks.length) {
-						await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Cleaning up') }, async (progress) => {
-							try {
-								await this.deleteBranches(picks, nonExistantBranches, progress, picks.length, 0, []);
-							} catch (e) {
-								quickPick.hide();
-								vscode.window.showErrorMessage(vscode.l10n.t('Deleting branches failed: {0} {1}', e.message, e.stderr));
+						await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Deleting {0} worktrees...', picks.length) }, async () => {
+							for (const pick of picks) {
+								try {
+									await this.removeWorktree(pick.worktreePath);
+								} catch (e) {
+									Logger.error(`Failed to delete worktree ${pick.worktreePath}: ${e}`, this.id);
+								}
 							}
 						});
 					}
-
-					firstStep = false;
-					const remoteItems = await this.getRemoteDeletionItems(nonExistantBranches);
-
-					if (remoteItems && remoteItems.length) {
-						quickPick.canSelectMany = true;
-						quickPick.placeholder = vscode.l10n.t('Choose remotes you want to delete permanently');
-						quickPick.items = remoteItems;
-						quickPick.selectedItems = remoteItems.filter(item => item.picked);
-					} else {
-						quickPick.hide();
-					}
+					await deleteBranchesAndShowRemoteStep();
 				} else {
-					// batch deleting the remotes to avoid consuming all available resources
 					const picks = quickPick.selectedItems;
 					if (picks.length) {
 						await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Deleting {0} remotes...', picks.length) }, async () => {
-							await batchPromiseAll(picks, 5, async pick => {
-								await this.repository.removeRemote(pick.label);
-							});
+							const failures = await this.deleteRemotes(picks);
+							if (failures.length) {
+								const message = failures.map(({ label, error }) => `${label}: ${formatError(error)}`).join('\n');
+								await vscode.window.showErrorMessage(vscode.l10n.t('Deleting remotes failed:\n{0}', message));
+							}
 						});
 					}
 					quickPick.hide();
@@ -2104,24 +2519,33 @@ export class FolderRepositoryManager extends Disposable {
 			}
 
 			if (!pullRequest.mergeBase) {
-				const { data } = await octokit.call(octokit.api.repos.compareCommits, {
-					repo: remote.repositoryName,
-					owner: remote.owner,
-					base: `${pullRequest.base.repositoryCloneUrl.owner}:${pullRequest.base.ref}`,
-					head: `${pullRequest.head.repositoryCloneUrl.owner}:${pullRequest.head.ref}`,
-				});
+				try {
+					const { data } = await octokit.call(octokit.api.repos.compareCommits, {
+						repo: remote.repositoryName,
+						owner: remote.owner,
+						base: `${pullRequest.base.repositoryCloneUrl.owner}:${pullRequest.base.ref}`,
+						head: `${pullRequest.head.repositoryCloneUrl.owner}:${pullRequest.head.ref}`,
+					});
 
-				pullRequest.mergeBase = data.merge_base_commit.sha;
+					pullRequest.mergeBase = data.merge_base_commit.sha;
+				} catch (e) {
+					// Computing the merge base via the compare-commits API can fail (for example,
+					// returning 404 for cross-fork pull requests with divergent histories or when
+					// a fork has been deleted). This is non-fatal enrichment data, so log and fall
+					// back to the base sha rather than surfacing an error popup to the user.
+					Logger.warn(`Fetching Pull Request merge base failed: ${formatError(e)}`, this.id);
+					pullRequest.mergeBase = pullRequest.base.sha;
+				}
 			}
 		} catch (e) {
-			vscode.window.showErrorMessage(vscode.l10n.t('Fetching Pull Request merge base failed: {0}', formatError(e)));
+			Logger.error(`Fulfill pull request missing info failed: ${formatError(e)}`, this.id);
 		}
 		Logger.debug(`Fulfill pull request missing info - done`, this.id);
 	}
 
 	//#region Git related APIs
 
-	private async resolveItem(owner: string, repositoryName: string): Promise<GitHubRepository | undefined> {
+	private async resolveItem(owner: string, repositoryName: string, resolveMetadata: boolean = true): Promise<GitHubRepository | undefined> {
 		let githubRepo = this._githubRepositories.find(repo => {
 			const ret =
 				repo.remote.owner.toLowerCase() === owner.toLowerCase() &&
@@ -2132,7 +2556,7 @@ export class FolderRepositoryManager extends Disposable {
 		if (!githubRepo) {
 			Logger.appendLine(`GitHubRepository not found: ${owner}/${repositoryName}`, this.id);
 			// try to create the repository
-			githubRepo = await this.createGitHubRepositoryFromOwnerName(owner, repositoryName);
+			githubRepo = await this.createGitHubRepositoryFromOwnerName(owner, repositoryName, resolveMetadata);
 		}
 		return githubRepo;
 	}
@@ -2150,11 +2574,23 @@ export class FolderRepositoryManager extends Disposable {
 		repositoryName: string,
 		pullRequestNumber: number,
 		useCache: boolean = false,
+		loadMode: 'default' | 'overview' = 'default',
 	): Promise<PullRequestModel | undefined> {
-		const githubRepo = await this.resolveItem(owner, repositoryName);
+		const githubRepo = await this.resolveItem(owner, repositoryName, loadMode !== 'overview');
 		Logger.trace(`Found GitHub repo for pr #${pullRequestNumber}: ${githubRepo ? 'yes' : 'no'}`, this.id);
 		if (githubRepo) {
-			const pr = await githubRepo.getPullRequest(pullRequestNumber, useCache);
+			const pullRequestPromise = githubRepo.getPullRequest(pullRequestNumber, 'FolderRepositoryManager.resolvePullRequest', useCache, false, loadMode);
+			let pr: PullRequestModel | undefined;
+			if (loadMode === 'overview') {
+				// Both are needed to render the overview, but neither depends on the other.
+				const [accessibleRepository, pullRequest] = await Promise.all([
+					this.validateGitHubRepositoryAccess(githubRepo),
+					pullRequestPromise,
+				]);
+				pr = accessibleRepository ? pullRequest : undefined;
+			} else {
+				pr = await pullRequestPromise;
+			}
 			Logger.trace(`Found GitHub pr repo for pr #${pullRequestNumber}: ${pr ? 'yes' : 'no'}`, this.id);
 			return pr;
 		}
@@ -2181,36 +2617,29 @@ export class FolderRepositoryManager extends Disposable {
 	async resolveUser(owner: string, repositoryName: string, login: string): Promise<User | undefined> {
 		Logger.debug(`Fetch user ${login}`, this.id);
 		const githubRepository = await this.createGitHubRepositoryFromOwnerName(owner, repositoryName);
-		return githubRepository.resolveUser(login);
-	}
-
-	async getMatchingPullRequestMetadataForBranch() {
-		if (!this.repository || !this.repository.state.HEAD || !this.repository.state.HEAD.name) {
-			return null;
-		}
-
-		const matchingPullRequestMetadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranch(
-			this.repository,
-			this.repository.state.HEAD.name,
-		);
-		return matchingPullRequestMetadata;
+		return githubRepository?.resolveUser(login);
 	}
 
 	async getMatchingPullRequestMetadataFromGitHub(branch: Branch, remoteName?: string, remoteUrl?: string, upstreamBranchName?: string): Promise<
 		(PullRequestMetadata & { model: PullRequestModel }) | null
 	> {
 		try {
-			if (remoteName) {
-				return this.getMatchingPullRequestMetadataFromGitHubWithRemoteName(remoteName, upstreamBranchName);
+			const upstreamMatch = await this.getUpstreamPullRequestMatch(branch.name, upstreamBranchName);
+			if (upstreamMatch === 'none') {
+				return null;
 			}
-			return this.getMatchingPullRequestMetadataFromGitHubWithUrl(branch, remoteUrl, upstreamBranchName);
+			const openOnly = upstreamMatch === 'open';
+			if (remoteName) {
+				return this.getMatchingPullRequestMetadataFromGitHubWithRemoteName(remoteName, upstreamBranchName, openOnly);
+			}
+			return this.getMatchingPullRequestMetadataFromGitHubWithUrl(branch, remoteUrl, upstreamBranchName, openOnly);
 		} catch (e) {
 			Logger.error(`Unable to get matching pull request metadata from GitHub: ${e}`, this.id);
 			return null;
 		}
 	}
 
-	async getMatchingPullRequestMetadataFromGitHubWithUrl(branch: Branch, remoteUrl?: string, upstreamBranchName?: string): Promise<
+	async getMatchingPullRequestMetadataFromGitHubWithUrl(branch: Branch, remoteUrl?: string, upstreamBranchName?: string, openOnly: boolean = false): Promise<
 		(PullRequestMetadata & { model: PullRequestModel }) | null
 	> {
 		Logger.debug(`Searching GitHub for a PR with branch ${upstreamBranchName} and remote ${remoteUrl}`, this.id);
@@ -2226,18 +2655,24 @@ export class FolderRepositoryManager extends Disposable {
 				headGitHubRepo = await this.createGitHubRepository(remote, this.credentialStore, true, true);
 			}
 		}
-		const matchingPR = await this.doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo, upstreamBranchName);
-		if (matchingPR && (branch.upstream === undefined) && headGitHubRepo && branch.name) {
-			const newRemote = await PullRequestGitHelper.createRemote(this.repository, headGitHubRepo?.remote, protocol);
-			const trackedBranchName = `refs/remotes/${newRemote}/${matchingPR.model.head?.name}`;
-			await this.repository.fetch({ remote: newRemote, ref: matchingPR.model.head?.name });
-			await this.repository.setBranchUpstream(branch.name, trackedBranchName);
+		const matchingPR = await this.doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo, upstreamBranchName, openOnly);
+		const headBranchName = matchingPR?.model.head?.ref;
+		if (matchingPR && headBranchName && (branch.upstream === undefined) && headGitHubRepo && branch.name) {
+			// Setting up the upstream is best effort: a failed fetch (for example, an SSH key that needs a passphrase)
+			// must not prevent the branch from being recognized as the pull request's branch.
+			try {
+				const newRemote = await PullRequestGitHelper.createRemote(this.repository, headGitHubRepo.remote, protocol);
+				await this.repository.fetch({ remote: newRemote, ref: headBranchName });
+				await this.repository.setBranchUpstream(branch.name, `refs/remotes/${newRemote}/${headBranchName}`);
+			} catch (e) {
+				Logger.warn(`Unable to set the upstream of branch ${branch.name} for pull request #${matchingPR.prNumber}: ${formatError(e)}`, this.id);
+			}
 		}
 
 		return matchingPR;
 	}
 
-	async getMatchingPullRequestMetadataFromGitHubWithRemoteName(remoteName?: string, upstreamBranchName?: string): Promise<
+	async getMatchingPullRequestMetadataFromGitHubWithRemoteName(remoteName?: string, upstreamBranchName?: string, openOnly: boolean = false): Promise<
 		(PullRequestMetadata & { model: PullRequestModel }) | null
 	> {
 		Logger.debug(`Searching GitHub for a PR with branch ${upstreamBranchName} and remote ${remoteName}`, this.id);
@@ -2262,10 +2697,10 @@ export class FolderRepositoryManager extends Disposable {
 			}
 		}
 
-		return this.doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo, upstreamBranchName);
+		return this.doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo, upstreamBranchName, openOnly);
 	}
 
-	private async doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo?: GitHubRepository, upstreamBranchName?: string): Promise<
+	private async doGetMatchingPullRequestMetadataFromGitHub(headGitHubRepo?: GitHubRepository, upstreamBranchName?: string, openOnly: boolean = false): Promise<
 		(PullRequestMetadata & { model: PullRequestModel }) | null
 	> {
 		if (!headGitHubRepo || !upstreamBranchName) {
@@ -2288,7 +2723,9 @@ export class FolderRepositoryManager extends Disposable {
 		// Search through each github repo to see if it has a PR with this head branch.
 		for (const repo of parentRepos) {
 			const matchingPullRequest = await repo.getPullRequestForBranch(upstreamBranchName, headRepoMetadata.owner.login);
-			if (matchingPullRequest) {
+			if (matchingPullRequest && openOnly && !matchingPullRequest.isOpen) {
+				Logger.debug(`Pull request #${matchingPullRequest.number} for ${upstreamBranchName} is not open, not matching it to a branch that tracks ${upstreamBranchName} under another name`, this.id);
+			} else if (matchingPullRequest) {
 				return {
 					owner: repo.remote.owner,
 					repositoryName: repo.remote.repositoryName,
@@ -2308,6 +2745,58 @@ export class FolderRepositoryManager extends Disposable {
 		return await PullRequestGitHelper.getBranchNRemoteForPullRequest(this.repository, pullRequest);
 	}
 
+	getWorktreeForBranch(branchName: string): vscode.Uri | undefined {
+		const worktrees = this.repository.state.worktrees;
+		if (!worktrees) {
+			return undefined;
+		}
+		const refsHeadsPrefix = 'refs/heads/';
+		const worktree = worktrees.find(wt => {
+			if (wt.main) {
+				return false;
+			}
+			const ref = wt.ref.startsWith(refsHeadsPrefix) ? wt.ref.substring(refsHeadsPrefix.length) : wt.ref;
+			return ref === branchName;
+		});
+		return worktree ? vscode.Uri.file(worktree.path) : undefined;
+	}
+
+	/**
+	 * A branch created from a base branch (e.g. `git checkout -b my-feature origin/dev`) tracks that base branch, so its
+	 * upstream name isn't the branch's own name on the remote and matches pull requests from the base branch instead.
+	 * Such a branch is only matched to an open pull request by its upstream, since tracking another pull request's branch
+	 * under a different name is a legitimate setup, and isn't matched at all when it's checked out in a worktree.
+	 * Branches created for a pull request (e.g. fork pull requests checked out as `pr/<author>/<number>`) also track a
+	 * branch with another name, but they're associated with the pull request when they're created.
+	 */
+	private async getUpstreamPullRequestMatch(branchName: string | undefined, upstreamBranchName: string | undefined): Promise<'all' | 'open' | 'none'> {
+		if (!branchName || !upstreamBranchName || branchName === upstreamBranchName) {
+			return 'all';
+		}
+		const metadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this.repository, [branchName]);
+		if (metadata.has(branchName)) {
+			return 'all';
+		}
+		if (this.getWorktreeForBranch(branchName)) {
+			Logger.debug(`Branch ${branchName} is checked out in a worktree and tracks ${upstreamBranchName}, not looking for a pull request by its upstream`, this.id);
+			return 'none';
+		}
+		return 'open';
+	}
+
+	async removeWorktree(worktreePath: string): Promise<void> {
+		if (!this.repository.deleteWorktree) {
+			Logger.error(`deleteWorktree is not available on this repository`, this.id);
+			return;
+		}
+		try {
+			await this.repository.deleteWorktree(worktreePath);
+		} catch (e) {
+			Logger.error(`Failed to remove worktree ${worktreePath}: ${e}`, this.id);
+			throw e;
+		}
+	}
+
 	async fetchAndCheckout(pullRequest: PullRequestModel, progress: vscode.Progress<{ message?: string; increment?: number }>): Promise<void> {
 		await PullRequestGitHelper.fetchAndCheckout(this.repository, this._allGitHubRemotes, pullRequest, progress);
 	}
@@ -2322,6 +2811,21 @@ export class FolderRepositoryManager extends Disposable {
 		}
 
 		const isBrowser = (vscode.env.appHost === 'vscode.dev' || vscode.env.appHost === 'github.dev');
+
+		if (pullRequest.item.mergeable !== PullRequestMergeability.Conflict && !pullRequest.githubRepository.remote.isEnterprise) {
+			const result = await vscode.window.withProgress(
+				{ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Updating branch...') },
+				async () => {
+					const success = await pullRequest.updateBranchWithGraphQL();
+					if (success && pullRequest.isActive) {
+						await this.repository.pull();
+					}
+					return success;
+				}
+			);
+			return result;
+		}
+
 		if (!pullRequest.isActive || isBrowser) {
 			const conflictModel = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Finding conflicts...') }, () => createConflictResolutionModel(pullRequest));
 			if (conflictModel === undefined) {
@@ -2330,7 +2834,8 @@ export class FolderRepositoryManager extends Disposable {
 			}
 			let continueWithMerge = true;
 			if (pullRequest.item.mergeable === PullRequestMergeability.Conflict) {
-				const githubRepos = await Promise.all([this.createGitHubRepositoryFromOwnerName(pullRequest.head!.owner, pullRequest.head!.repositoryCloneUrl.repositoryName), this.createGitHubRepositoryFromOwnerName(pullRequest.base.owner, pullRequest.base.repositoryCloneUrl.repositoryName)]);
+				const githubRepoResults = await Promise.all([this.createGitHubRepositoryFromOwnerName(pullRequest.head!.owner, pullRequest.head!.repositoryCloneUrl.repositoryName), this.createGitHubRepositoryFromOwnerName(pullRequest.base.owner, pullRequest.base.repositoryCloneUrl.repositoryName)]);
+				const githubRepos = githubRepoResults.filter((r): r is GitHubRepository => !!r);
 				const coordinator = new ConflictResolutionCoordinator(this.telemetry, conflictModel, githubRepos);
 				continueWithMerge = await coordinator.enterConflictResolutionAndWaitForExit();
 				coordinator.dispose();
@@ -2389,7 +2894,7 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	async fetchById(githubRepo: GitHubRepository, id: number): Promise<PullRequestModel | undefined> {
-		const pullRequest = await githubRepo.getPullRequest(id);
+		const pullRequest = await githubRepo.getPullRequest(id, 'FolderRepositoryManager.fetchById');
 		if (pullRequest) {
 			return pullRequest;
 		} else {
@@ -2397,21 +2902,29 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
-	public async checkoutDefaultBranch(branch: string): Promise<void> {
-		const CHECKOUT_DEFAULT_BRANCH = 'checkoutDefaultBranch';
-		const CHECKOUT_DEFAULT_BRANCH_AND_PULL = 'checkoutDefaultBranchAndPull';
+	public async checkoutDefaultBranch(branch: string, pullRequestModel: PullRequestModel | undefined): Promise<void> {
+		const AND_PULL = 'AndPull';
 
-		const postDoneAction = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<typeof CHECKOUT_DEFAULT_BRANCH | typeof CHECKOUT_DEFAULT_BRANCH_AND_PULL>(POST_DONE, CHECKOUT_DEFAULT_BRANCH);
+		const postDoneAction = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string>(POST_DONE, CHECKOUT_DEFAULT_BRANCH);
 
-		if (postDoneAction === CHECKOUT_DEFAULT_BRANCH_AND_PULL) {
-			await this.checkoutDefaultBranchAndPull(branch);
+		// Determine which branch to checkout
+		let targetBranch = branch;
+		let remoteName: string | undefined = undefined;
+		if (pullRequestModel && postDoneAction.startsWith(CHECKOUT_PULL_REQUEST_BASE_BRANCH)) {
+			// Use the PR's base branch if the setting specifies it
+			targetBranch = pullRequestModel.base.ref;
+			remoteName = pullRequestModel.remote.remoteName;
+		}
+
+		if (postDoneAction.endsWith(AND_PULL)) {
+			await this.checkoutDoneBranchAndPull(targetBranch, remoteName);
 		} else {
-			await this.checkoutDefaultBranchOnly(branch);
+			await this.checkoutDoneBranchOnly(targetBranch, remoteName);
 		}
 	}
 
-	private async checkoutDefaultBranchAndPull(branch: string): Promise<void> {
-		await this.checkoutDefaultBranchOnly(branch);
+	private async checkoutDoneBranchAndPull(branch: string, remoteName?: string): Promise<void> {
+		await this.checkoutDoneBranchOnly(branch, remoteName);
 		// After checking out, pull the latest changes if the branch has an upstream
 		try {
 			const branchObj = await this.repository.getBranch(branch);
@@ -2425,8 +2938,28 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
-	private async checkoutDefaultBranchOnly(branch: string): Promise<void> {
+	private async fetchBranch(branch: string, remoteName: string) {
+		try {
+			await this.repository.fetch({ remote: remoteName, ref: branch });
+			await this.repository.createBranch(branch, false);
+			await this.repository.setBranchUpstream(branch, `refs/remotes/${remoteName}/${branch}`);
+		} catch (e) {
+			Logger.error(`Failed to fetch branch ${branch}: ${e}`, this.id);
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to create branch {0}: {1}', branch, formatError(e)));
+			return;
+		}
+	}
+
+	private async checkoutDoneBranchOnly(branch: string, remoteName?: string): Promise<void> {
 		let branchObj: Branch | undefined;
+		try {
+			branchObj = await this.repository.getBranch(branch);
+		} catch (e) {
+			if (e.message?.includes('No such branch') && remoteName) {
+				await this.fetchBranch(branch, remoteName);
+			}
+		}
+
 		try {
 			branchObj = await this.repository.getBranch(branch);
 
@@ -2513,7 +3046,7 @@ export class FolderRepositoryManager extends Disposable {
 	private async promptPullBrach(pr: PullRequestModel, branch: Branch, autoStashSetting?: boolean) {
 		if (!this._updateMessageShown || autoStashSetting) {
 			// When the PR is from Copilot, we only want to show the notification when Copilot is done working
-			const copilotStatus = await pr.copilotWorkingStatus(pr);
+			const copilotStatus = await pr.copilotWorkingStatus();
 			if (copilotStatus === CopilotWorkingStatus.InProgress) {
 				return;
 			}
@@ -2592,18 +3125,19 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
-	public findExistingGitHubRepository(remote: { owner: string, repositoryName: string, remoteName?: string }): GitHubRepository | undefined {
+	public findExistingGitHubRepository(remote: { owner: string, repositoryName: string, remoteName?: string, normalizedHost?: string }): GitHubRepository | undefined {
 		return this._githubRepositories.find(
 			r =>
 				(r.remote.owner.toLowerCase() === remote.owner.toLowerCase())
 				&& (r.remote.repositoryName.toLowerCase() === remote.repositoryName.toLowerCase())
-				&& (!remote.remoteName || (r.remote.remoteName === remote.remoteName)),
+				&& (!remote.remoteName || (r.remote.remoteName === remote.remoteName))
+				&& (!remote.normalizedHost || r.remote.normalizedHost === remote.normalizedHost),
 		);
 	}
 
 	private async createAndAddGitHubRepository(remote: Remote, credentialStore: CredentialStore, silent?: boolean) {
 		const repoId = this._id + (this._githubRepositories.length * 0.1);
-		const repo = new GitHubRepository(repoId, GitHubRemote.remoteAsGitHub(remote, await this._githubManager.isGitHub(remote.gitProtocol.normalizeUri()!)), this.repository.rootUri, credentialStore, this.telemetry, silent);
+		const repo = new GitHubRepository(repoId, GitHubRemote.remoteAsGitHub(remote, await this._githubManager.isGitHub(remote)), this.repository.rootUri, credentialStore, this.telemetry, silent);
 		this._githubRepositories.push(repo);
 		return repo;
 	}
@@ -2622,22 +3156,62 @@ export class FolderRepositoryManager extends Disposable {
 
 	private _createGitHubRepositoryBulkhead = bulkhead(1, 300);
 	async createGitHubRepository(remote: Remote, credentialStore: CredentialStore, silent?: boolean, ignoreRemoteName: boolean = false): Promise<GitHubRepository> {
+		const repoKey = `${remote.owner.toLowerCase()}/${remote.repositoryName.toLowerCase()}`;
+		if (this._inaccessibleRepos.has(repoKey)) {
+			throw new Error(`Repository ${remote.owner}/${remote.repositoryName} is not accessible.`);
+		}
 		// Use a bulkhead/semaphore to ensure that we don't create multiple GitHubRepositories for the same remote at the same time.
 		return this._createGitHubRepositoryBulkhead.execute(async () => {
-			return this.findExistingGitHubRepository({ owner: remote.owner, repositoryName: remote.repositoryName, remoteName: ignoreRemoteName ? undefined : remote.remoteName }) ??
+			return this.findExistingGitHubRepository({ owner: remote.owner, repositoryName: remote.repositoryName, remoteName: ignoreRemoteName ? undefined : remote.remoteName, normalizedHost: remote.normalizedHost }) ??
 				await this.createAndAddGitHubRepository(remote, credentialStore, silent);
 		});
 	}
 
-	async createGitHubRepositoryFromOwnerName(owner: string, repositoryName: string): Promise<GitHubRepository> {
+	async createGitHubRepositoryFromOwnerName(owner: string, repositoryName: string, resolveMetadata: boolean = true): Promise<GitHubRepository | undefined> {
 		const existing = this.findExistingGitHubRepository({ owner, repositoryName });
 		if (existing) {
 			return existing;
 		}
-		const gitRemotes = parseRepositoryRemotes(this.repository);
+		const repoKey = `${owner.toLowerCase()}/${repositoryName.toLowerCase()}`;
+		if (this._inaccessibleRepos.has(repoKey)) {
+			Logger.debug(`Skipping inaccessible repository: ${owner}/${repositoryName}`, this.id);
+			return undefined;
+		}
+		const gitRemotes = await parseRepositoryRemotesAsync(this.repository);
 		const gitRemote = gitRemotes.find(r => r.owner === owner && r.repositoryName === repositoryName);
 		const uri = gitRemote?.url ?? `https://github.com/${owner}/${repositoryName}`;
-		return this.createAndAddGitHubRepository(new Remote(gitRemote?.remoteName ?? repositoryName, uri, new Protocol(uri)), this._credentialStore);
+		const repo = await this.createGitHubRepository(new Remote(gitRemote?.remoteName ?? repositoryName, uri, new Protocol(uri)), this._credentialStore, undefined, true);
+		return resolveMetadata ? this.validateGitHubRepositoryAccess(repo) : repo;
+	}
+
+	private async validateGitHubRepositoryAccess(repo: GitHubRepository): Promise<GitHubRepository | undefined> {
+		const { owner, repositoryName } = repo.remote;
+		let reason: string;
+		try {
+			await repo.getMetadata();
+			return repo;
+		} catch (e) {
+			// Only a definitive not-found response should prevent subsequent retries.
+			if (getErrorCode(e) !== '404' || isSamlError(e)) {
+				Logger.warn(`Failed to validate repository ${owner}/${repositoryName}: ${formatError(e)}`, this.id);
+				return undefined;
+			}
+			reason = 'error';
+			Logger.appendLine(`Repository ${owner}/${repositoryName} is not accessible: ${e}`, this.id);
+		}
+		Logger.appendLine(`Repository ${owner}/${repositoryName} is not accessible.`, this.id);
+		this._inaccessibleRepos.add(`${owner.toLowerCase()}/${repositoryName.toLowerCase()}`);
+		this.removeGitHubRepository(repo.remote);
+		const gitRemotes = await parseRepositoryRemotesAsync(this.repository);
+		const hasLocalRemote = gitRemotes.some(remote => remote.owner === owner && remote.repositoryName === repositoryName);
+		/* __GDPR__
+			"repository.inaccessible" : {
+				"hasLocalRemote" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" },
+				"reason" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" }
+			}
+		*/
+		this.telemetry.sendTelemetryEvent('repository.inaccessible', { hasLocalRemote: hasLocalRemote.toString(), reason });
+		return undefined;
 	}
 
 	async findUpstreamForItem(item: {
@@ -2766,18 +3340,86 @@ export class FolderRepositoryManager extends Disposable {
 		}
 	}
 
+	/**
+	 * Git pushes to a remote's push URL, which can point to a different repository than its fetch URL, such as a fork.
+	 * @param remote The GitHub remote of the Git remote with the same name.
+	 * @returns The remote for the repository that `git push` sends commits to, or undefined if there is no Git remote
+	 * with this name or its push URL is on another server.
+	 */
+	public async getPushRemote(remote: GitHubRemote): Promise<GitHubRemote | undefined> {
+		const gitRemote = this.repository.state.remotes.find(candidate => candidate.name === remote.remoteName);
+		const pushUrl = gitRemote?.pushUrl ?? gitRemote?.fetchUrl;
+		if (!gitRemote || !pushUrl) {
+			return undefined;
+		}
+		if (pushUrl === gitRemote.fetchUrl) {
+			return remote;
+		}
+		const pushRemote = parseRemote(remote.remoteName, await resolveGitUrl(pushUrl, this.repository));
+		if (!pushRemote || !isOnServerOf(pushRemote, remote)) {
+			return undefined;
+		}
+		return new GitHubRemote(remote.remoteName, pushRemote.url, pushRemote.gitProtocol, remote.githubServerType);
+	}
+
+	/** Whether the Git remote with the name of `remote` fetches from the repository of `remote`. */
+	private async fetchesFrom(remote: GitHubRemote): Promise<boolean> {
+		const fetchUrl = this.repository.state.remotes.find(candidate => candidate.name === remote.remoteName)?.fetchUrl;
+		const fetchRemote = fetchUrl ? parseRemote(remote.remoteName, await resolveGitUrl(fetchUrl, this.repository)) : null;
+		return !!fetchRemote && isOnServerOf(fetchRemote, remote) && isSameRepository(fetchRemote, remote);
+	}
+
+	/**
+	 * Finds the remote of a fork of `githubRepository` that the user can push to, such as one created by an earlier attempt
+	 * whose push failed. Only forks on the same server with a Git remote that fetches from and pushes to the fork are considered.
+	 */
+	private async findPushableFork(githubRepository: GitHubRepository): Promise<GitHubRemote | undefined> {
+		const { owner, repositoryName } = githubRepository.remote;
+		for (const candidate of this.gitHubRepositories) {
+			// A repository that is only known through the API has its name as remote name, which an unrelated Git remote can also have.
+			if ((candidate === githubRepository) || !isOnServerOf(candidate.remote, githubRepository.remote) || !(await this.fetchesFrom(candidate.remote))) {
+				continue;
+			}
+			const pushRemote = await this.getPushRemote(candidate.remote);
+			if (!pushRemote || !isSameRepository(pushRemote, candidate.remote)) {
+				continue;
+			}
+			const forkDetails = await candidate.getRepositoryForkDetails();
+			if (!forkDetails?.isFork || (compareIgnoreCase(forkDetails.parent.owner.login, owner) !== 0) || (compareIgnoreCase(forkDetails.parent.name, repositoryName) !== 0)) {
+				continue;
+			}
+			const permission = await candidate.getViewerPermission();
+			if ((permission === ViewerPermission.Admin) || (permission === ViewerPermission.Maintain) || (permission === ViewerPermission.Write)) {
+				return candidate.remote;
+			}
+		}
+		return undefined;
+	}
+
 	public async publishBranch(pushRemote: Remote, branchName: string): Promise<GitHubRemote | undefined> {
 		const githubRepo = await this.createGitHubRepository(
 			pushRemote,
 			this.credentialStore,
 		);
-		const permission = await githubRepo.getViewerPermission();
+		let needsFork: boolean;
+		let existingFork: GitHubRemote | undefined;
+		try {
+			const permission = await githubRepo.getViewerPermission();
+			needsFork = permission === ViewerPermission.Read || permission === ViewerPermission.Triage || permission === ViewerPermission.Unknown;
+			if (needsFork) {
+				existingFork = await this.findPushableFork(githubRepo);
+			}
+		} catch (e) {
+			if (isRateLimitError(e)) {
+				vscode.window.showErrorMessage(vscode.l10n.t('GitHub API rate limit exceeded. Please wait and try again.'), { modal: true });
+				return;
+			}
+			throw e;
+		}
 		let selectedRemote: GitHubRemote | undefined;
-		if (
-			permission === ViewerPermission.Read ||
-			permission === ViewerPermission.Triage ||
-			permission === ViewerPermission.Unknown
-		) {
+		if (existingFork) {
+			selectedRemote = existingFork;
+		} else if (needsFork) {
 			// No permission to publish the branch to the chosen remote. Offer to fork.
 			const fork = await this.tryOfferToFork(githubRepo);
 			if (!fork) {
@@ -2786,7 +3428,9 @@ export class FolderRepositoryManager extends Disposable {
 
 			selectedRemote = (await this.getGitHubRemotes()).find(element => element.remoteName === fork);
 		} else {
-			selectedRemote = (await this.getGitHubRemotes()).find(element => element.remoteName === pushRemote.remoteName);
+			// Keep the repository that the permission was checked for: a remote's push URL can point to a different
+			// repository than its fetch URL, so looking the remote up by name could return the wrong one.
+			selectedRemote = githubRepo.remote;
 		}
 
 		if (!selectedRemote) {
@@ -2854,10 +3498,16 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	public getTitleAndDescriptionProvider(searchTerm?: string) {
+		if (vscode.workspace.getConfiguration(CHAT_SETTINGS_NAMESPACE).get<boolean>(DISABLE_AI_FEATURES, false)) {
+			return undefined;
+		}
 		return this._git.getTitleAndDescriptionProvider(searchTerm);
 	}
 
 	public getAutoReviewer() {
+		if (vscode.workspace.getConfiguration(CHAT_SETTINGS_NAMESPACE).get<boolean>(DISABLE_AI_FEATURES, false)) {
+			return undefined;
+		}
 		return this._git.getReviewerCommentsProvider();
 	}
 
@@ -2891,15 +3541,27 @@ const ownedByMe: AsyncPredicate<GitHubRepository> = async repo => {
 export const byRemoteName = (name: string): Predicate<GitHubRepository> => ({ remote: { remoteName } }) =>
 	remoteName === name;
 
+/** Whether `remote` is on the same server as `githubRemote`, which for GitHub.com includes its SSH host. */
+function isOnServerOf(remote: Remote, githubRemote: GitHubRemote): boolean {
+	const serverUri = githubRemote.githubServerType === GitHubServerType.GitHubDotCom ? 'https://github.com' : githubRemote.normalizedHost;
+	return remote.matchesServerUri(vscode.Uri.parse(serverUri));
+}
+
+function isSameRepository(remote: Remote, other: Remote): boolean {
+	return (compareIgnoreCase(remote.owner, other.owner) === 0) && (compareIgnoreCase(remote.repositoryName, other.repositoryName) === 0);
+}
+
 export const titleAndBodyFrom = async (promise: Promise<string | undefined>): Promise<{ title: string; body: string } | undefined> => {
 	const message = await promise;
 	if (!message) {
 		return;
 	}
 	const idxLineBreak = message.indexOf('\n');
+	const hasBody = idxLineBreak !== -1;
+	const rawBody = hasBody ? stripCoAuthoredByTrailers(message.slice(idxLineBreak + 1)).trim() : '';
 	return {
-		title: idxLineBreak === -1 ? message : message.substr(0, idxLineBreak),
+		title: hasBody ? message.slice(0, idxLineBreak) : message,
 
-		body: idxLineBreak === -1 ? '' : message.slice(idxLineBreak + 1).trim(),
+		body: unwrapCommitMessageBody(rawBody),
 	};
 };

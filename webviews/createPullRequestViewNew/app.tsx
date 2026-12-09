@@ -6,16 +6,76 @@
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { render } from 'react-dom';
 import { RemoteInfo } from '../../common/types';
-import { CreateParamsNew } from '../../common/views';
+import { CreateParamsNew, StackCandidate } from '../../common/views';
 import { isITeam, MergeMethod } from '../../src/github/interface';
+import { ChangeTemplateReply } from '../../src/github/views';
 import PullRequestContextNew from '../common/createContextNew';
 import { ErrorBoundary } from '../common/errorBoundary';
 import { LabelCreate } from '../common/label';
 import { ContextDropdown } from '../components/contextDropdown';
-import { accountIcon, feedbackIcon, gitCompareIcon, milestoneIcon, prMergeIcon, projectIcon, sparkleIcon, stopCircleIcon, tagIcon } from '../components/icon';
+import { accountIcon, feedbackIcon, gitCompareIcon, layersIcon, milestoneIcon, notebookTemplate, prMergeIcon, projectIcon, settingsIcon, sparkleIcon, stopCircleIcon, tagIcon } from '../components/icon';
 import { Avatar } from '../components/user';
 
 type CreateMethod = 'create-draft' | 'create' | 'create-automerge-squash' | 'create-automerge-rebase' | 'create-automerge-merge';
+
+interface CreateMenuContext {
+	'preventDefaultContextMenuItems': true;
+	'github:createPrMenu': true;
+	'github:createPrMenuDraft': true;
+	'github:createPrMenuMergeWhenReady'?: true;
+	'github:createPrMenuMerge'?: true;
+	'github:createPrMenuSquash'?: true;
+	'github:createPrMenuRebase'?: true;
+}
+
+export const StackOption = ({ candidate, checked, disabled, autoMergeOffered, onChange }: { candidate: StackCandidate; checked: boolean; disabled: boolean; autoMergeOffered?: boolean; onChange: (checked: boolean) => void }) => (
+	<div className='stack-option'>
+		<span className='checkbox-wrapper'>
+			<input id='stack-pr-checkbox' type='checkbox' checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} />
+		</span>
+		<div className='stack-option-content'>
+			<label htmlFor='stack-pr-checkbox' className='stack-option-title'>
+				{layersIcon}
+				<span>{candidate.stackNumber === undefined ? 'Create a stack with this pull request' : 'Add this pull request to a stack'}</span>
+			</label>
+			<span className='stack-option-description'>
+				This pull request will be stacked with <a href={candidate.url}>#{candidate.parentPullRequestNumber}</a>
+				{candidate.size > 1 ? ` and ${candidate.size - 1} other pull request${candidate.size === 2 ? '' : 's'}` : ''}.
+				{/* Shown before auto-merge is chosen, since choosing it from the menu creates the pull request right away. */}
+				{checked && autoMergeOffered ? ' Auto-merge for this pull request also merges the pull requests below it.' : ''}
+			</span>
+		</div>
+	</div>
+);
+
+/** A stacked pull request is merged into the stack's base, so it is that branch's merge queue that it is added to. */
+export function hasMergeQueue(params: CreateParamsNew): boolean {
+	return params.addToStack && params.stackCandidate?.baseHasMergeQueue !== undefined
+		? params.stackCandidate.baseHasMergeQueue
+		: params.baseHasMergeQueue;
+}
+
+export function makeCreateMenuContext(createParams: CreateParamsNew): string {
+	const createMenuContexts: CreateMenuContext = {
+		'preventDefaultContextMenuItems': true,
+		'github:createPrMenu': true,
+		'github:createPrMenuDraft': true
+	};
+	if (hasMergeQueue(createParams)) {
+		createMenuContexts['github:createPrMenuMergeWhenReady'] = true;
+	} else {
+		if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability?.merge) {
+			createMenuContexts['github:createPrMenuMerge'] = true;
+		}
+		if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability?.squash) {
+			createMenuContexts['github:createPrMenuSquash'] = true;
+		}
+		if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability?.rebase) {
+			createMenuContexts['github:createPrMenuRebase'] = true;
+		}
+	}
+	return JSON.stringify(createMenuContexts);
+}
 
 export const ChooseRemoteAndBranch = ({ onClick, defaultRemote, defaultBranch, isBase, remoteCount = 0, disabled }:
 	{ onClick: (remote?: RemoteInfo, branch?: string) => Promise<void>, defaultRemote: RemoteInfo | undefined, defaultBranch: string | undefined, isBase: boolean, remoteCount: number | undefined, disabled: boolean }) => {
@@ -134,29 +194,6 @@ export function main() {
 					return create();
 				};
 
-				function makeCreateMenuContext(createParams: CreateParamsNew) {
-					const createMenuContexts = {
-						'preventDefaultContextMenuItems': true,
-						'github:createPrMenu': true,
-						'github:createPrMenuDraft': true
-					};
-					if (createParams.baseHasMergeQueue) {
-						createMenuContexts['github:createPrMenuMergeWhenReady'] = true;
-					} else {
-						if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability && createParams.mergeMethodsAvailability['merge']) {
-							createMenuContexts['github:createPrMenuMerge'] = true;
-						}
-						if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability && createParams.mergeMethodsAvailability['squash']) {
-							createMenuContexts['github:createPrMenuSquash'] = true;
-						}
-						if (createParams.allowAutoMerge && createParams.mergeMethodsAvailability && createParams.mergeMethodsAvailability['rebase']) {
-							createMenuContexts['github:createPrMenuRebase'] = true;
-						}
-					}
-					const stringified = JSON.stringify(createMenuContexts);
-					return stringified;
-				}
-
 				if (params.creating) {
 					create();
 				}
@@ -172,10 +209,21 @@ export function main() {
 					}
 				}
 
+				function openDescriptionSettings(_event: React.MouseEvent | React.KeyboardEvent): void {
+					ctx.postMessage({ command: 'pr.openDescriptionSettings' });
+				}
+
 				async function generateTitle(useCopilot?: boolean) {
 					setGeneratingTitle(true);
 					await ctx.generateTitle(!!useCopilot);
 					setGeneratingTitle(false);
+				}
+
+				async function changeTemplate() {
+					const result: ChangeTemplateReply = await ctx.postMessage({ command: 'pr.changeTemplate' });
+					if (result && result.description) {
+						ctx.updateState({ pendingDescription: result.description });
+					}
 				}
 
 
@@ -325,7 +373,14 @@ export function main() {
 							: null}
 					</div>
 
-					<label htmlFor='description' className='input-title'>Description</label>
+					<div className='description-title'>
+						<label htmlFor='description' className='input-title'>Description</label>
+						<div className='description-actions'>
+							{ctx.createParams.usingTemplate ?
+								<a title='Change template' className={`title-action icon-button${isBusy || !ctx.initialized ? ' disabled' : ''}`} onClick={() => changeTemplate()} tabIndex={0}>{notebookTemplate}</a> : null}
+							<a role='button' title='Open pull request description settings' aria-label='Open pull request description settings' className='icon-button' onClick={openDescriptionSettings} tabIndex={0}>{settingsIcon}</a>
+						</div>
+					</div>
 					<div className='group-description'>
 						<textarea
 							id='description'
@@ -337,6 +392,11 @@ export function main() {
 							data-vscode-context='{"preventDefaultContextMenuItems": false}'
 							disabled={!ctx.initialized || isBusy || isGeneratingTitle || params.reviewing}></textarea>
 					</div>
+
+					{params.stackCandidate ? <StackOption candidate={params.stackCandidate} checked={!!params.addToStack}
+						autoMergeOffered={hasMergeQueue(params) || !!params.allowAutoMerge}
+						disabled={isBusy || isGeneratingTitle || params.reviewing || !ctx.initialized || !ctx.isCreatable}
+						onChange={checked => ctx.updateState({ addToStack: checked })} /> : null}
 
 					<div className={params.validate && !!params.createError ? 'wrapper validation-error' : 'hidden'} aria-live='assertive'>
 						<ErrorBoundary>
@@ -356,8 +416,8 @@ export function main() {
 
 						<ContextDropdown optionsContext={() => makeCreateMenuContext(params)}
 							defaultAction={onCreateButton}
-							defaultOptionLabel={() => createMethodLabel(ctx.createParams.isDraft, ctx.createParams.autoMerge, ctx.createParams.autoMergeMethod, ctx.createParams.baseHasMergeQueue).label}
-							defaultOptionValue={() => createMethodLabel(ctx.createParams.isDraft, ctx.createParams.autoMerge, ctx.createParams.autoMergeMethod, ctx.createParams.baseHasMergeQueue).value}
+							defaultOptionLabel={() => createMethodLabel(ctx.createParams.isDraft, ctx.createParams.autoMerge, ctx.createParams.autoMergeMethod, hasMergeQueue(ctx.createParams)).label}
+							defaultOptionValue={() => createMethodLabel(ctx.createParams.isDraft, ctx.createParams.autoMerge, ctx.createParams.autoMergeMethod, hasMergeQueue(ctx.createParams)).value}
 							optionsTitle='Create with Option'
 							disabled={isBusy || isGeneratingTitle || params.reviewing || !ctx.isCreatable || !ctx.initialized}
 							spreadable={true}

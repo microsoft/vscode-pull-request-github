@@ -8,15 +8,18 @@ import { Buffer } from 'buffer';
 import * as vscode from 'vscode';
 import { FolderRepositoryManager } from './folderRepositoryManager';
 import { GitHubRepository, TeamReviewerRefreshKind } from './githubRepository';
-import { AccountType, IAccount, ILabel, IMilestone, IProject, isISuggestedReviewer, isITeam, ISuggestedReviewer, ITeam, reviewerId, ReviewState } from './interface';
+import { IAccount, ILabel, IMilestone, IProject, isISuggestedReviewer, isITeam, ISuggestedReviewer, ITeam, reviewerId, ReviewState } from './interface';
 import { IssueModel } from './issueModel';
 import { DisplayLabel } from './views';
+import { RemoteInfo } from '../../common/types';
+import { Ref } from '../api/api';
 import { COPILOT_ACCOUNTS } from '../common/comment';
-import { COPILOT_REVIEWER, COPILOT_REVIEWER_ID, COPILOT_SWE_AGENT } from '../common/copilot';
+import { COPILOT_REVIEWER, COPILOT_REVIEWER_ACCOUNT, COPILOT_SWE_AGENT } from '../common/copilot';
 import { emojify, ensureEmojis } from '../common/emoji';
 import Logger from '../common/logger';
 import { DataUri } from '../common/uri';
-import { formatError } from '../common/utils';
+import { asPromise, formatError } from '../common/utils';
+import { RECENTLY_USED_BRANCHES, RecentlyUsedBranchesState } from '../extensionState';
 
 export async function chooseItem<T>(
 	itemsToChooseFrom: T[],
@@ -191,15 +194,7 @@ async function getReviewersQuickPickItems(folderRepositoryManager: FolderReposit
 
 	// If we removed the coding agent, add the Copilot reviewer instead
 	if (hasCopilotSweAgent && !existingReviewers.find(user => (user.reviewer as IAccount).login === COPILOT_REVIEWER)) {
-		const copilotReviewer: IAccount = {
-			login: COPILOT_REVIEWER,
-			id: COPILOT_REVIEWER_ID,
-			url: '',
-			avatarUrl: '',
-			name: COPILOT_ACCOUNTS[COPILOT_REVIEWER]?.name ?? 'Copilot',
-			accountType: AccountType.Bot
-		};
-		assignableUsers.push(copilotReviewer);
+		assignableUsers.push(COPILOT_REVIEWER_ACCOUNT);
 	}
 
 	// Suggested reviewers
@@ -265,41 +260,47 @@ function isProjectQuickPickItem(x: vscode.QuickPickItem | ProjectQuickPickItem):
 	return !!(x as ProjectQuickPickItem).id && !!(x as ProjectQuickPickItem).project;
 }
 
-export async function getProjectFromQuickPick(folderRepoManager: FolderRepositoryManager, githubRepository: GitHubRepository, currentProjects: IProject[] | undefined, callback: (projects: IProject[]) => Promise<void>): Promise<void> {
-	try {
-		let selectedItems: vscode.QuickPickItem[] = [];
-		async function getProjectOptions(): Promise<(ProjectQuickPickItem | vscode.QuickPickItem)[]> {
-			const projects = await folderRepoManager.getAllProjects(githubRepository);
-			if (!projects || !projects.length) {
-				return [
-					{
-						label: vscode.l10n.t('No projects created for this repository.'),
-					},
-				];
-			}
-
-			const projectItems: (ProjectQuickPickItem | vscode.QuickPickItem)[] = projects.map(result => {
-				const item = {
-					iconPath: new vscode.ThemeIcon('github-project'),
-					label: result.title,
-					id: result.id,
-					project: result
-				};
-				if (currentProjects && currentProjects.find(project => project.id === result.id)) {
-					selectedItems.push(item);
-				}
-				return item;
-			});
-			return projectItems;
+export async function getProjectFromQuickPick(folderRepoManager: FolderRepositoryManager, githubRepository: GitHubRepository, currentProjects: IProject[] | undefined): Promise<IProject[] | undefined> {
+	const selectedItems: vscode.QuickPickItem[] = [];
+	async function getProjectOptions(): Promise<(ProjectQuickPickItem | vscode.QuickPickItem)[]> {
+		const projects = await folderRepoManager.getAllProjects(githubRepository);
+		if (!projects || !projects.length) {
+			return [
+				{
+					label: vscode.l10n.t('No projects created for this repository.'),
+				},
+			];
 		}
 
-		const quickPick = vscode.window.createQuickPick();
+		return projects.map(result => {
+			const item = {
+				iconPath: new vscode.ThemeIcon('github-project'),
+				label: result.title,
+				id: result.id,
+				project: result
+			};
+			if (currentProjects?.find(project => project.id === result.id)) {
+				selectedItems.push(item);
+			}
+			return item;
+		});
+	}
+
+	const quickPick = vscode.window.createQuickPick();
+	try {
 		quickPick.busy = true;
 		quickPick.canSelectMany = true;
 		quickPick.title = vscode.l10n.t('Set projects');
 		quickPick.ignoreFocusOut = true;
+		const hidePromise = asPromise(quickPick.onDidHide).then(() => undefined);
 		quickPick.show();
-		quickPick.items = await getProjectOptions();
+		const projectOptionsPromise = getProjectOptions();
+		const items = await Promise.race([projectOptionsPromise, hidePromise]);
+		if (!items) {
+			void projectOptionsPromise.catch(error => Logger.warn(`Loading projects after picker closed failed: ${formatError(error)}`, 'QuickPicks'));
+			return undefined;
+		}
+		quickPick.items = items;
 		quickPick.ignoreFocusOut = false;
 		if (quickPick.items.length === 1) {
 			quickPick.canSelectMany = false;
@@ -308,16 +309,15 @@ export async function getProjectFromQuickPick(folderRepoManager: FolderRepositor
 		quickPick.busy = false;
 
 		// Kick off a cache refresh
-		folderRepoManager.getOrgProjects(true);
-		quickPick.onDidAccept(async () => {
-			quickPick.hide();
-			const projectsToAdd = quickPick.selectedItems.map(item => isProjectQuickPickItem(item) ? item.project : undefined).filter(project => project !== undefined) as IProject[];
-			if (projectsToAdd) {
-				await callback(projectsToAdd);
-			}
-		});
-	} catch (e) {
-		vscode.window.showErrorMessage(`Failed to add project: ${formatError(e)}`);
+		void Promise.resolve()
+			.then(() => githubRepository.canGetProjectsNow())
+			.then(canGetProjects => canGetProjects ? folderRepoManager.getOrgProjects(true) : undefined)
+			.catch(error => Logger.warn(`Refreshing organization projects failed: ${formatError(error)}`, 'QuickPicks'));
+		const acceptPromise = asPromise(quickPick.onDidAccept).then(() =>
+			quickPick.selectedItems.filter(isProjectQuickPickItem).map(item => item.project));
+		return await Promise.race([acceptPromise, hidePromise]);
+	} finally {
+		quickPick.dispose();
 	}
 }
 
@@ -479,4 +479,97 @@ export async function pickEmail(githubRepository: GitHubRepository, current: str
 
 	const result = await vscode.window.showQuickPick(getEmails(), { canPickMany: false, title: vscode.l10n.t('Choose an email') });
 	return result ? result.label : undefined;
+}
+
+function getRecentlyUsedBranches(folderRepoManager: FolderRepositoryManager, owner: string, repositoryName: string): string[] {
+	const repoKey = `${owner}/${repositoryName}`;
+	const state = folderRepoManager.context.workspaceState.get<RecentlyUsedBranchesState>(RECENTLY_USED_BRANCHES, { branches: {} });
+	return state.branches[repoKey] || [];
+}
+
+function buildBranchPickItems(branchNames: string[], githubRepository: GitHubRepository, folderRepoManager: FolderRepositoryManager, changeRepoMessage: string | undefined, isBase: boolean): (vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[] {
+	// Get recently used branches for base branches only
+	let recentBranches: string[] = [];
+	let otherBranches: string[] = branchNames;
+	if (isBase) {
+		const recentlyUsed = getRecentlyUsedBranches(folderRepoManager, githubRepository.remote.owner, githubRepository.remote.repositoryName);
+		// Include all recently used branches, even if they're not in the current branch list
+		// This allows showing branches that weren't fetched due to timeout
+		recentBranches = recentlyUsed;
+		// Remove recently used branches from the main list (if they exist there)
+		otherBranches = branchNames.filter(name => !recentBranches.includes(name));
+	}
+
+	const branchPicks: (vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[] = [];
+
+	// Add recently used branches section
+	if (recentBranches.length > 0) {
+		branchPicks.push({
+			kind: vscode.QuickPickItemKind.Separator,
+			label: vscode.l10n.t('Recently Used')
+		});
+		recentBranches.forEach(branchName => {
+			branchPicks.push({
+				iconPath: new vscode.ThemeIcon('git-branch'),
+				label: branchName,
+				remote: {
+					owner: githubRepository.remote.owner,
+					repositoryName: githubRepository.remote.repositoryName
+				},
+				branch: branchName
+			});
+		});
+	}
+
+	// Add all other branches section
+	if (otherBranches.length > 0) {
+		branchPicks.push({
+			kind: vscode.QuickPickItemKind.Separator,
+			label: recentBranches.length > 0 ? vscode.l10n.t('All Branches') : `${githubRepository.remote.owner}/${githubRepository.remote.repositoryName}`
+		});
+		otherBranches.forEach(branchName => {
+			branchPicks.push({
+				iconPath: new vscode.ThemeIcon('git-branch'),
+				label: branchName,
+				remote: {
+					owner: githubRepository.remote.owner,
+					repositoryName: githubRepository.remote.repositoryName
+				},
+				branch: branchName
+			});
+		});
+	}
+
+	if (changeRepoMessage) {
+		branchPicks.unshift({
+			iconPath: new vscode.ThemeIcon('repo'),
+			label: changeRepoMessage
+		});
+	}
+	return branchPicks;
+}
+
+export function cachedBranchPicks(githubRepository: GitHubRepository, folderRepoManager: FolderRepositoryManager, changeRepoMessage: string | undefined, isBase: boolean): (vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[] | undefined {
+	if (!isBase) {
+		return undefined;
+	}
+	const cached = githubRepository.getCachedBranches(githubRepository.remote.owner, githubRepository.remote.repositoryName);
+	if (!cached) {
+		return undefined;
+	}
+	return buildBranchPickItems(cached, githubRepository, folderRepoManager, changeRepoMessage, isBase);
+}
+
+export async function branchPicks(githubRepository: GitHubRepository, folderRepoManager: FolderRepositoryManager, changeRepoMessage: string | undefined, isBase: boolean, prefix: string | undefined): Promise<(vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[]> {
+	let branches: (string | Ref)[];
+	if (isBase) {
+		// For the base, we only want to show branches from GitHub.
+		branches = await githubRepository.listBranches(githubRepository.remote.owner, githubRepository.remote.repositoryName, prefix);
+	} else {
+		// For the compare, we only want to show local branches.
+		branches = (await folderRepoManager.repository.getBranches({ remote: false })).filter(branch => branch.name);
+	}
+
+	const branchNames = branches.map(branch => typeof branch === 'string' ? branch : branch.name!);
+	return buildBranchPickItems(branchNames, githubRepository, folderRepoManager, changeRepoMessage, isBase);
 }

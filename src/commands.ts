@@ -14,26 +14,35 @@ import Logger from './common/logger';
 import { FILE_LIST_LAYOUT, HIDE_VIEWED_FILES, PR_SETTINGS_NAMESPACE } from './common/settingKeys';
 import { editQuery } from './common/settingsUtils';
 import { ITelemetry } from './common/telemetry';
-import { asTempStorageURI, fromPRUri, fromReviewUri, Schemes, toPRUri } from './common/uri';
+import { SessionLinkInfo } from './common/timelineEvent';
+import { asTempStorageURI, fromPRUri, fromReviewUri, Schemes } from './common/uri';
 import { formatError } from './common/utils';
 import { EXTENSION_ID } from './constants';
-import { ICopilotRemoteAgentCommandArgs } from './github/common';
-import { ChatSessionWithPR, CrossChatSessionWithPR } from './github/copilotApi';
-import { CopilotRemoteAgentManager } from './github/copilotRemoteAgent';
+import { addAttestationCommit } from './github/attestationCommit';
+import { CrossChatSessionWithPR } from './github/copilotApi';
+import { CopilotRemoteAgentManager, SessionIdForPr } from './github/copilotRemoteAgent';
+import { guessExtensionFromMime, pickFilesForUpload, placeholdersForNames, runFileUploads, runPendingUploads } from './github/fileUpload';
 import { FolderRepositoryManager } from './github/folderRepositoryManager';
+import { FolderRepositoryManagerResolver } from './github/folderRepositoryManagerResolver';
 import { GitHubRepository } from './github/githubRepository';
 import { Issue } from './github/interface';
 import { IssueModel } from './github/issueModel';
 import { IssueOverviewPanel } from './github/issueOverview';
+import { openIssueOrPullRequestOnGitHub } from './github/openOnGitHub';
 import { GHPRComment, GHPRCommentThread, TemporaryComment } from './github/prComment';
 import { PullRequestModel } from './github/pullRequestModel';
 import { PullRequestOverviewPanel } from './github/pullRequestOverview';
 import { chooseItem } from './github/quickPicks';
 import { RepositoriesManager } from './github/repositoriesManager';
-import { getIssuesUrl, getPullsUrl, isInCodespaces, ISSUE_OR_URL_EXPRESSION, parseIssueExpressionOutput, vscodeDevPrLink } from './github/utils';
-import { OverviewContext } from './github/views';
+import { codespacesPrLink, getIssuesUrl, getPullsUrl, isInCodespaces, ISSUE_OR_URL_EXPRESSION, parseIssueExpressionOutput, vscodeDevPrLink, vscodeDevPrLinkFromUrl } from './github/utils';
+import { BaseContext, OverviewContext } from './github/views';
+import { checkoutPRInWorktree } from './github/worktree';
+import { IssueChatContextItem } from './lm/issueContextProvider';
+import { PRChatContextItem } from './lm/pullRequestContextProvider';
 import { isNotificationTreeItem, NotificationTreeItem } from './notifications/notificationItem';
 import { NotificationsManager } from './notifications/notificationsManager';
+import { CreatePullRequestDataModel } from './view/createPullRequestDataModel';
+import { PullRequestsTreeDataProvider } from './view/prsTreeDataProvider';
 import { PrsTreeModel } from './view/prsTreeModel';
 import { ReviewCommentController } from './view/reviewCommentController';
 import { ReviewManager } from './view/reviewManager';
@@ -78,11 +87,16 @@ export async function openDescription(
 	if (revealNode) {
 		descriptionNode?.reveal(descriptionNode, { select: true, focus: true });
 	}
+	const identity = {
+		owner: issue.remote.owner,
+		repo: issue.remote.repositoryName,
+		number: issue.number
+	};
 	// Create and show a new webview
 	if (issue instanceof PullRequestModel) {
-		await PullRequestOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, issue, undefined, preserveFocus);
+		await PullRequestOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, identity, issue, undefined, preserveFocus);
 	} else {
-		await IssueOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, issue);
+		await IssueOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, identity, issue);
 		/* __GDPR__
 			"issue.openDescription" : {}
 		*/
@@ -90,19 +104,21 @@ export async function openDescription(
 	}
 }
 
-export async function openPullRequestOnGitHub(e: PRNode | RepositoryChangesNode | IssueModel | NotificationTreeItem, telemetry: ITelemetry) {
+export function openItemOnGitHub(e: PRNode | RepositoryChangesNode | IssueModel | NotificationTreeItem, telemetry: ITelemetry): Thenable<boolean> {
+	let item: IssueModel;
 	if (e instanceof PRNode || e instanceof RepositoryChangesNode) {
-		vscode.commands.executeCommand('vscode.open', vscode.Uri.parse(e.pullRequestModel.html_url));
+		item = e.pullRequestModel;
 	} else if (isNotificationTreeItem(e)) {
-		vscode.commands.executeCommand('vscode.open', vscode.Uri.parse(e.model.html_url));
+		item = e.model;
 	} else {
-		vscode.commands.executeCommand('vscode.open', vscode.Uri.parse(e.html_url));
+		item = e;
 	}
 
-	/** __GDPR__
-		"pr.openInGitHub" : {}
-	*/
-	telemetry.sendTelemetryEvent('pr.openInGitHub');
+	return openIssueOrPullRequestOnGitHub(
+		vscode.Uri.parse(item.html_url),
+		item instanceof PullRequestModel ? 'pullRequest' : 'issue',
+		telemetry,
+	);
 }
 
 export async function closeAllPrAndReviewEditors() {
@@ -117,9 +133,46 @@ export async function closeAllPrAndReviewEditors() {
 	}
 }
 
-function isChatSessionWithPR(value: any): value is ChatSessionWithPR {
-	const asChatSessionWithPR = value as Partial<ChatSessionWithPR>;
-	return !!asChatSessionWithPR.pullRequest;
+type PullRequestQuickPickItem = vscode.QuickPickItem & { prNumber: number };
+
+export function findExactPullRequestNumberMatch(value: string, items: readonly PullRequestQuickPickItem[]): PullRequestQuickPickItem | undefined {
+	const numberMatch = /^#?(\d+)$/.exec(value);
+	if (!numberMatch) {
+		return undefined;
+	}
+
+	const prNumber = Number(numberMatch[1]);
+	return items.find(item => item.prNumber === prNumber);
+}
+
+export async function openPullRequestOnGitHubCommand(
+	e: PRNode | RepositoryChangesNode | PullRequestModel | vscode.Uri | undefined,
+	reposManager: Pick<RepositoriesManager, 'folderManagers'>,
+	telemetry: ITelemetry,
+): Promise<void> {
+	if (!e || e instanceof vscode.Uri) {
+		const currentPullRequestUrl = PullRequestOverviewPanel.getCurrentPullRequestUrl();
+		if (currentPullRequestUrl) {
+			openIssueOrPullRequestOnGitHub(currentPullRequestUrl, 'pullRequest', telemetry);
+			return;
+		}
+
+		const activePullRequests: PullRequestModel[] = reposManager.folderManagers
+			.map(folderManager => folderManager.activePullRequest!)
+			.filter(activePR => !!activePR);
+
+		if (activePullRequests.length >= 1) {
+			const result = await chooseItem<PullRequestModel>(
+				activePullRequests,
+				itemValue => ({ label: itemValue.html_url }),
+			);
+			if (result) {
+				openItemOnGitHub(result, telemetry);
+			}
+		}
+	} else {
+		openItemOnGitHub(e, telemetry);
+	}
 }
 
 function isCrossChatSessionWithPR(value: any): value is CrossChatSessionWithPR {
@@ -134,31 +187,18 @@ export function registerCommands(
 	telemetry: ITelemetry,
 	copilotRemoteAgentManager: CopilotRemoteAgentManager,
 	notificationManager: NotificationsManager,
-	prsTreeModel: PrsTreeModel
+	prsTreeModel: PrsTreeModel,
+	tree: PullRequestsTreeDataProvider,
+	folderRepositoryManagerResolver: FolderRepositoryManagerResolver,
 ) {
 	const logId = 'RegisterCommands';
+
+	PullRequestOverviewPanel.registerGlobalCommands(context, telemetry, reposManager);
+
 	context.subscriptions.push(
 		vscode.commands.registerCommand(
 			'pr.openPullRequestOnGitHub',
-			async (e: PRNode | RepositoryChangesNode | PullRequestModel | undefined) => {
-				if (!e) {
-					const activePullRequests: PullRequestModel[] = reposManager.folderManagers
-						.map(folderManager => folderManager.activePullRequest!)
-						.filter(activePR => !!activePR);
-
-					if (activePullRequests.length >= 1) {
-						const result = await chooseItem<PullRequestModel>(
-							activePullRequests,
-							itemValue => ({ label: itemValue.html_url }),
-						);
-						if (result) {
-							openPullRequestOnGitHub(result, telemetry);
-						}
-					}
-				} else {
-					openPullRequestOnGitHub(e, telemetry);
-				}
-			},
+			(e: PRNode | RepositoryChangesNode | PullRequestModel | vscode.Uri | undefined) => openPullRequestOnGitHubCommand(e, reposManager, telemetry),
 		),
 	);
 	context.subscriptions.push(
@@ -166,7 +206,7 @@ export function registerCommands(
 			'notification.openOnGitHub',
 			async (e: NotificationTreeItem | undefined) => {
 				if (e) {
-					openPullRequestOnGitHub(e, telemetry);
+					openItemOnGitHub(e, telemetry);
 				}
 			},
 		),
@@ -209,6 +249,51 @@ export function registerCommands(
 	);
 
 	context.subscriptions.push(
+		vscode.commands.registerCommand(
+			'pr.addAttestationCommit',
+			async (target?: PullRequestModel | PRNode | RepositoryChangesNode) => {
+				let pr: PullRequestModel | undefined;
+				let folderManager: FolderRepositoryManager | undefined;
+
+				if (target instanceof PullRequestModel) {
+					pr = target;
+				} else if (target && (target as PRNode).pullRequestModel) {
+					pr = (target as PRNode).pullRequestModel;
+				} else if (target && (target as RepositoryChangesNode).pullRequestModel) {
+					pr = (target as RepositoryChangesNode).pullRequestModel;
+				}
+
+				if (pr) {
+					folderManager = reposManager.getManagerForIssueModel(pr) ?? reposManager.folderManagers.find(m => m.activePullRequest?.equals(pr!));
+				}
+
+				if (!pr || !folderManager) {
+					const activePullRequestsWithFolderManager = reposManager.folderManagers
+						.filter(m => m.activePullRequest)
+						.map(m => ({ activePr: m.activePullRequest!, folderManager: m }));
+
+					if (activePullRequestsWithFolderManager.length === 0) {
+						vscode.window.showErrorMessage(vscode.l10n.t('No active pull request to add an attestation commit to.'));
+						return;
+					}
+
+					const picked = activePullRequestsWithFolderManager.length === 1
+						? activePullRequestsWithFolderManager[0]
+						: await chooseItem(activePullRequestsWithFolderManager, item => ({ label: item.activePr.html_url }));
+
+					if (!picked) {
+						return;
+					}
+					pr = picked.activePr;
+					folderManager = picked.folderManager;
+				}
+
+				await addAttestationCommit(folderManager, pr);
+			},
+		),
+	);
+
+	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.openFileOnGitHub', async (e: GitFileChangeNode | RemoteFileChangeNode) => {
 			if (e instanceof RemoteFileChangeNode) {
 				const choice = await vscode.window.showInformationMessage(
@@ -228,6 +313,40 @@ export function registerCommands(
 	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.copyCommitHash', (e: CommitNode) => {
 			vscode.env.clipboard.writeText(e.sha);
+		}),
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.revealFileInOS', (e: GitFileChangeNode | InMemFileChangeNode | undefined) => {
+			let fileChangeNode: FileChangeNode | undefined = e;
+			// When invoked from a keybinding, get the selected item from the tree view
+			if (!fileChangeNode) {
+				// First check the prStatus:github tree (checked out PRs)
+				for (const reviewManager of reviewsManager.reviewManagers) {
+					const selection = reviewManager.changesInPrDataProvider.view.selection;
+					const selectedFileChange = selection.find((node): node is GitFileChangeNode => node instanceof GitFileChangeNode);
+					if (selectedFileChange) {
+						fileChangeNode = selectedFileChange;
+						break;
+					}
+				}
+				// Then check the pr:github tree (non-checked out PRs)
+				if (!fileChangeNode) {
+					const prTreeSelection = tree.view.selection;
+					const selectedInMemFileChange = prTreeSelection.find((node): node is InMemFileChangeNode => node instanceof InMemFileChangeNode);
+					if (selectedInMemFileChange) {
+						fileChangeNode = selectedInMemFileChange;
+					}
+				}
+			}
+			if (!fileChangeNode) {
+				return;
+			}
+			const folderManager = reposManager.getManagerForIssueModel(fileChangeNode.pullRequest);
+			if (folderManager) {
+				const filePath = vscode.Uri.joinPath(folderManager.repository.rootUri, fileChangeNode.changeModel.fileName);
+				vscode.commands.executeCommand('revealFileInOS', filePath);
+			}
 		}),
 	);
 
@@ -446,17 +565,14 @@ export function registerCommands(
 
 		}));
 
-	const resolvePr = async (context: OverviewContext | undefined): Promise<{ folderManager: FolderRepositoryManager, pr: PullRequestModel } | undefined> => {
+	const resolvePr = async (context: BaseContext | undefined, loadMode: 'default' | 'overview' = 'default'): Promise<{ folderManager: FolderRepositoryManager, pr: PullRequestModel } | undefined> => {
 		if (!context) {
 			return undefined;
 		}
 
-		const folderManager = reposManager.getManagerForRepository(context.owner, context.repo) ?? reposManager.folderManagers[0];
-		if (!folderManager) {
-			return undefined;
-		}
+		const folderManager = folderRepositoryManagerResolver.getManagerForRepository(context.owner, context.repo);
 
-		const pr = await folderManager.resolvePullRequest(context.owner, context.repo, context.number, true);
+		const pr = await folderManager.resolvePullRequest(context.owner, context.repo, context.number, true, loadMode);
 		if (!pr) {
 			return undefined;
 		}
@@ -512,7 +628,46 @@ export function registerCommands(
 		}
 	};
 
-	function contextHasPath(ctx: OverviewContext | { path: string } | undefined): ctx is { path: string } {
+	/**
+	 * Metadata passed from chat/agent sessions containing repository information.
+	 * This is provided by VS Code when commands are invoked from chat session toolbars.
+	 */
+	interface SessionMetadata {
+		/** GitHub repository owner/organization name */
+		owner?: string;
+		/** GitHub repository name */
+		name?: string;
+		[key: string]: unknown;
+	}
+
+	/**
+	 * Get the folder manager and GitHub repository for a repository based on metadata.
+	 * Falls back to the first folder manager if metadata is not provided or repository not found.
+	 * @param metadata Session metadata containing owner and repo information
+	 * @returns Object with folderManager and githubRepo, or undefined if no folder managers exist
+	 */
+	function getFolderManagerFromMetadata(metadata: SessionMetadata | undefined): { folderManager: FolderRepositoryManager; githubRepo: GitHubRepository } | undefined {
+		if (metadata?.owner && metadata?.name) {
+			const folderManager = reposManager.getManagerForRepository(metadata.owner, metadata.name) ?? reposManager.folderManagers[0];
+			if (!folderManager || folderManager.gitHubRepositories.length === 0) {
+				return undefined;
+			}
+			const githubRepo = folderManager.gitHubRepositories.find(
+				repo => repo.remote.owner === metadata.owner && repo.remote.repositoryName === metadata.name
+			) ?? folderManager.gitHubRepositories[0];
+			return { folderManager, githubRepo };
+		}
+		if (reposManager.folderManagers.length === 0) {
+			return undefined;
+		}
+		const folderManager = reposManager.folderManagers[0];
+		if (folderManager.gitHubRepositories.length === 0) {
+			return undefined;
+		}
+		return { folderManager, githubRepo: folderManager.gitHubRepositories[0] };
+	}
+
+	function contextHasPath(ctx: BaseContext | { path: string } | undefined): ctx is { path: string } {
 		const contextAsPath: Partial<{ path: string }> = (ctx as { path: string });
 		return !!contextAsPath.path;
 	}
@@ -529,24 +684,49 @@ export function registerCommands(
 		}
 	}
 
-	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutFromDescription', async (ctx: OverviewContext | { path: string } | undefined) => {
+	type ChatCommandArgs = { path: string } | [{ path: string } | undefined, SessionMetadata | undefined] | undefined;
+
+	function parseChatCommandArgs(ctxOrArgs: ChatCommandArgs, metadataArg?: SessionMetadata): { ctx: { path: string } | undefined; metadata: SessionMetadata | undefined } {
+		if (Array.isArray(ctxOrArgs)) {
+			return { ctx: ctxOrArgs[0], metadata: ctxOrArgs[1] };
+		}
+		return { ctx: ctxOrArgs, metadata: metadataArg };
+	}
+
+	async function resolvePrFromChat(ctx: { path: string }, metadata: SessionMetadata | undefined): Promise<{ folderManager: FolderRepositoryManager; pullRequest: PullRequestModel; prNumber: number } | undefined> {
+		const prNumber = prNumberFromUriPath(ctx.path);
+		if (!prNumber) {
+			return undefined;
+		}
+		const result = getFolderManagerFromMetadata(metadata);
+		if (!result) {
+			return undefined;
+		}
+		const { folderManager, githubRepo } = result;
+		const pullRequest = await folderManager.fetchById(githubRepo, prNumber);
+		if (!pullRequest) {
+			return undefined;
+		}
+		return { folderManager, pullRequest, prNumber };
+	}
+
+	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutFromChat', async (ctxOrArgs: ChatCommandArgs, metadataArg?: SessionMetadata) => {
+		const { ctx, metadata } = parseChatCommandArgs(ctxOrArgs, metadataArg);
 		if (!ctx) {
 			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
 		}
 
-		if (contextHasPath(ctx)) {
-			const { path } = ctx;
-			const prNumber = prNumberFromUriPath(path);
-			if (!prNumber) {
-				return vscode.window.showErrorMessage(vscode.l10n.t('No pull request number found in context path.'));
-			}
-			const folderManager = reposManager.folderManagers[0];
-			const pullRequest = await folderManager.fetchById(folderManager.gitHubRepositories[0], Number(prNumber));
-			if (!pullRequest) {
-				return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find pull request #{0}', prNumber.toString()));
-			}
+		const resolved = await resolvePrFromChat(ctx, metadata);
+		if (!resolved) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find pull request from chat context.'));
+		}
 
-			return reviewsManager.switchToPr(folderManager, pullRequest, folderManager.repository, true);
+		return reviewsManager.switchToPr(resolved.folderManager, resolved.pullRequest, resolved.folderManager.repository, true);
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutFromDescription', async (ctx: BaseContext | undefined) => {
+		if (!ctx) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
 		}
 
 		const resolved = await resolvePr(ctx);
@@ -554,40 +734,34 @@ export function registerCommands(
 			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for checkout.'));
 		}
 		return reviewsManager.switchToPr(resolved.folderManager, resolved.pr, resolved.folderManager.repository, true);
-
 	}));
 
-	context.subscriptions.push(vscode.commands.registerCommand('pr.applyChangesFromDescription', async (ctx: OverviewContext | { path: string } | undefined) => {
+	context.subscriptions.push(vscode.commands.registerCommand('pr.applyChangesFromChat', async (ctxOrArgs: ChatCommandArgs, metadataArg?: SessionMetadata) => {
+		const { ctx, metadata } = parseChatCommandArgs(ctxOrArgs, metadataArg);
 		if (!ctx) {
 			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for applying changes.'));
 		}
 
-		if (contextHasPath(ctx)) {
-			const { path } = ctx;
-			const prNumber = prNumberFromUriPath(path);
-			if (!prNumber) {
-				return vscode.window.showErrorMessage(vscode.l10n.t('Unable to parse pull request number.'));
-			}
+		const resolved = await resolvePrFromChat(ctx, metadata);
+		if (!resolved) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find pull request from chat context.'));
+		}
 
-			await vscode.window.withProgress(
-				{
-					location: vscode.ProgressLocation.Notification,
-					title: vscode.l10n.t('Applying changes from pull request #{0}', prNumber.toString()),
-					cancellable: false
-				},
-				async (task) => {
-					task.report({ increment: 30 });
+		await vscode.window.withProgress(
+			{
+				location: vscode.ProgressLocation.Notification,
+				title: vscode.l10n.t('Applying changes from pull request #{0}', resolved.prNumber.toString()),
+				cancellable: false
+			},
+			async (task) => {
+				task.report({ increment: 30 });
+				return applyPullRequestChanges(task, resolved.folderManager, resolved.pullRequest);
+			});
+	}));
 
-					const folderManager = reposManager.folderManagers[0];
-					const pullRequest = await folderManager.fetchById(folderManager.gitHubRepositories[0], Number(prNumber));
-					if (!pullRequest) {
-						return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find pull request #{0}', prNumber.toString()));
-					}
-
-					return applyPullRequestChanges(task, folderManager, pullRequest);
-				});
-
-			return;
+	context.subscriptions.push(vscode.commands.registerCommand('pr.applyChangesFromDescription', async (ctx: BaseContext | undefined) => {
+		if (!ctx) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for applying changes.'));
 		}
 
 		await vscode.window.withProgress(
@@ -609,7 +783,7 @@ export function registerCommands(
 	}));
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.openChanges', async (pr: PRNode | RepositoryChangesNode | PullRequestModel | OverviewContext | ChatSessionWithPR | { path: string } | undefined) => {
+		vscode.commands.registerCommand('pr.openChanges', async (pr: PRNode | RepositoryChangesNode | PullRequestModel | OverviewContext | CrossChatSessionWithPR | { path: string } | undefined) => {
 			if (pr === undefined) {
 				// This is unexpected, but has happened a few times.
 				Logger.error('Unexpectedly received undefined when picking a PR.', logId);
@@ -622,8 +796,6 @@ export function registerCommands(
 				pullRequestModel = pr.pullRequestModel;
 			} else if (pr instanceof PullRequestModel) {
 				pullRequestModel = pr;
-			} else if (isChatSessionWithPR(pr)) {
-				pullRequestModel = pr.pullRequest;
 			} else if (isCrossChatSessionWithPR(pr)) {
 				const resolved = await resolvePr({
 					owner: pr.pullRequestDetails.repository.owner.login,
@@ -647,7 +819,7 @@ export function registerCommands(
 				pullRequestModel = pullRequest;
 			}
 			else {
-				const resolved = await resolvePr(pr as OverviewContext);
+				const resolved = await resolvePr(pr as BaseContext);
 				pullRequestModel = resolved?.pr;
 			}
 
@@ -693,27 +865,82 @@ export function registerCommands(
 		}
 	}));
 
+	const pickPullRequest = async (pr: PRNode | RepositoryChangesNode | PullRequestModel, linkGenerator: (pr: PullRequestModel) => string, requiresHead: boolean = false) => {
+		if (pr === undefined) {
+			// This is unexpected, but has happened a few times.
+			Logger.error('Unexpectedly received undefined when picking a PR.', logId);
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request was selected to checkout, please try again.'));
+		}
+
+		let pullRequestModel: PullRequestModel;
+
+		if (pr instanceof PRNode || pr instanceof RepositoryChangesNode) {
+			pullRequestModel = pr.pullRequestModel;
+		} else {
+			pullRequestModel = pr;
+		}
+
+		if (requiresHead && !pullRequestModel.head) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to checkout pull request: missing head branch information.'));
+		}
+
+		return vscode.env.openExternal(vscode.Uri.parse(linkGenerator(pullRequestModel)));
+	};
+
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.pickOnVscodeDev', async (pr: PRNode | RepositoryChangesNode | PullRequestModel) => {
+		vscode.commands.registerCommand('pr.pickOnVscodeDev', async (pr: PRNode | RepositoryChangesNode | PullRequestModel) =>
+			pickPullRequest(pr, vscodeDevPrLink)
+		),
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.pickOnCodespaces', async (pr: PRNode | RepositoryChangesNode | PullRequestModel) =>
+			pickPullRequest(pr, codespacesPrLink, true)
+		),
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.pickInWorktree', async (pr: PRNode | PullRequestModel | unknown) => {
 			if (pr === undefined) {
-				// This is unexpected, but has happened a few times.
-				Logger.error('Unexpectedly received undefined when picking a PR.', logId);
+				Logger.error('Unexpectedly received undefined when picking a PR for worktree checkout.', logId);
 				return vscode.window.showErrorMessage(vscode.l10n.t('No pull request was selected to checkout, please try again.'));
 			}
 
 			let pullRequestModel: PullRequestModel;
+			let repository: Repository | undefined;
 
-			if (pr instanceof PRNode || pr instanceof RepositoryChangesNode) {
+			if (pr instanceof PRNode) {
 				pullRequestModel = pr.pullRequestModel;
-			} else {
+				repository = pr.repository;
+			} else if (pr instanceof PullRequestModel) {
 				pullRequestModel = pr;
+			} else {
+				Logger.error('Unexpectedly received unknown type when picking a PR for worktree checkout.', logId);
+				return vscode.window.showErrorMessage(vscode.l10n.t('No pull request was selected to checkout, please try again.'));
 			}
 
-			return vscode.env.openExternal(vscode.Uri.parse(vscodeDevPrLink(pullRequestModel)));
+			// Get the folder manager to access the repository
+			const folderManager = reposManager.getManagerForIssueModel(pullRequestModel);
+			if (!folderManager) {
+				return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find repository for this pull request.'));
+			}
+
+			return checkoutPRInWorktree(telemetry, repository ?? folderManager.repository, pullRequestModel);
 		}),
 	);
 
-	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutOnVscodeDevFromDescription', async (context: OverviewContext | undefined) => {
+	context.subscriptions.push(vscode.commands.registerCommand('pr.pickInWorktreeFromDescription', async (ctx: BaseContext | undefined) => {
+		if (!ctx) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
+		}
+		const resolved = await resolvePr(ctx);
+		if (!resolved) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for checkout.'));
+		}
+		return checkoutPRInWorktree(telemetry, resolved.folderManager.repository, resolved.pr);
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutOnVscodeDevFromDescription', async (context: BaseContext | undefined) => {
 		if (!context) {
 			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
 		}
@@ -722,6 +949,28 @@ export function registerCommands(
 			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for checkout.'));
 		}
 		return vscode.env.openExternal(vscode.Uri.parse(vscodeDevPrLink(resolved.pr)));
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutOnCodespacesFromDescription', async (context: BaseContext | undefined) => {
+		if (!context) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
+		}
+		const resolved = await resolvePr(context);
+		if (!resolved) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for checkout.'));
+		}
+		if (!resolved.pr.head) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to checkout pull request: missing head branch information.'));
+		}
+		return vscode.env.openExternal(vscode.Uri.parse(codespacesPrLink(resolved.pr)));
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('pr.openSessionLogFromDescription', async (context: SessionLinkInfo | undefined) => {
+		if (!context) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for checkout.'));
+		}
+		const resource = SessionIdForPr.getResource(context.pullNumber, context.sessionIndex);
+		return vscode.commands.executeCommand('vscode.open', resource);
 	}));
 
 	context.subscriptions.push(
@@ -762,7 +1011,7 @@ export function registerCommands(
 					const manager = reposManager.getManagerForIssueModel(pullRequestModel);
 					if (manager) {
 						const prBranch = manager.repository.state.HEAD?.name;
-						await manager.checkoutDefaultBranch(branch);
+						await manager.checkoutDefaultBranch(branch, pullRequestModel);
 						if (prBranch) {
 							await manager.cleanupAfterPullRequest(prBranch, pullRequestModel!);
 						}
@@ -788,7 +1037,7 @@ export function registerCommands(
 
 			const showMergeOnGitHub = isCrossRepository && isInCodespaces();
 			if (showMergeOnGitHub) {
-				return openPullRequestOnGitHub(pullRequest, telemetry);
+				return openItemOnGitHub(pullRequest, telemetry);
 			}
 
 			const yes = vscode.l10n.t('Yes');
@@ -814,37 +1063,6 @@ export function registerCommands(
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.readyForReview', async (pr?: PRNode) => {
-			const folderManager = reposManager.getManagerForIssueModel(pr?.pullRequestModel);
-			if (!folderManager) {
-				return;
-			}
-			const pullRequest = ensurePR(folderManager, pr);
-			const yes = vscode.l10n.t('Yes');
-			return vscode.window
-				.showWarningMessage(
-					vscode.l10n.t('Are you sure you want to mark this pull request as ready to review on GitHub?'),
-					{ modal: true },
-					yes,
-				)
-				.then(async value => {
-					let isDraft;
-					if (value === yes) {
-						try {
-							isDraft = (await pullRequest.setReadyForReview()).isDraft;
-							return isDraft;
-						} catch (e) {
-							vscode.window.showErrorMessage(
-								`Unable to mark pull request as ready to review. ${formatError(e)}`,
-							);
-							return isDraft;
-						}
-					}
-				});
-		}),
-	);
-
-	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.dismissNotification', node => {
 			if (node instanceof PRNode) {
 				notificationManager.markPrNotificationsAsRead(node.pullRequestModel);
@@ -861,7 +1079,7 @@ export function registerCommands(
 		}),
 	);
 
-	async function openDescriptionCommand(argument: RepositoryChangesNode | PRNode | IssueModel | ChatSessionWithPR | undefined) {
+	async function openDescriptionCommand(argument: RepositoryChangesNode | PRNode | IssueModel | CrossChatSessionWithPR | PRChatContextItem | IssueChatContextItem | undefined) {
 		let issueModel: IssueModel | undefined;
 		if (!argument) {
 			const activePullRequests: PullRequestModel[] = reposManager.folderManagers
@@ -878,8 +1096,17 @@ export function registerCommands(
 				issueModel = argument.pullRequestModel;
 			} else if (argument instanceof PRNode) {
 				issueModel = argument.pullRequestModel;
-			} else if (isChatSessionWithPR(argument)) {
-				issueModel = argument.pullRequest;
+			} else if (isCrossChatSessionWithPR(argument)) {
+				issueModel = (await resolvePr({
+					owner: argument.pullRequestDetails.repository.owner.login,
+					repo: argument.pullRequestDetails.repository.name,
+					number: argument.pullRequestDetails.number,
+					preventDefaultContextMenuItems: true,
+				}, 'overview'))?.pr;
+			} else if (PRChatContextItem.is(argument)) {
+				issueModel = argument.pr;
+			} else if (IssueChatContextItem.is(argument)) {
+				issueModel = argument.issue;
 			} else {
 				issueModel = argument;
 			}
@@ -890,7 +1117,10 @@ export function registerCommands(
 			return;
 		}
 
-		const folderManager = reposManager.getManagerForIssueModel(issueModel) ?? reposManager.folderManagers[0];
+		const folderManager = folderRepositoryManagerResolver.getManagerForRepository(
+			issueModel.remote.owner,
+			issueModel.remote.repositoryName,
+		);
 
 		let descriptionNode: PRNode | RepositoryChangesNode | undefined;
 		if (argument instanceof PRNode) {
@@ -909,8 +1139,8 @@ export function registerCommands(
 		await openDescription(telemetry, issueModel, descriptionNode, folderManager, revealDescription, !(argument instanceof RepositoryChangesNode));
 	}
 
-	async function checkoutChatSessionPullRequest(argument: ChatSessionWithPR | CrossChatSessionWithPR) {
-		const pr = isChatSessionWithPR(argument) ? argument.pullRequest : await resolvePr({
+	async function checkoutChatSessionPullRequest(argument: CrossChatSessionWithPR) {
+		const pr = await resolvePr({
 			owner: argument.pullRequestDetails.repository.owner.login,
 			repo: argument.pullRequestDetails.repository.name,
 			number: argument.pullRequestDetails.number,
@@ -931,55 +1161,10 @@ export function registerCommands(
 		return reviewsManager.switchToPr(folderManager, pr, folderManager.repository, false);
 	}
 
-	async function closeChatSessionPullRequest(argument: ChatSessionWithPR | CrossChatSessionWithPR) {
-		const pr = isChatSessionWithPR(argument) ? argument.pullRequest : await resolvePr({
-			owner: argument.pullRequestDetails.repository.owner.login,
-			repo: argument.pullRequestDetails.repository.name,
-			number: argument.pullRequestDetails.number,
-			preventDefaultContextMenuItems: true,
-		}).then(resolved => resolved?.pr);
-		if (!pr) {
-			Logger.warn(`No pull request found in chat session`, logId);
-			return;
-		}
-		await pr.close();
-		copilotRemoteAgentManager.refreshChatSessions();
-	}
-
-	async function cancelCodingAgent(argument: ChatSessionWithPR | CrossChatSessionWithPR) {
-		const pr = isChatSessionWithPR(argument) ? argument.pullRequest : await resolvePr({
-			owner: argument.pullRequestDetails.repository.owner.login,
-			repo: argument.pullRequestDetails.repository.name,
-			number: argument.pullRequestDetails.number,
-			preventDefaultContextMenuItems: true,
-		}).then(resolved => resolved?.pr);
-		if (!pr) {
-			Logger.warn(`No pull request found in chat session`, logId);
-			return;
-		}
-
-		copilotRemoteAgentManager.cancelMostRecentChatSession(pr);
-		// TODO: show a progress icon until the cancelation is finished
-	}
-
 	context.subscriptions.push(
 		vscode.commands.registerCommand(
 			'pr.checkoutChatSessionPullRequest',
 			checkoutChatSessionPullRequest
-		)
-	);
-
-	context.subscriptions.push(
-		vscode.commands.registerCommand(
-			'pr.closeChatSessionPullRequest',
-			closeChatSessionPullRequest
-		)
-	);
-
-	context.subscriptions.push(
-		vscode.commands.registerCommand(
-			'pr.cancelCodingAgent',
-			cancelCodingAgent
 		)
 	);
 
@@ -999,16 +1184,18 @@ export function registerCommands(
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.refreshDescription', async () => {
-			if (PullRequestOverviewPanel.currentPanel) {
-				PullRequestOverviewPanel.refresh();
+			const panel = PullRequestOverviewPanel.getActivePanel();
+			if (panel) {
+				panel.refreshPanel();
 			}
 		}),
 	);
 
 	context.subscriptions.push(vscode.commands.registerCommand('pr.focusDescriptionInput',
 		async () => {
-			if (PullRequestOverviewPanel.currentPanel) {
-				PullRequestOverviewPanel.scrollToReview();
+			const panel = PullRequestOverviewPanel.getActivePanel();
+			if (panel) {
+				panel.scrollToPendingReview();
 			}
 		}
 	));
@@ -1022,8 +1209,13 @@ export function registerCommands(
 			const pr = descriptionNode.pullRequestModel;
 			const pullRequest = ensurePR(folderManager, pr);
 			descriptionNode.reveal(descriptionNode, { select: true, focus: true });
+			const identity = {
+				owner: pullRequest.remote.owner,
+				repo: pullRequest.remote.repositoryName,
+				number: pullRequest.number
+			};
 			// Create and show a new webview
-			PullRequestOverviewPanel.createOrShow(telemetry, context.extensionUri, folderManager, pullRequest, true);
+			PullRequestOverviewPanel.createOrShow(telemetry, context.extensionUri, folderManager, identity, pullRequest, true);
 
 			/* __GDPR__
 			"pr.openDescriptionToTheSide" : {}
@@ -1060,6 +1252,10 @@ export function registerCommands(
 		vscode.commands.registerCommand('pr.signinenterprise', async () => {
 			await reposManager.authenticate(true);
 		}),
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.selectEnterpriseAccount', () => reposManager.selectEnterpriseAccount()),
 	);
 
 	context.subscriptions.push(
@@ -1127,7 +1323,7 @@ export function registerCommands(
 		return { thread, text };
 	}
 
-	const resolve = async (commentLike: CommentReply | GHPRCommentThread | GHPRComment | undefined, resolve: boolean, focusReply?: boolean) => {
+	const resolve = async (commentLike: CommentReply | GHPRCommentThread | GHPRComment | undefined, resolve: boolean, focusReply?: boolean, commentText?: string) => {
 		if (resolve) {
 			/* __GDPR__
 			"pr.resolveReviewThread" : {}
@@ -1155,7 +1351,7 @@ export function registerCommands(
 
 		if (handler) {
 			if (resolve) {
-				await handler.resolveReviewThread(thread, text);
+				await handler.resolveReviewThread(thread, commentText ?? text);
 			} else {
 				await handler.unresolveReviewThread(thread, text);
 				if (focusReply) {
@@ -1164,6 +1360,10 @@ export function registerCommands(
 			}
 		}
 	};
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.commentAndResolveReviewThread', (reply: CommentReply) => resolve(reply, true, false, reply.text))
+	);
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.resolveReviewThread', async (commentLike: CommentReply | GHPRCommentThread | GHPRComment) => resolve(commentLike, true))
@@ -1261,6 +1461,167 @@ ${contents}
 \`\`\``);
 			});
 		})
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.uploadFile', async (reply: CommentReply | GHPRComment | undefined) => {
+			/* __GDPR__
+			"pr.uploadFile" : {}
+			*/
+			telemetry.sendTelemetryEvent('pr.uploadFile');
+
+			let potentialThread: GHPRCommentThread | undefined;
+			if (reply === undefined) {
+				potentialThread = findActiveHandler()?.commentController.activeCommentThread as vscode.CommentThread2 as GHPRCommentThread | undefined;
+			} else {
+				potentialThread = reply instanceof GHPRComment ? reply.parent : reply?.thread;
+			}
+
+			if (!potentialThread) {
+				return;
+			}
+			const thread = potentialThread;
+
+			const commentEditor = vscode.window.activeTextEditor?.document.uri.scheme === Schemes.Comment ? vscode.window.activeTextEditor
+				: vscode.window.visibleTextEditors.find(visible => (visible.document.uri.scheme === Schemes.Comment) && (visible.document.uri.query === ''));
+			if (!commentEditor) {
+				Logger.error('No comment editor visible for uploading a file.', logId);
+				vscode.window.showErrorMessage(vscode.l10n.t('No available comment editor to upload a file in.'));
+				return;
+			}
+			const commentEditorUri = commentEditor.document.uri.toString();
+
+			const folderManager = reposManager.getManagerForFile(thread.uri);
+			const githubRepository = folderManager?.activePullRequest?.githubRepository
+				?? folderManager?.gitHubRepositories[0];
+			if (!githubRepository) {
+				vscode.window.showErrorMessage(vscode.l10n.t('Cannot upload files: no GitHub repository found for this comment.'));
+				return;
+			}
+
+			const uploads = await pickFilesForUpload();
+			if (!uploads) {
+				return;
+			}
+
+			// Insert placeholders at the current cursor position
+			const placeholdersText = uploads.map(u => u.placeholder).join('\n');
+			const cursor = commentEditor.selection.end;
+			const before = commentEditor.document.getText(new vscode.Range(new vscode.Position(0, 0), cursor));
+			const separator = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+			await commentEditor.edit(editBuilder => {
+				editBuilder.insert(cursor, `${separator}${placeholdersText}\n`);
+			});
+
+			const replacePlaceholder = async (placeholder: string, replacement: string) => {
+				const editor = vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === commentEditorUri);
+				if (!editor) {
+					return;
+				}
+				const text = editor.document.getText();
+				const idx = text.indexOf(placeholder);
+				if (idx < 0) {
+					return;
+				}
+				const start = editor.document.positionAt(idx);
+				const end = editor.document.positionAt(idx + placeholder.length);
+				await editor.edit(editBuilder => {
+					editBuilder.replace(new vscode.Range(start, end), replacement);
+				});
+			};
+
+			runFileUploads(
+				githubRepository,
+				uploads,
+				logId,
+				(placeholder, _name, markdown) => replacePlaceholder(placeholder, markdown),
+				(placeholder, name, error) => {
+					vscode.window.showErrorMessage(vscode.l10n.t('Failed to upload {0}: {1}', name, error));
+					return replacePlaceholder(placeholder, '');
+				},
+			);
+		})
+	);
+
+	context.subscriptions.push(
+		vscode.languages.registerDocumentPasteEditProvider(
+			{ scheme: Schemes.Comment },
+			{
+				async provideDocumentPasteEdits(document, ranges, dataTransfer, _context, token) {
+					const files: { name: string; getBytes: () => Thenable<Uint8Array> }[] = [];
+					let counter = 0;
+					for (const [mime, item] of dataTransfer) {
+						const file = item.asFile();
+						if (!file) {
+							continue;
+						}
+						const name = file.name || `pasted-file-${++counter}${guessExtensionFromMime(mime)}`;
+						files.push({ name, getBytes: () => file.data() });
+					}
+					if (files.length === 0 || token.isCancellationRequested) {
+						return;
+					}
+
+					const potentialThread = findActiveHandler()?.commentController.activeCommentThread as vscode.CommentThread2 as GHPRCommentThread | undefined;
+					if (!potentialThread) {
+						return;
+					}
+					const folderManager = reposManager.getManagerForFile(potentialThread.uri);
+					const githubRepository = folderManager?.activePullRequest?.githubRepository
+						?? folderManager?.gitHubRepositories[0];
+					if (!githubRepository) {
+						return;
+					}
+
+					const placeholders = placeholdersForNames(files.map(f => f.name));
+					const placeholdersText = placeholders.map(p => p.placeholder).join('\n');
+
+					const documentUri = document.uri.toString();
+					const replacePlaceholder = async (placeholder: string, replacement: string) => {
+						const editor = vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === documentUri);
+						if (!editor) {
+							return;
+						}
+						const text = editor.document.getText();
+						const idx = text.indexOf(placeholder);
+						if (idx < 0) {
+							return;
+						}
+						const start = editor.document.positionAt(idx);
+						const end = editor.document.positionAt(idx + placeholder.length);
+						await editor.edit(editBuilder => {
+							editBuilder.replace(new vscode.Range(start, end), replacement);
+						});
+					};
+
+					runPendingUploads(
+						githubRepository,
+						files.map((f, i) => ({
+							name: placeholders[i].name,
+							placeholder: placeholders[i].placeholder,
+							getBytes: f.getBytes,
+						})),
+						logId,
+						(placeholder, _name, markdown) => replacePlaceholder(placeholder, markdown),
+						(placeholder, name, error) => {
+							vscode.window.showErrorMessage(vscode.l10n.t('Failed to upload {0}: {1}', name, error));
+							return replacePlaceholder(placeholder, '');
+						},
+					);
+
+					const edit = new vscode.DocumentPasteEdit(
+						placeholdersText,
+						vscode.l10n.t('Upload as GitHub attachment'),
+						vscode.DocumentDropOrPasteEditKind.Empty.append('github', 'attachment'),
+					);
+					return [edit];
+				},
+			},
+			{
+				providedPasteEditKinds: [vscode.DocumentDropOrPasteEditKind.Empty.append('github', 'attachment')],
+				pasteMimeTypes: ['files', 'image/*'],
+			},
+		),
 	);
 
 	context.subscriptions.push(
@@ -1451,7 +1812,11 @@ ${contents}
 				ReviewManager.getReviewManagerForFolderManager(reviewsManager.reviewManagers, folderManager)?.updateComments();
 			}
 
-			PullRequestOverviewPanel.refresh();
+			PullRequestOverviewPanel.refresh(
+				prNode.pullRequestModel.remote.owner,
+				prNode.pullRequestModel.remote.repositoryName,
+				prNode.pullRequestModel.number,
+			);
 		}),
 	);
 
@@ -1554,7 +1919,10 @@ ${contents}
 		}));
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.copyVscodeDevPrLink', async (params: OverviewContext | undefined) => {
+		vscode.commands.registerCommand('pr.copyVscodeDevPrLink', async (params: BaseContext | undefined) => {
+			if (params?.url) {
+				return vscode.env.clipboard.writeText(vscodeDevPrLinkFromUrl(params.url));
+			}
 			let pr: PullRequestModel | undefined;
 			if (params) {
 				pr = await reposManager.getManagerForRepository(params.owner, params.repo)?.resolvePullRequest(params.owner, params.repo, params.number, true);
@@ -1574,13 +1942,20 @@ ${contents}
 		}));
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.copyPrLink', async (params: OverviewContext | undefined) => {
-			let pr: PullRequestModel | undefined;
-			if (params) {
-				pr = await reposManager.getManagerForRepository(params.owner, params.repo)?.resolvePullRequest(params.owner, params.repo, params.number, true);
+		vscode.commands.registerCommand('pr.copyPrLink', async (params: BaseContext | undefined) => {
+			if (params?.url) {
+				return vscode.env.clipboard.writeText(params.url);
 			}
-			if (pr) {
-				return vscode.env.clipboard.writeText(pr.html_url);
+			let item: PullRequestModel | IssueModel | undefined;
+			if (params) {
+				const folderManager = reposManager.getManagerForRepository(params.owner, params.repo);
+				item = await folderManager?.resolvePullRequest(params.owner, params.repo, params.number, true);
+				if (!item) {
+					item = await folderManager?.resolveIssue(params.owner, params.repo, params.number);
+				}
+			}
+			if (item) {
+				return vscode.env.clipboard.writeText(item.html_url);
 			}
 		}));
 
@@ -1614,7 +1989,7 @@ ${contents}
 
 			const githubRepositories: { manager: FolderRepositoryManager, repo: GitHubRepository }[] = [];
 			for (const manager of reposManager.folderManagers) {
-				const remotes = await manager.getActiveGitHubRemotes(await manager.getGitHubRemotes());
+				const remotes = manager.getActiveGitHubRemotes(await manager.getGitHubRemotes());
 				const activeGitHubRepos = manager.gitHubRepositories.filter(repo => remotes.find(remote => remote.remoteName === repo.remote.remoteName));
 				githubRepositories.push(...(activeGitHubRepos.map(repo => { return { manager, repo }; })));
 			}
@@ -1626,26 +2001,102 @@ ${contents}
 			if (!githubRepo) {
 				return;
 			}
-			const prNumber = await vscode.window.showInputBox({
-				ignoreFocusOut: true, prompt: vscode.l10n.t('Enter the pull request number or URL'),
-				validateInput: (input: string) => {
-					const result = validateAndParseInput(input, githubRepo.repo.remote.owner, githubRepo.repo.remote.repositoryName);
-					return result.isValid ? undefined : result.errorMessage;
+
+			// Create QuickPick to show all PRs
+			const quickPick = vscode.window.createQuickPick<vscode.QuickPickItem & { pr?: PullRequestModel }>();
+			quickPick.placeholder = vscode.l10n.t('Enter a pull request number/URL or select from the list');
+			quickPick.matchOnDescription = true;
+			quickPick.matchOnDetail = true;
+			quickPick.show();
+
+			let acceptDisposable: vscode.Disposable | undefined;
+			let hideDisposable: vscode.Disposable | undefined;
+			let valueChangeDisposable: vscode.Disposable | undefined;
+
+			try {
+				const selectedPromise = new Promise<{ selectedItem: (vscode.QuickPickItem & { prNumber?: number }) | undefined, selectedString: string | undefined }>((resolve) => {
+					acceptDisposable = quickPick.onDidAccept(() => {
+						let selectedString: string | undefined;
+						let selectedItem: (vscode.QuickPickItem & { prNumber?: number }) | undefined;
+
+						if (quickPick.value) {
+							selectedString = quickPick.value;
+						}
+
+						if (quickPick.selectedItems.length > 0) {
+							selectedItem = quickPick.selectedItems[0];
+						}
+
+						resolve({ selectedItem, selectedString });
+					});
+					hideDisposable = quickPick.onDidHide(() => resolve({ selectedItem: undefined, selectedString: undefined }));
+				});
+
+				const prs = await githubRepo.repo.getPullRequestNumbers();
+				if (!prs) {
+					return vscode.window.showErrorMessage(vscode.l10n.t('Failed to fetch pull requests'));
 				}
-			});
-			if ((prNumber === undefined) || prNumber === '#') {
-				return;
-			}
+				// Sort PRs by number in descending order (most recent first)
+				const sortedPRs = prs.sort((a, b) => b.number - a.number);
+				const prItems: PullRequestQuickPickItem[] = sortedPRs.map(pr => ({
+					label: `#${pr.number} ${pr.title}`,
+					description: `by @${pr.author.login}`,
+					prNumber: pr.number
+				}));
 
-			// Extract PR number from input (either direct number or URL)
-			const parseResult = validateAndParseInput(prNumber, githubRepo.repo.remote.owner, githubRepo.repo.remote.repositoryName);
-			if (!parseResult.isValid) {
-				return vscode.window.showErrorMessage(parseResult.errorMessage || vscode.l10n.t('Invalid pull request number or URL'));
-			}
+				quickPick.items = prItems;
+				const prioritizeExactNumberMatch = (value: string) => {
+					const exactNumberMatch = findExactPullRequestNumberMatch(value, prItems);
+					quickPick.activeItems = exactNumberMatch ? [exactNumberMatch] : [];
+				};
+				valueChangeDisposable = quickPick.onDidChangeValue(prioritizeExactNumberMatch);
+				prioritizeExactNumberMatch(quickPick.value);
+				const selected = await selectedPromise;
+				quickPick.busy = true;
 
-			const prModel = await githubRepo.manager.fetchById(githubRepo.repo, parseResult.prNumber);
-			if (prModel) {
-				return ReviewManager.getReviewManagerForFolderManager(reviewsManager.reviewManagers, githubRepo.manager)?.switch(prModel);
+				if (!selected.selectedItem && !selected.selectedString) {
+					return;
+				}
+				let prModel: PullRequestModel | undefined;
+
+				// Check if user selected from the list or typed a custom value
+				if (selected.selectedString) {
+					// User typed a PR number or URL
+					const parseResult = validateAndParseInput(selected.selectedString, githubRepo.repo.remote.owner, githubRepo.repo.remote.repositoryName);
+					if (!parseResult.isValid && !selected.selectedItem) {
+						return vscode.window.showErrorMessage(parseResult.errorMessage || vscode.l10n.t('Invalid pull request number or URL'));
+					}
+
+					if (parseResult.prNumber !== undefined) {
+						// The user may have just entered part of a number and meant to select it from the list
+						const selectedItemNumber = selected.selectedItem?.prNumber;
+						if (selectedItemNumber !== undefined) {
+							const parsedDigits = parseResult.prNumber.toString();
+							const selectedDigits = selectedItemNumber.toString();
+							if (selectedDigits.length > parsedDigits.length && selectedDigits.startsWith(parsedDigits)) {
+								parseResult.prNumber = selectedItemNumber;
+							}
+						}
+						prModel = await githubRepo.manager.fetchById(githubRepo.repo, parseResult.prNumber);
+					}
+				}
+				if (selected.selectedItem?.prNumber && !prModel) {
+					// User selected from the list
+					prModel = await githubRepo.manager.fetchById(githubRepo.repo, selected.selectedItem.prNumber);
+				}
+
+				if (prModel) {
+					return ReviewManager.getReviewManagerForFolderManager(reviewsManager.reviewManagers, githubRepo.manager)?.switch(prModel);
+				}
+			} catch (e) {
+				vscode.window.showErrorMessage(vscode.l10n.t('Failed to fetch pull requests: {0}', formatError(e)));
+			} finally {
+				// Clean up event listeners and QuickPick
+				acceptDisposable?.dispose();
+				hideDisposable?.dispose();
+				valueChangeDisposable?.dispose();
+				quickPick.hide();
+				quickPick.dispose();
 			}
 		}));
 
@@ -1690,23 +2141,52 @@ ${contents}
 			}
 		}));
 	context.subscriptions.push(
-		vscode.commands.registerCommand('githubpr.remoteAgent', async (args: ICopilotRemoteAgentCommandArgs) => await copilotRemoteAgentManager.commandImpl(args))
-	);
-	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.applySuggestionWithCopilot', async (comment: GHPRComment) => {
+		vscode.commands.registerCommand('pr.applySuggestionWithCopilot', async (comment: GHPRComment | GHPRCommentThread) => {
 			/* __GDPR__
 				"pr.applySuggestionWithCopilot" : {}
 			*/
 			telemetry.sendTelemetryEvent('pr.applySuggestionWithCopilot');
 
-			const commentThread = comment.parent;
+			const isThread = GHPRCommentThread.is(comment);
+			const commentThread = isThread ? comment : comment.parent;
+			const firstComment = isThread ? comment.comments[0] : comment;
 			commentThread.collapsibleState = vscode.CommentThreadCollapsibleState.Collapsed;
-			const message = comment.body instanceof vscode.MarkdownString ? comment.body.value : comment.body;
-			await vscode.commands.executeCommand('vscode.editorChat.start', {
-				initialRange: commentThread.range,
-				message: message,
-				autoSend: true,
-			});
+			let commentBody: string;
+			let filePath: string | undefined;
+			if (firstComment instanceof GHPRComment) {
+				commentBody = firstComment.rawComment.body;
+				filePath = firstComment.rawComment.path;
+			} else {
+				commentBody = firstComment.body instanceof vscode.MarkdownString ? firstComment.body.value : firstComment.body;
+				filePath = undefined;
+			}
+			const range = commentThread.range;
+			let message: string;
+			if (filePath && range) {
+				const startLine = range.start.line + 1;
+				const endLine = range.end.line + 1;
+				const lineRef = startLine === endLine
+					? vscode.l10n.t('line {0}', startLine)
+					: vscode.l10n.t('lines {0}-{1}', startLine, endLine);
+				message = vscode.l10n.t('There is a code review comment for file {0} at {1}:\n{2}', filePath, lineRef, commentBody);
+			} else if (filePath) {
+				message = vscode.l10n.t('There is a code review comment for file {0}:\n{1}', filePath, commentBody);
+			} else {
+				message = commentBody;
+			}
+
+			if (isThread) {
+				// For threads, open the Chat view instead of inline chat
+				await vscode.commands.executeCommand(commands.NEW_CHAT, { inputValue: message, isPartialQuery: true, agentMode: true });
+				await vscode.commands.executeCommand(commands.OPEN_CHAT);
+			} else {
+				// For single comments, use inline chat
+				await vscode.commands.executeCommand('vscode.editorChat.start', {
+					initialRange: commentThread.range,
+					message: message,
+					autoSend: true,
+				});
+			}
 		})
 	);
 	context.subscriptions.push(
@@ -1726,37 +2206,16 @@ ${contents}
 	context.subscriptions.push(
 		vscode.commands.registerCommand('review.diffWithPrHead', async (fileChangeNode: GitFileChangeNode) => {
 			const fileName = fileChangeNode.fileName;
-			let parentURI = toPRUri(
-				fileChangeNode.resourceUri,
-				fileChangeNode.pullRequest,
-				fileChangeNode.pullRequest.base.sha,
-				fileChangeNode.pullRequest.head.sha,
-				fileChangeNode.fileName,
-				true,
-				fileChangeNode.status);
-			let headURI = toPRUri(
-				fileChangeNode.resourceUri,
-				fileChangeNode.pullRequest,
-				fileChangeNode.pullRequest.base.sha,
-				fileChangeNode.pullRequest.head.sha,
-				fileChangeNode.fileName,
-				false,
-				fileChangeNode.status);
+			const parentURI = fileChangeNode.toPullRequestUri(true);
+			const headURI = fileChangeNode.toPullRequestUri(false);
 			return vscode.commands.executeCommand('vscode.diff', parentURI, headURI, `${fileName} (Pull Request Compare Base with Head)`);
 		}));
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand('review.diffLocalWithPrHead', async (fileChangeNode: GitFileChangeNode) => {
 			const fileName = fileChangeNode.fileName;
-			let headURI = toPRUri(
-				fileChangeNode.resourceUri,
-				fileChangeNode.pullRequest,
-				fileChangeNode.pullRequest.base.sha,
-				fileChangeNode.pullRequest.head.sha,
-				fileChangeNode.fileName,
-				false,
-				fileChangeNode.status);
-			return vscode.commands.executeCommand('vscode.diff', headURI, fileChangeNode.resourceUri, `${fileName} (Pull Request Compare Head with Local)`);
+			const headURI = fileChangeNode.toPullRequestUri(false);
+			return vscode.commands.executeCommand('vscode.diff', headURI, fileChangeNode.localUri, `${fileName} (Pull Request Compare Head with Local)`);
 		}));
 
 	async function goToNextPrevDiff(diffs: vscode.LineChange[], next: boolean) {
@@ -1890,20 +2349,65 @@ ${contents}
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.refreshChatSessions', async () => {
-			copilotRemoteAgentManager.refreshChatSessions();
-		})
-	);
+		vscode.commands.registerCommand('pr.generateTitleAndDescription', async (args: { rootUri: vscode.Uri; baseBranch: string; compareBranch: string }) => {
+			if (!args?.rootUri || !args?.baseBranch || !args?.compareBranch) {
+				Logger.error('Missing required arguments for pr.generateTitleAndDescription', logId);
+				return undefined;
+			}
 
-	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.preferredCodingAgentGitHubRemote', async () => {
-			await copilotRemoteAgentManager.promptAndUpdatePreferredGitHubRemote();
-		})
-	);
+			const folderManager = reposManager.getManagerForFile(args.rootUri);
+			if (!folderManager) {
+				Logger.error('Unable to find a repository for the provided rootUri.', logId);
+				return undefined;
+			}
 
-	context.subscriptions.push(
-		vscode.commands.registerCommand('pr.resetCodingAgentPreferences', async () => {
-			await copilotRemoteAgentManager.resetCodingAgentPreferences();
-		})
+			const origin = await folderManager.getOrigin();
+			const defaults = await folderManager.getPullRequestDefaults();
+
+			const model = new CreatePullRequestDataModel(
+				folderManager,
+				defaults.owner,
+				args.baseBranch,
+				origin.remote.owner,
+				args.compareBranch,
+				origin.remote.repositoryName,
+				defaults.repo,
+			);
+
+			try {
+				const { commitMessages, patches } = await model.getCommitsAndPatches();
+				const issues = await model.findIssueContext(commitMessages);
+				const template = await folderManager.getPullRequestTemplateBody(defaults.owner);
+
+				const provider = folderManager.getTitleAndDescriptionProvider();
+				if (!provider) {
+					Logger.error('No title and description provider available.', logId);
+					return undefined;
+				}
+
+				const tokenSource = new vscode.CancellationTokenSource();
+				const result = await provider.provider.provideTitleAndDescription(
+					{ commitMessages, patches, issues, template, compareBranch: args.compareBranch },
+					tokenSource.token,
+				);
+
+				/* __GDPR__
+					"pr.generatedTitleAndDescription" : {
+						"providerTitle" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" },
+						"source" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" }
+					}
+				*/
+				telemetry.sendTelemetryEvent('pr.generatedTitleAndDescription', { providerTitle: provider?.title, source: 'command' });
+
+				tokenSource.dispose();
+
+				return result ? { title: result.title, description: result.description } : undefined;
+			} catch (e) {
+				Logger.error(`Error generating title and description: ${formatError(e)}`, logId);
+				return undefined;
+			} finally {
+				model.dispose();
+			}
+		}),
 	);
 }

@@ -25,6 +25,7 @@ module.exports.unicodeFilter = [
 	'**',
 	// except specific files
 	'!documentation/**/*',
+	'!src/@types/vscode.proposed*.d.ts',
 	'!**/ThirdPartyNotices.txt',
 	'!**/LICENSE.{txt,rtf}',
 	'!**/LICENSE',
@@ -43,10 +44,12 @@ module.exports.indentationFilter = [
 	'!**/LICENSE.{txt,rtf}',
 	'!**/LICENSE',
 	'!**/*.yml',
+	'!.github/workflows/*.yml',
 	'!resources/emojis.json',
 
 	// except multiple specific files
 	'!**/package.json',
+	'!**/package-lock.json',
 	'!**/yarn.lock',
 	'!**/yarn-error.log',
 	'!**/fixtures/**/*'
@@ -64,12 +67,14 @@ module.exports.copyrightFilter = [
 	'!tsconfig.json',
 	'!tsconfig.test.json',
 	'!tsconfig.webviews.json',
+	'!webviews/tsconfig.json',
 	'!tsconfig.scripts.json',
 	'!tsfmt.json',
 	'!**/queries*.gql',
 	'!**/*.yml',
 	'!**/*.md',
 	'!package.nls.json',
+	'!**/package-lock.json',
 	'!**/*.svg',
 	'!src/integrations/gitlens/gitlens.d.ts',
 	'!**/fixtures/**'

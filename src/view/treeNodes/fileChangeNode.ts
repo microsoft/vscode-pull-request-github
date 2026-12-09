@@ -8,11 +8,12 @@ import * as vscode from 'vscode';
 import { IComment, ViewedState } from '../../common/comment';
 import { GitChangeType, InMemFileChange } from '../../common/file';
 import { FILE_LIST_LAYOUT, GIT, OPEN_DIFF_ON_CLICK, PR_SETTINGS_NAMESPACE } from '../../common/settingKeys';
-import { asTempStorageURI, EMPTY_IMAGE_URI, fromReviewUri, ReviewUriParams, Schemes, toGitHubUri, toResourceUri } from '../../common/uri';
+import { asTempStorageURI, EMPTY_IMAGE_URI, fromReviewUri, ReviewUriParams, Schemes, toGitHubUri, toPRUri, toResourceUri } from '../../common/uri';
 import { groupBy } from '../../common/utils';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRequestModel';
 import { FileChangeModel, GitFileChangeModel, InMemFileChangeModel, RemoteFileChangeModel } from '../fileChangeModel';
+import { getStructuralChangeNodes, isStructuralDiffEnabled } from './structuralChangeNode';
 import { TreeNode, TreeNodeParent } from './treeNode';
 
 export function openFileCommand(uri: vscode.Uri, inputOpts: vscode.TextDocumentShowOptions = {}): vscode.Command {
@@ -64,7 +65,7 @@ async function openDiffCommand(
 /**
  * File change node whose content is stored in memory and resolved when being revealed.
  */
-export class FileChangeNode extends TreeNode implements vscode.TreeItem {
+export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	public iconPath?:
 		| string
 		| vscode.Uri
@@ -75,7 +76,16 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	public command: vscode.Command;
 	public opts: vscode.TextDocumentShowOptions;
 
-	public checkboxState: { state: vscode.TreeItemCheckboxState; tooltip?: string; accessibilityInformation: vscode.AccessibilityInformation };
+	public checkboxState?: { state: vscode.TreeItemCheckboxState; tooltip?: string; accessibilityInformation: vscode.AccessibilityInformation };
+
+	public collapsibleState?: vscode.TreeItemCollapsibleState;
+
+	/**
+	 * Set when the file turned out to have no structural changes, so that it no longer shows a twistie.
+	 */
+	private _hasNoStructuralChanges = false;
+
+	private readonly _accessibilityLabel: string;
 
 	get status(): GitChangeType {
 		return this.changeModel.status;
@@ -101,7 +111,8 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 		parent: TreeNodeParent,
 		protected readonly pullRequestManager: FolderRepositoryManager,
 		public readonly pullRequest: PullRequestModel & IResolvedPullRequestModel,
-		public readonly changeModel: FileChangeModel
+		public readonly changeModel: FileChangeModel,
+		private readonly showCheckbox: boolean = true
 	) {
 		super(parent);
 		const viewed = this.pullRequest.fileChangeViewedState[this.changeModel.fileName] ?? ViewedState.UNVIEWED;
@@ -138,7 +149,8 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 			}),
 		);
 
-		this.accessibilityInformation = { label: `${this.label} pull request diff`, role: 'link' };
+		this._accessibilityLabel = `${this.label} pull request diff`;
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: 'link' };
 		this.description = this._getDescription();
 	}
 
@@ -159,9 +171,14 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 		this.changeModel.updateViewed(viewed);
 		this.contextValue = `${Schemes.FileChange}:${GitChangeType[this.changeModel.status]}:${viewed === ViewedState.VIEWED ? 'viewed' : 'unviewed'
 			}`;
-		this.checkboxState = viewed === ViewedState.VIEWED ?
-			{ state: vscode.TreeItemCheckboxState.Checked, tooltip: vscode.l10n.t('Mark File as Unviewed'), accessibilityInformation: { label: vscode.l10n.t('Mark file {0} as unviewed', this.label ?? '') } } :
-			{ state: vscode.TreeItemCheckboxState.Unchecked, tooltip: vscode.l10n.t('Mark File as Viewed'), accessibilityInformation: { label: vscode.l10n.t('Mark file {0} as viewed', this.label ?? '') } };
+		const isOlderCommit = this.changeModel.sha !== undefined && this.changeModel.sha !== this.pullRequest.head?.sha;
+		if (this.showCheckbox && !isOlderCommit) {
+			this.checkboxState = viewed === ViewedState.VIEWED ?
+				{ state: vscode.TreeItemCheckboxState.Checked, tooltip: vscode.l10n.t('Mark File as Unviewed'), accessibilityInformation: { label: vscode.l10n.t('Mark file {0} as unviewed', this.label ?? '') } } :
+				{ state: vscode.TreeItemCheckboxState.Unchecked, tooltip: vscode.l10n.t('Mark File as Viewed'), accessibilityInformation: { label: vscode.l10n.t('Mark file {0} as viewed', this.label ?? '') } };
+		} else {
+			this.checkboxState = undefined;
+		}
 		this.pullRequestManager.setFileViewedContext();
 	}
 
@@ -180,6 +197,10 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 		this.updateViewed(viewed);
 	}
 
+	public refreshFileViewedContext() {
+		this.pullRequestManager.setFileViewedContext();
+	}
+
 	updateShowOptions() {
 		const reviewThreads = this.pullRequest.reviewThreadsCache;
 		const reviewThreadsByFile = groupBy(reviewThreads, thread => thread.path);
@@ -196,7 +217,40 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	}
 
 	getTreeItem(): vscode.TreeItem {
+		const expandable = this.canShowStructuralChanges() && !this._hasNoStructuralChanges && isStructuralDiffEnabled(this.pullRequestManager.repository.rootUri);
+		this.collapsibleState = expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None;
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: expandable ? 'treeitem' : 'link' };
 		return this;
+	}
+
+	/**
+	 * Resolves the command that opens the file when it isn't known yet. The declarations that changed in the file open
+	 * like this command does.
+	 */
+	abstract resolve(): Promise<void>;
+
+	/**
+	 * Whether the file can expand to the declarations that changed in it. Files that open on GitHub can't.
+	 */
+	protected canShowStructuralChanges(): boolean {
+		return true;
+	}
+
+	/**
+	 * The declarations that changed in the file. They open like the file does, in its diff or, for an added file, in the
+	 * file itself.
+	 */
+	override async getChildren(): Promise<TreeNode[]> {
+		if (!this.canShowStructuralChanges() || !isStructuralDiffEnabled(this.pullRequestManager.repository.rootUri)) {
+			return [];
+		}
+		await this.resolve();
+		this._children = await getStructuralChangeNodes(this, this.command, this.changeModel.parentFilePath);
+		if (this._children.length === 0 && !this._hasNoStructuralChanges) {
+			this._hasNoStructuralChanges = true;
+			this.refresh(this);
+		}
+		return this._children;
 	}
 
 	openFileCommand(): vscode.Command {
@@ -249,6 +303,15 @@ export class RemoteFileChangeNode extends FileChangeNode implements vscode.TreeI
 		return vscode.commands.executeCommand(this.command.command);
 	}
 
+	/**
+	 * The command, which opens the file on GitHub, is known when the node is created.
+	 */
+	override async resolve(): Promise<void> { }
+
+	protected override canShowStructuralChanges(): boolean {
+		return false;
+	}
+
 	override openFileCommand(): vscode.Command {
 		return this.command;
 	}
@@ -271,8 +334,8 @@ export class InMemFileChangeNode extends FileChangeNode implements vscode.TreeIt
 		return this.pullRequest.comments.filter(comment => (comment.path === this.changeModel.fileName) && (comment.position !== null));
 	}
 
-	async resolve(): Promise<void> {
-		if (this.status === GitChangeType.ADD) {
+	override async resolve(): Promise<void> {
+		if (this.status === GitChangeType.ADD && !this.changeModel.submoduleChange) {
 			this.command = openFileCommand(this.changeModel.filePath);
 		} else {
 			this.command = await openDiffCommand(
@@ -296,9 +359,10 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 		pullRequest: PullRequestModel & IResolvedPullRequestModel,
 		changeModel: GitFileChangeModel,
 		private isCurrent?: boolean,
-		private _comments?: IComment[]
+		private _comments?: IComment[],
+		showCheckbox: boolean = true
 	) {
-		super(parent, pullRequestManager, pullRequest, changeModel);
+		super(parent, pullRequestManager, pullRequest, changeModel, showCheckbox);
 	}
 
 	get comments(): IComment[] {
@@ -318,6 +382,32 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 	private _useViewChangesCommand = false;
 	public useViewChangesCommand() {
 		this._useViewChangesCommand = true;
+	}
+
+	/**
+	 * The file at the pull request's base or head commit. Submodule pointers are embedded so that a content provider
+	 * registered before a later push can't supply stale pointers.
+	 */
+	public toPullRequestUri(isBase: boolean): vscode.Uri {
+		const submoduleChange = this.changeModel.submoduleChange;
+		return toPRUri(
+			this.resourceUri,
+			this.pullRequest,
+			this.pullRequest.base.sha,
+			this.pullRequest.head.sha,
+			this.fileName,
+			isBase,
+			this.status,
+			undefined,
+			isBase ? submoduleChange?.base : submoduleChange?.head,
+		);
+	}
+
+	/**
+	 * The local version of the file. Submodules have no file content, so their pointer document is used instead.
+	 */
+	get localUri(): vscode.Uri {
+		return this.changeModel.submoduleChange ? this.changeModel.filePath : this.resourceUri;
 	}
 
 	private async alternateCommand(): Promise<vscode.Command> {
@@ -383,12 +473,12 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 		};
 	}
 
-	async resolve(): Promise<void> {
+	override async resolve(): Promise<void> {
 		if (this._useViewChangesCommand) {
 			this.command = await this.alternateCommand();
 		} else {
 			const openDiff = vscode.workspace.getConfiguration(GIT, this.pullRequestManager.repository.rootUri).get(OPEN_DIFF_ON_CLICK, true);
-			if (openDiff && this.status !== GitChangeType.ADD) {
+			if (this.changeModel.submoduleChange || (openDiff && this.status !== GitChangeType.ADD)) {
 				this.command = await openDiffCommand(
 					this.pullRequestManager,
 					this.changeModel.parentFilePath,

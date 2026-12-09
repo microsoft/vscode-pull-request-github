@@ -3,15 +3,15 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import TelemetryReporter from '@vscode/extension-telemetry';
+import { TelemetryReporter } from '@vscode/extension-telemetry';
 import * as vscode from 'vscode';
 
 import { LiveShare } from 'vsls/vscode.js';
 import { PostCommitCommandsProvider, Repository } from './api/api';
 import { GitApiImpl } from './api/api1';
 import { registerCommands } from './commands';
-import { COPILOT_SWE_AGENT } from './common/copilot';
-import { commands } from './common/executeCommands';
+import { AuthProvider } from './common/authentication';
+import { commands, contexts } from './common/executeCommands';
 import { isSubmodule } from './common/gitUtils';
 import Logger from './common/logger';
 import * as PersistentState from './common/persistentState';
@@ -20,19 +20,24 @@ import { BRANCH_PUBLISH, EXPERIMENTAL_CHAT, FILE_LIST_LAYOUT, GIT, IGNORE_SUBMOD
 import { initBasedOnSettingChange } from './common/settingsUtils';
 import { TemporaryState } from './common/temporaryState';
 import { Schemes } from './common/uri';
-import { isDescendant } from './common/utils';
 import { EXTENSION_ID, FOCUS_REVIEW_MODE } from './constants';
 import { createExperimentationService, ExperimentationTelemetry } from './experimentationService';
 import { CopilotRemoteAgentManager } from './github/copilotRemoteAgent';
 import { CredentialStore } from './github/credentials';
 import { FolderRepositoryManager } from './github/folderRepositoryManager';
+import { FolderRepositoryManagerResolver } from './github/folderRepositoryManagerResolver';
+import { IssueOverviewPanel } from './github/issueOverview';
 import { OverviewRestorer } from './github/overviewRestorer';
+import { PullRequestOverviewPanel } from './github/pullRequestOverview';
 import { RepositoriesManager } from './github/repositoriesManager';
+import { detectRepositories } from './github/repositoryDetection';
 import { registerBuiltinGitProvider, registerLiveShareGitProvider } from './gitProviders/api';
 import { GitHubContactServiceProvider } from './gitProviders/GitHubContactServiceProvider';
 import { GitLensIntegration } from './integrations/gitlens/gitlensImpl';
 import { IssueFeatureRegistrar } from './issues/issueFeatureRegistrar';
-import { ChatParticipant, ChatParticipantState } from './lm/participants';
+import { StateManager } from './issues/stateManager';
+import { IssueContextProvider } from './lm/issueContextProvider';
+import { PullRequestContextProvider } from './lm/pullRequestContextProvider';
 import { registerTools } from './lm/tools/tools';
 import { migrate } from './migrations';
 import { NotificationsFeatureRegister } from './notifications/notificationsFeatureRegistar';
@@ -40,12 +45,14 @@ import { NotificationsManager } from './notifications/notificationsManager';
 import { NotificationsProvider } from './notifications/notificationsProvider';
 import { ThemeWatcher } from './themeWatcher';
 import { resumePendingCheckout, UriHandler } from './uriHandler';
+import { CheckRunLogContentProvider } from './view/checkRunLogContentProvider';
 import { CommentDecorationProvider } from './view/commentDecorationProvider';
+import { CommitsDecorationProvider } from './view/commitsDecorationProvider';
 import { CompareChanges } from './view/compareChangesTreeDataProvider';
 import { CreatePullRequestHelper } from './view/createPullRequestHelper';
 import { EmojiCompletionProvider } from './view/emojiCompletionProvider';
 import { FileTypeDecorationProvider } from './view/fileTypeDecorationProvider';
-import { GitHubCommitFileSystemProvider } from './view/githubFileContentProvider';
+import { getGitHubCommitFileSystemProvider } from './view/githubFileContentProvider';
 import { getInMemPRFileSystemProvider } from './view/inMemPRContentProvider';
 import { PullRequestChangesTreeDataProvider } from './view/prChangesTreeDataProvider';
 import { PullRequestsTreeDataProvider } from './view/prsTreeDataProvider';
@@ -78,15 +85,6 @@ async function init(
 	context.subscriptions.push(Logger);
 	Logger.appendLine('Git repository found, initializing review manager and pr tree view.', ACTIVATION);
 
-	context.subscriptions.push(credentialStore.onDidChangeSessions(async e => {
-		if (e.provider.id === 'github') {
-			await reposManager.clearCredentialCache();
-			if (reviewsManager) {
-				reviewsManager.reviewManagers.forEach(reviewManager => reviewManager.updateState(true));
-			}
-		}
-	}));
-
 	context.subscriptions.push(
 		git.onDidPublish(async e => {
 			// Only notify on branch publish events
@@ -94,7 +92,9 @@ async function init(
 				return;
 			}
 
-			if (vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'ask' | 'never' | undefined>(BRANCH_PUBLISH) !== 'ask') {
+			const createOnPublishBranch = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'ask' | 'never' | 'always' | undefined>(BRANCH_PUBLISH);
+
+			if (createOnPublishBranch === 'never') {
 				return;
 			}
 
@@ -114,6 +114,11 @@ async function init(
 
 			const defaults = await folderManager.getPullRequestDefaults();
 			if (defaults.base === e.branch) {
+				return;
+			}
+
+			if (createOnPublishBranch === 'always') {
+				reviewManager?.createPullRequest(e.branch);
 				return;
 			}
 
@@ -171,7 +176,7 @@ async function init(
 	);
 	const treeDecorationProviders = new TreeDecorationProviders(reposManager);
 	context.subscriptions.push(treeDecorationProviders);
-	treeDecorationProviders.registerProviders([new FileTypeDecorationProvider(), new CommentDecorationProvider(reposManager)]);
+	treeDecorationProviders.registerProviders([new FileTypeDecorationProvider(), new CommentDecorationProvider(reposManager), new CommitsDecorationProvider(reposManager)]);
 
 	const notificationsProvider = new NotificationsProvider(credentialStore, reposManager);
 	context.subscriptions.push(notificationsProvider);
@@ -193,52 +198,39 @@ async function init(
 		reviewsManager.reviewManagers.forEach(reviewManager => reviewManager.updateState(true));
 	});
 
-	git.onDidOpenRepository(repo => {
-		function addRepo() {
-			// Make sure we don't already have a folder manager for this repo.
-			const existing = reposManager.folderManagers.find(manager => manager.repository.rootUri.toString() === repo.rootUri.toString());
-			if (existing) {
-				Logger.appendLine(`Repo ${repo.rootUri} has already been setup.`, ACTIVATION);
-				return;
-			}
-
-			// Check if submodules should be ignored
-			const ignoreSubmodules = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(IGNORE_SUBMODULES, false);
-			if (ignoreSubmodules && isSubmodule(repo, git)) {
-				Logger.appendLine(`Repo ${repo.rootUri} is a submodule and will be ignored due to ${IGNORE_SUBMODULES} setting.`, ACTIVATION);
-				return;
-			}
-
-			const newFolderManager = new FolderRepositoryManager(reposManager.folderManagers.length, context, repo, telemetry, git, credentialStore, createPrHelper, themeWatcher);
-			reposManager.insertFolderManager(newFolderManager);
-			const newReviewManager = new ReviewManager(
-				reviewManagerIndex++,
-				context,
-				newFolderManager.repository,
-				newFolderManager,
-				telemetry,
-				changesTree,
-				tree,
-				showPRController,
-				activePrViewCoordinator,
-				createPrHelper,
-				git
-			);
-			reviewsManager.addReviewManager(newReviewManager);
-		}
-
-		// Check if repo is in one of the workspace folders or vice versa
-		if (workspaceFolders && !workspaceFolders.some(folder => isDescendant(folder.uri.fsPath, repo.rootUri.fsPath) || isDescendant(repo.rootUri.fsPath, folder.uri.fsPath))) {
-			Logger.appendLine(`Repo ${repo.rootUri} is not in a workspace folder, ignoring.`, ACTIVATION);
+	const addRepository = (repo: Repository) => {
+		// Make sure we don't already have a folder manager for this repo.
+		const existing = reposManager.folderManagers.find(manager => manager.repository.rootUri.toString() === repo.rootUri.toString());
+		if (existing) {
+			Logger.appendLine(`Repo ${repo.rootUri} has already been setup.`, ACTIVATION);
 			return;
 		}
-		addRepo();
-		const disposable = repo.state.onDidChange(() => {
-			Logger.appendLine(`Repo state for ${repo.rootUri} changed.`, ACTIVATION);
-			addRepo();
-			disposable.dispose();
-		});
-	});
+
+		// Check if submodules should be ignored
+		const ignoreSubmodules = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(IGNORE_SUBMODULES, false);
+		if (ignoreSubmodules && isSubmodule(repo, git)) {
+			Logger.appendLine(`Repo ${repo.rootUri} is a submodule and will be ignored due to ${IGNORE_SUBMODULES} setting.`, ACTIVATION);
+			return;
+		}
+
+		const newFolderManager = new FolderRepositoryManager(reposManager.folderManagers.length, context, repo, telemetry, git, credentialStore, createPrHelper, themeWatcher);
+		reposManager.insertFolderManager(newFolderManager);
+		const newReviewManager = new ReviewManager(
+			reviewManagerIndex++,
+			context,
+			newFolderManager.repository,
+			newFolderManager,
+			telemetry,
+			changesTree,
+			tree,
+			showPRController,
+			activePrViewCoordinator,
+			createPrHelper,
+			git
+		);
+		reviewsManager.addReviewManager(newReviewManager);
+	};
+	context.subscriptions.push(detectRepositories(git, reposManager, addRepository));
 
 	git.onDidCloseRepository(repo => {
 		reposManager.removeRepo(repo);
@@ -247,21 +239,56 @@ async function init(
 
 	tree.initialize(reviewsManager.reviewManagers.map(manager => manager.reviewModel), notificationsManager);
 
-	registerCommands(context, reposManager, reviewsManager, telemetry, copilotRemoteAgentManager, notificationsManager, prsTreeModel);
+	const folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, reposManager, telemetry);
+	context.subscriptions.push(folderRepositoryManagerResolver);
+
+	registerCommands(context, reposManager, reviewsManager, telemetry, copilotRemoteAgentManager, notificationsManager, prsTreeModel, tree, folderRepositoryManagerResolver);
 
 	const layout = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string>(FILE_LIST_LAYOUT);
 	await vscode.commands.executeCommand('setContext', 'fileListLayout:flat', layout === 'flat');
 
-	const issuesFeatures = new IssueFeatureRegistrar(git, reposManager, reviewsManager, context, telemetry, copilotRemoteAgentManager);
+	const issueStateManager = new StateManager(git, reposManager, context);
+	const issuesFeatures = new IssueFeatureRegistrar(git, reposManager, reviewsManager, context, telemetry, issueStateManager);
 	context.subscriptions.push(issuesFeatures);
 	await issuesFeatures.initialize();
+
+	context.subscriptions.push(credentialStore.onDidChangeSessions(async e => {
+		if (e.provider.id !== AuthProvider.github && e.provider.id !== AuthProvider.githubEnterprise) {
+			return;
+		}
+		const clearAuthState = e.accountChanged || e.serverChanged;
+		if (clearAuthState) {
+			IssueOverviewPanel.clearAll();
+			PullRequestOverviewPanel.clearAll();
+			activePrViewCoordinator.clearForAuthChange();
+			createPrHelper.clearForAuthChange();
+			const reviewsCleanup = reviewsManager.clearForAuthChange();
+			issueStateManager.clearForAuthChange();
+			notificationsManager.clear();
+			reposManager.clearForAuthChange();
+			await reviewsCleanup;
+		}
+		await reposManager.refreshRepositories();
+		await Promise.all(reviewsManager.reviewManagers.map(reviewManager => reviewManager.updateState(true)));
+		reviewsManager.refreshPullRequestsTree(!clearAuthState);
+		await issueStateManager.refreshAfterAuthChange();
+		notificationsManager.refresh();
+	}));
+
+	const pullRequestContextProvider = new PullRequestContextProvider(prsTreeModel, reposManager, folderRepositoryManagerResolver, credentialStore, context);
+	context.subscriptions.push(pullRequestContextProvider);
+	context.subscriptions.push(vscode.chat.registerChatAttachContextProvider('githubpr', pullRequestContextProvider));
+	context.subscriptions.push(vscode.chat.registerChatTabContextProvider({ uri: { scheme: 'webview-panel', pattern: '**/webview-PullRequestOverview**' } }, 'githubpr', pullRequestContextProvider));
+	const issueContextProvider = new IssueContextProvider(issueStateManager, reposManager, folderRepositoryManagerResolver, credentialStore, context);
+	context.subscriptions.push(vscode.chat.registerChatAttachContextProvider('githubissue', issueContextProvider));
+	context.subscriptions.push(vscode.chat.registerChatTabContextProvider({ uri: { scheme: 'webview-panel', pattern: '**/webview-IssueOverview**' } }, 'githubissue', issueContextProvider));
 
 	const notificationsFeatures = new NotificationsFeatureRegister(credentialStore, reposManager, telemetry, notificationsManager);
 	context.subscriptions.push(notificationsFeatures);
 
 	context.subscriptions.push(new GitLensIntegration());
 
-	context.subscriptions.push(new OverviewRestorer(reposManager, telemetry, context.extensionUri, credentialStore));
+	context.subscriptions.push(new OverviewRestorer(telemetry, context, credentialStore, folderRepositoryManagerResolver));
 
 	await vscode.commands.executeCommand('setContext', 'github:initialized', true);
 
@@ -270,8 +297,8 @@ async function init(
 	// Resume any pending checkout request stored before workspace reopened.
 	await resumePendingCheckout(reviewsManager, context, reposManager);
 
-	initChat(context, credentialStore, reposManager, copilotRemoteAgentManager, telemetry, prsTreeModel);
-	context.subscriptions.push(vscode.window.registerUriHandler(new UriHandler(reposManager, reviewsManager, telemetry, context, git)));
+	initChat(context, credentialStore, reposManager, folderRepositoryManagerResolver);
+	context.subscriptions.push(vscode.window.registerUriHandler(new UriHandler(reposManager, reviewsManager, telemetry, context, git, folderRepositoryManagerResolver)));
 
 	// Make sure any compare changes tabs, which come from the create flow, are closed.
 	CompareChanges.closeTabs();
@@ -281,18 +308,13 @@ async function init(
 	telemetry.sendTelemetryEvent('startup');
 }
 
-function initChat(context: vscode.ExtensionContext, credentialStore: CredentialStore, reposManager: RepositoriesManager, copilotRemoteManager: CopilotRemoteAgentManager, telemetry: ExperimentationTelemetry, prsTreeModel: PrsTreeModel) {
-	const createParticipant = () => {
-		const chatParticipantState = new ChatParticipantState();
-		context.subscriptions.push(new ChatParticipant(context, chatParticipantState));
-		registerTools(context, credentialStore, reposManager, chatParticipantState, copilotRemoteManager, telemetry, prsTreeModel);
-	};
-
+function initChat(context: vscode.ExtensionContext, credentialStore: CredentialStore, reposManager: RepositoriesManager, folderRepositoryManagerResolver: FolderRepositoryManagerResolver) {
 	const chatEnabled = () => vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(EXPERIMENTAL_CHAT, false);
+	const register = () => registerTools(context, credentialStore, reposManager, folderRepositoryManagerResolver, telemetry);
 	if (chatEnabled()) {
-		createParticipant();
+		register();
 	} else {
-		initBasedOnSettingChange(PR_SETTINGS_NAMESPACE, EXPERIMENTAL_CHAT, chatEnabled, createParticipant, context.subscriptions);
+		initBasedOnSettingChange(PR_SETTINGS_NAMESPACE, EXPERIMENTAL_CHAT, chatEnabled, register, context.subscriptions);
 	}
 }
 
@@ -322,7 +344,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<GitApi
 	telemetry = new ExperimentationTelemetry(new TelemetryReporter(ingestionKey));
 	context.subscriptions.push(telemetry);
 
-	return await deferredActivate(context, showPRController);
+	const deferred = await deferredActivate(context, showPRController);
+	await commands.setContext(contexts.ACTIVATED, true);
+	return deferred;
 }
 
 async function setGitSettingContexts(context: vscode.ExtensionContext) {
@@ -440,40 +464,10 @@ async function deferredActivate(context: vscode.ExtensionContext, showPRControll
 
 	Logger.debug('Creating tree view.', 'Activation');
 
-	const copilotRemoteAgentManager = new CopilotRemoteAgentManager(credentialStore, reposManager, telemetry, context, apiImpl, prsTreeModel);
+	const copilotRemoteAgentManager = new CopilotRemoteAgentManager(credentialStore, reposManager, telemetry, context, prsTreeModel);
 	context.subscriptions.push(copilotRemoteAgentManager);
-	if (vscode.chat?.registerChatSessionItemProvider) {
-		const chatParticipant = vscode.chat.createChatParticipant(COPILOT_SWE_AGENT, async (request, context, stream, token) =>
-			await copilotRemoteAgentManager.chatParticipantImpl(request, context, stream, token)
-		);
-		context.subscriptions.push(chatParticipant);
 
-		const provider = new class implements vscode.ChatSessionContentProvider, vscode.ChatSessionItemProvider {
-			label = vscode.l10n.t('GitHub Copilot Coding Agent');
-			async provideChatSessionItems(token: vscode.CancellationToken) {
-				return await copilotRemoteAgentManager.provideChatSessions(token);
-			}
-			async provideChatSessionContent(resource: vscode.Uri, token: vscode.CancellationToken) {
-				return await copilotRemoteAgentManager.provideChatSessionContent(resource, token);
-			}
-			onDidChangeChatSessionItems = copilotRemoteAgentManager.onDidChangeChatSessions;
-			onDidCommitChatSessionItem = copilotRemoteAgentManager.onDidCommitChatSession;
-		}();
-
-		context.subscriptions.push(vscode.chat?.registerChatSessionItemProvider(
-			COPILOT_SWE_AGENT,
-			provider
-		));
-
-		context.subscriptions.push(vscode.chat?.registerChatSessionContentProvider(
-			COPILOT_SWE_AGENT,
-			provider,
-			chatParticipant,
-			{ supportsInterruptions: true }
-		));
-	}
-
-	const prTree = new PullRequestsTreeDataProvider(prsTreeModel, telemetry, context, reposManager, copilotRemoteAgentManager);
+	const prTree = new PullRequestsTreeDataProvider(prsTreeModel, telemetry, context, reposManager);
 	context.subscriptions.push(prTree);
 	context.subscriptions.push(credentialStore.onDidGetSession(() => prTree.refreshAll(true)));
 	Logger.appendLine('Looking for git repository', ACTIVATION);
@@ -498,8 +492,9 @@ async function deferredActivate(context: vscode.ExtensionContext, showPRControll
 	const readOnlyMessage = new vscode.MarkdownString(vscode.l10n.t('Cannot edit this pull request file. [Check out](command:pr.checkoutFromReadonlyFile) this pull request to edit.'));
 	readOnlyMessage.isTrusted = { enabledCommands: ['pr.checkoutFromReadonlyFile'] };
 	context.subscriptions.push(vscode.workspace.registerFileSystemProvider(Schemes.Pr, inMemPRFileSystemProvider, { isReadonly: readOnlyMessage }));
-	const githubFilesystemProvider = new GitHubCommitFileSystemProvider(reposManager, apiImpl, credentialStore);
+	const githubFilesystemProvider = getGitHubCommitFileSystemProvider({ reposManager, gitAPI: apiImpl, credentialStore })!;
 	context.subscriptions.push(vscode.workspace.registerFileSystemProvider(Schemes.GitHubCommit, githubFilesystemProvider, { isReadonly: new vscode.MarkdownString(vscode.l10n.t('GitHub commits cannot be edited')) }));
+	context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(Schemes.CheckRunLog, new CheckRunLogContentProvider(reposManager)));
 
 	await init(context, apiImpl, credentialStore, repositories, prTree, liveshareApiPromise, showPRController, reposManager, createPrHelper, copilotRemoteAgentManager, themeWatcher, prsTreeModel);
 	return apiImpl;

@@ -5,53 +5,38 @@
 'use strict';
 
 import * as vscode from 'vscode';
-import { ITelemetry } from '../../common/telemetry';
-import { CopilotRemoteAgentManager } from '../../github/copilotRemoteAgent';
-import { CredentialStore } from '../../github/credentials';
-import { RepositoriesManager } from '../../github/repositoriesManager';
-import { ChatParticipantState } from '../participants';
 import { ActivePullRequestTool } from './activePullRequestTool';
-import { CopilotRemoteAgentTool } from './copilotRemoteAgentTool';
-import { DisplayIssuesTool } from './displayIssuesTool';
+import { CreatePullRequestTool } from './createPullRequestTool';
 import { FetchIssueTool } from './fetchIssueTool';
+import { FetchLabelsTool } from './fetchLabelsTool';
 import { FetchNotificationTool } from './fetchNotificationTool';
 import { OpenPullRequestTool } from './openPullRequestTool';
-import { ConvertToSearchSyntaxTool, SearchTool } from './searchTools';
-import { SuggestFixTool } from './suggestFixTool';
-import { IssueSummarizationTool } from './summarizeIssueTool';
-import { NotificationSummarizationTool } from './summarizeNotificationsTool';
-import { PrsTreeModel } from '../../view/prsTreeModel';
+import { OpenPullRequestWebviewTool } from './openPullRequestWebviewTool';
+import { PullRequestStatusChecksTool } from './pullRequestStatusChecksTool';
+import { ResolveReviewThreadTool } from './resolveReviewThreadTool';
+import { SearchTool } from './searchTools';
+import { ITelemetry } from '../../common/telemetry';
+import { CredentialStore } from '../../github/credentials';
+import { FolderRepositoryManagerResolver } from '../../github/folderRepositoryManagerResolver';
+import { RepositoriesManager } from '../../github/repositoriesManager';
 
-export function registerTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager, chatParticipantState: ChatParticipantState, copilotRemoteAgentManager: CopilotRemoteAgentManager, telemetry: ITelemetry, prsTreeModel: PrsTreeModel) {
-	registerFetchingTools(context, credentialStore, repositoriesManager, chatParticipantState);
-	registerSummarizationTools(context);
-	registerSuggestFixTool(context, credentialStore, repositoriesManager, chatParticipantState);
-	registerSearchTools(context, credentialStore, repositoriesManager, chatParticipantState);
-	registerCopilotAgentTools(context, copilotRemoteAgentManager, telemetry, prsTreeModel);
-	context.subscriptions.push(vscode.lm.registerTool(ActivePullRequestTool.toolId, new ActivePullRequestTool(repositoriesManager, copilotRemoteAgentManager)));
-	context.subscriptions.push(vscode.lm.registerTool(OpenPullRequestTool.toolId, new OpenPullRequestTool(repositoriesManager, copilotRemoteAgentManager)));
+export function registerTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager, folderRepositoryManagerResolver: FolderRepositoryManagerResolver, telemetry: ITelemetry) {
+	registerFetchingTools(context, credentialStore, repositoriesManager);
+	registerSearchTools(context, credentialStore, repositoriesManager);
+	context.subscriptions.push(vscode.lm.registerTool(ActivePullRequestTool.toolId, new ActivePullRequestTool(repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(OpenPullRequestTool.toolId, new OpenPullRequestTool(repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(OpenPullRequestWebviewTool.toolId, new OpenPullRequestWebviewTool(credentialStore, repositoriesManager, folderRepositoryManagerResolver, telemetry, context.extensionUri)));
+	context.subscriptions.push(vscode.lm.registerTool(PullRequestStatusChecksTool.toolId, new PullRequestStatusChecksTool(credentialStore, repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(CreatePullRequestTool.toolId, new CreatePullRequestTool(credentialStore, repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(ResolveReviewThreadTool.toolId, new ResolveReviewThreadTool(repositoriesManager)));
 }
 
-function registerFetchingTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager, chatParticipantState: ChatParticipantState) {
-	context.subscriptions.push(vscode.lm.registerTool(FetchIssueTool.toolId, new FetchIssueTool(credentialStore, repositoriesManager, chatParticipantState)));
-	context.subscriptions.push(vscode.lm.registerTool(FetchNotificationTool.toolId, new FetchNotificationTool(credentialStore, repositoriesManager, chatParticipantState)));
+function registerFetchingTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager) {
+	context.subscriptions.push(vscode.lm.registerTool(FetchIssueTool.toolId, new FetchIssueTool(credentialStore, repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(FetchLabelsTool.toolId, new FetchLabelsTool(credentialStore, repositoriesManager)));
+	context.subscriptions.push(vscode.lm.registerTool(FetchNotificationTool.toolId, new FetchNotificationTool(credentialStore, repositoriesManager)));
 }
 
-function registerSummarizationTools(context: vscode.ExtensionContext) {
-	context.subscriptions.push(vscode.lm.registerTool(IssueSummarizationTool.toolId, new IssueSummarizationTool()));
-	context.subscriptions.push(vscode.lm.registerTool(NotificationSummarizationTool.toolId, new NotificationSummarizationTool()));
-}
-
-function registerSuggestFixTool(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager, chatParticipantState: ChatParticipantState) {
-	context.subscriptions.push(vscode.lm.registerTool(SuggestFixTool.toolId, new SuggestFixTool(credentialStore, repositoriesManager, chatParticipantState)));
-}
-
-function registerCopilotAgentTools(context: vscode.ExtensionContext, copilotRemoteAgentManager: CopilotRemoteAgentManager, telemetry: ITelemetry, prsTreeModel: PrsTreeModel) {
-	context.subscriptions.push(vscode.lm.registerTool(CopilotRemoteAgentTool.toolId, new CopilotRemoteAgentTool(copilotRemoteAgentManager, telemetry, prsTreeModel)));
-}
-
-function registerSearchTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager, chatParticipantState: ChatParticipantState) {
-	context.subscriptions.push(vscode.lm.registerTool(ConvertToSearchSyntaxTool.toolId, new ConvertToSearchSyntaxTool(credentialStore, repositoriesManager, chatParticipantState)));
-	context.subscriptions.push(vscode.lm.registerTool(SearchTool.toolId, new SearchTool(credentialStore, repositoriesManager, chatParticipantState)));
-	context.subscriptions.push(vscode.lm.registerTool(DisplayIssuesTool.toolId, new DisplayIssuesTool(context, chatParticipantState)));
+function registerSearchTools(context: vscode.ExtensionContext, credentialStore: CredentialStore, repositoriesManager: RepositoriesManager) {
+	context.subscriptions.push(vscode.lm.registerTool(SearchTool.toolId, new SearchTool(credentialStore, repositoriesManager)));
 }

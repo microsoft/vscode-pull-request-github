@@ -66,7 +66,11 @@ export class GitContentFileSystemProvider extends RepositoryFileSystemProvider {
 
 		const repository = await this.getRepositoryForFile(vscode.Uri.file(rootPath));
 		if (!repository) {
-			vscode.window.showErrorMessage(`We couldn't find an open repository for ${commit} locally.`);
+			if (vscode.workspace.getWorkspaceFolder(vscode.Uri.file(rootPath))) {
+				vscode.window.showErrorMessage(`We couldn't find an open repository for ${commit} locally.`);
+			} else {
+				Logger.debug(`Skipping content for commit ${commit} because ${rootPath} is no longer in the workspace.`, GitContentFileSystemProvider.ID);
+			}
 			return new TextEncoder().encode('');
 		}
 
@@ -96,8 +100,10 @@ export class GitContentFileSystemProvider extends RepositoryFileSystemProvider {
 					// Only show the error if we know it's not an outdated commit
 					if (!this.getOutdatedChangeModelForFile(uri)) {
 						vscode.window.showErrorMessage(
-							`We couldn't find commit ${commit} locally. You may want to sync the branch with remote. Sometimes commits can disappear after a force-push`,
+							vscode.l10n.t('We couldn\'t find commit {0} locally. You may want to sync the branch with remote. Sometimes commits can disappear after a force-push.', commit),
 						);
+					} else {
+						vscode.window.showInformationMessage(vscode.l10n.t('We couldn\'t find commit {0}. Sometimes commits can disappear after a force-push.', commit));
 					}
 				}
 			}

@@ -51,6 +51,9 @@ import { WebviewViewCoordinator } from './webviewViewCoordinator';
 
 export class ReviewManager extends Disposable {
 	public static ID = 'Review';
+	private static readonly MIN_POLL_INTERVAL_MS = 1000 * 60 * 5;
+	private static readonly MAX_POLL_INTERVAL_MS = 1000 * 60 * 30;
+	private static readonly POLL_BACKOFF_MULTIPLIER = 2;
 	private readonly _localToDispose: vscode.Disposable[] = [];
 
 	private readonly _reviewModel: ReviewModel = new ReviewModel();
@@ -69,7 +72,25 @@ export class ReviewManager extends Disposable {
 	};
 
 	private _switchingToReviewMode: boolean;
+	private _stateValidated: boolean = false;
 	private _changesSinceLastReviewProgress: ProgressHelper = new ProgressHelper();
+	/**
+	 * Cached max PR numbers per repo, keyed by `owner/repo`.
+	 * Used to skip expensive `checkGitHubForPrBranch` calls when no new PRs
+	 * have been created since the last check for the current branch.
+	 */
+	private _cachedMaxPRNumbers: Map<string, number> | undefined;
+	private _cachedBranchName: string | undefined;
+	/**
+	 * Tracks branches for which we've already performed the one-shot GitHub
+	 * re-check after detecting existing local PR metadata. This allows stale
+	 * `branch.<name>.github-pr-owner-number` entries (e.g. pointing at a
+	 * closed PR) to self-heal once, without bypassing the
+	 * branch-change/new-PR cache on every subsequent `validateState` call.
+	 */
+	private readonly _staleMetadataCheckedBranches = new Set<string>();
+	private _pollHandle: NodeJS.Timeout | undefined;
+	private _pollIntervalMs = ReviewManager.MIN_POLL_INTERVAL_MS;
 	/**
 	 * Flag set when the "Checkout" action is used and cleared on the next git
 	 * state update, once review mode has been entered. Used to disambiguate
@@ -81,6 +102,12 @@ export class ReviewManager extends Disposable {
 	 * Used to enter review mode for this PR regardless of its state (open/closed/merged).
 	 */
 	private _switchedToPullRequest?: PullRequestModel;
+	private _switchedToPullRequestBranch?: string;
+	/**
+	 * Track whether this repository is currently selected in the UI.
+	 * Used to show/hide the status bar item based on repository selection.
+	 */
+	private _isRepositorySelected!: boolean;
 
 	public get switchingToReviewMode(): boolean {
 		return this._switchingToReviewMode;
@@ -110,6 +137,7 @@ export class ReviewManager extends Disposable {
 	) {
 		super();
 		this._switchingToReviewMode = false;
+		this._isRepositorySelected = _repository.ui.selected;
 
 		this._previousRepositoryState = {
 			HEAD: _repository.state.HEAD,
@@ -122,6 +150,24 @@ export class ReviewManager extends Disposable {
 		if (_gitApi.state === 'initialized') {
 			this.updateState(true);
 		}
+		this.pollForStateChange();
+		this._register(vscode.window.onDidChangeWindowState(state => {
+			if (state.focused && !this._pollHandle) {
+				// Polling was skipped because the window was not focused. Schedule a
+				// poll with a randomized delay (jitter) so that in multi-repo setups
+				// all ReviewManagers don't poll at the same time. Reuse _pollHandle so
+				// subsequent focus events don't trigger overlapping polls; doPoll
+				// applies the normal backoff rules.
+				const jitter = 15_000 + Math.floor(Math.random() * 45_000); // 15-60s
+				this._pollHandle = setTimeout(() => this.doPoll(), jitter);
+			}
+		}));
+		this._register(toDisposable(() => {
+			if (this._pollHandle) {
+				clearTimeout(this._pollHandle);
+				this._pollHandle = undefined;
+			}
+		}));
 	}
 
 	private registerListeners(): void {
@@ -191,7 +237,68 @@ export class ReviewManager extends Disposable {
 			this.registerQuickDiff();
 		}));
 
+		this._register(this._repository.ui.onDidChange(() => {
+			this._isRepositorySelected = this._repository.ui.selected;
+			this.updateStatusBarVisibility();
+		}));
+
 		this._register(GitHubCreatePullRequestLinkProvider.registerProvider(this, this._folderRepoManager));
+	}
+
+	private pollForStateChange() {
+		if (this._pollHandle) {
+			clearTimeout(this._pollHandle);
+		}
+		this._pollHandle = setTimeout(() => this.doPoll(), this._pollIntervalMs);
+	}
+
+	private async doPoll() {
+		if (this.isDisposed) {
+			return;
+		}
+		this._pollHandle = undefined;
+		if (!vscode.window.state.focused) {
+			// Skip polling while the window is not focused. Polling will resume
+			// immediately when the window regains focus (see onDidChangeWindowState).
+			Logger.appendLine('Skipping poll: window is not focused', this.id);
+			return;
+		}
+		Logger.appendLine('Polling for state change...', this.id);
+		let hasDetectedChange = false;
+		try {
+			if (!this._validateStatusInProgress) {
+				const shouldRefreshForActivePr = !!this._folderRepoManager.activePullRequest && await this.hasNewPullRequests();
+				if (shouldRefreshForActivePr) {
+					Logger.appendLine('Polling detected potential new PR activity while a PR is active. Refreshing state.', this.id);
+				}
+
+				if (!this._folderRepoManager.activePullRequest || shouldRefreshForActivePr) {
+					const previousPrNumber = this._prNumber;
+					const previousLastCommitSha = this._lastCommitSha;
+					await this.updateState(true, false);
+					hasDetectedChange =
+						previousPrNumber !== this._prNumber ||
+						previousLastCommitSha !== this._lastCommitSha;
+				}
+			}
+
+			if (hasDetectedChange) {
+				this._pollIntervalMs = ReviewManager.MIN_POLL_INTERVAL_MS;
+				Logger.appendLine(`Polling detected change. Next poll in ${Math.round(this._pollIntervalMs / 1000)}s.`, this.id);
+			} else {
+				this._pollIntervalMs = Math.min(
+					ReviewManager.MAX_POLL_INTERVAL_MS,
+					this._pollIntervalMs * ReviewManager.POLL_BACKOFF_MULTIPLIER,
+				);
+				Logger.appendLine(`Polling found no change. Backing off to ${Math.round(this._pollIntervalMs / 1000)}s.`, this.id);
+			}
+		} catch (e) {
+			Logger.warn(`Polling for state change failed: ${formatError(e)}`, this.id);
+		} finally {
+			if (!this.isDisposed) {
+				this.pollForStateChange();
+			}
+		}
 	}
 
 	private async updateBaseBranchMetadata(oldHead: Branch, newHead: Branch) {
@@ -236,6 +343,30 @@ export class ReviewManager extends Disposable {
 		}
 
 		return this._statusBarItem;
+	}
+
+	/**
+	 * Updates the status bar visibility based on whether this repository is selected.
+	 * If there's an active PR (or switching to review mode) and the repository is selected, show the status bar.
+	 * Otherwise, hide it.
+	 */
+	private updateStatusBarVisibility() {
+		if (this._statusBarItem) {
+			if (this._isRepositorySelected && (this._folderRepoManager.activePullRequest || this._switchingToReviewMode)) {
+				this._statusBarItem.show();
+			} else {
+				this._statusBarItem.hide();
+			}
+		}
+	}
+
+	/**
+	 * Shows the status bar item only if this repository is currently selected.
+	 */
+	private showStatusBarIfSelected() {
+		if (this._isRepositorySelected) {
+			this.statusBarItem.show();
+		}
 	}
 
 	get repository(): Repository {
@@ -290,13 +421,19 @@ export class ReviewManager extends Disposable {
 
 		const validatePromise = new Promise<void>(resolve => {
 			this.validateStateAndResetPromise(silent, updateLayout).then(() => {
-				vscode.commands.executeCommand('setContext', 'github:stateValidated', true).then(() => {
+				const done = () => {
 					if (timeout) {
 						clearTimeout(timeout);
 						timeout = undefined;
 					}
 					resolve();
-				});
+				};
+				if (!this._stateValidated) {
+					this._stateValidated = true;
+					commands.setContext('github:stateValidated', true).then(done);
+				} else {
+					done();
+				}
 			});
 		});
 
@@ -362,6 +499,78 @@ export class ReviewManager extends Disposable {
 		}
 	}
 
+	/**
+	 * Returns the GitHub repos relevant to the current branch: the head repo
+	 * (matching the branch's remote) and its parent repos (for forks, the upstream).
+	 */
+	private async getRelevantGitHubRepos(): Promise<GitHubRepository[]> {
+		const remoteName = this._repository.state.HEAD?.remote ?? this._repository.state.HEAD?.upstream?.remote;
+		if (!remoteName) {
+			return [];
+		}
+		const headRepo = this._folderRepoManager.gitHubRepositories.find(
+			repo => repo.remote.remoteName === remoteName,
+		);
+		if (!headRepo) {
+			return [];
+		}
+		try {
+			const metadata = await headRepo.getMetadata();
+			if (!metadata?.owner) {
+				return [headRepo];
+			}
+			const parentRepos = this._folderRepoManager.gitHubRepositories.filter(repo => {
+				if (metadata.fork) {
+					return repo.remote.owner === metadata.parent?.owner?.login && repo.remote.repositoryName === metadata.parent?.name;
+				} else {
+					return repo.remote.owner === metadata.owner?.login && repo.remote.repositoryName === metadata.name;
+				}
+			});
+			// Include both head and parent repos, deduplicated
+			const result = new Set<GitHubRepository>(parentRepos);
+			result.add(headRepo);
+			return [...result];
+		} catch (e) {
+			Logger.warn(`Failed to get metadata for relevant repos: ${formatError(e)}`, this.id);
+			return [headRepo];
+		}
+	}
+
+	private async getMaxPullRequestNumbers(): Promise<Map<string, number>> {
+		const result = new Map<string, number>();
+		const repos = await this.getRelevantGitHubRepos();
+		await Promise.all(repos.map(async repo => {
+			const max = await repo.getMaxPullRequest();
+			if (max !== undefined) {
+				result.set(`${repo.remote.owner}/${repo.remote.repositoryName}`, max);
+			}
+		}));
+		return result;
+	}
+
+	private async hasNewPullRequests(): Promise<boolean> {
+		if (!this._cachedMaxPRNumbers) {
+			this._cachedMaxPRNumbers = await this.getMaxPullRequestNumbers();
+			return true;
+		}
+		const current = await this.getMaxPullRequestNumbers();
+		// If we couldn't determine max PR for any repo, assume there may be new PRs,
+		// but keep the last known good cache so transient failures do not discard it.
+		if (current.size === 0) {
+			return true;
+		}
+		let result = false;
+		for (const [key, value] of current) {
+			const cached = this._cachedMaxPRNumbers.get(key);
+			if (cached === undefined || value > cached) {
+				result = true;
+				break;
+			}
+		}
+		this._cachedMaxPRNumbers = current;
+		return result;
+	}
+
 	private async checkGitHubForPrBranch(branch: Branch): Promise<(PullRequestMetadata & { model: PullRequestModel }) | undefined> {
 		try {
 			let branchToCheck: Branch;
@@ -395,7 +604,7 @@ export class ReviewManager extends Disposable {
 			Logger.appendLine('Resolving pull request', this.id);
 			let pr = await this._folderRepoManager.resolvePullRequest(owner, repositoryName, metadata.prNumber, useCache);
 
-			if (!pr || !pr.isResolved() || !(await pr.githubRepository.hasBranch(pr.base.name))) {
+			if (!pr || !pr.isResolved() || !(await pr.githubRepository.hasBranch(pr.base.ref))) {
 				await this.clear(true);
 				this._prNumber = undefined;
 				Logger.appendLine('This PR is no longer valid', this.id);
@@ -435,14 +644,75 @@ export class ReviewManager extends Disposable {
 			return;
 		}
 
-		let matchingPullRequestMetadata = await this._folderRepoManager.getMatchingPullRequestMetadataForBranch();
-
-		if (!matchingPullRequestMetadata) {
-			Logger.appendLine(`No matching pull request metadata found locally for current branch ${branch.name}`, this.id);
-			matchingPullRequestMetadata = await this.checkGitHubForPrBranch(branch);
+		// An explicit PR checkout is still in progress, so its destination branch is not known yet.
+		if (this._switchedToPullRequest && !this._switchedToPullRequestBranch && this.switchingToReviewMode) {
+			this._lastCommitSha = oldLastCommitSha;
+			return;
+		}
+		let switchedToPullRequest: PullRequestModel | undefined;
+		if (this._switchedToPullRequest && this._switchedToPullRequestBranch && this._switchedToPullRequestBranch === branch.name) {
+			switchedToPullRequest = this._switchedToPullRequest;
+		} else {
+			this._switchedToPullRequest = undefined;
+			this._switchedToPullRequestBranch = undefined;
 		}
 
+		let matchingPullRequestMetadata: PullRequestMetadata | undefined;
+		if (switchedToPullRequest) {
+			matchingPullRequestMetadata = {
+				owner: switchedToPullRequest.remote.owner,
+				repositoryName: switchedToPullRequest.remote.repositoryName,
+				prNumber: switchedToPullRequest.number,
+			};
+		} else if (branch.name) {
+			const metadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this.repository, [branch.name]);
+			matchingPullRequestMetadata = metadata.get(branch.name);
+		}
 		if (!matchingPullRequestMetadata) {
+			Logger.appendLine(`No matching pull request metadata found locally for current branch ${branch.name}`, this.id);
+		}
+
+		const activePullRequest = this._folderRepoManager.activePullRequest;
+		const branchChanged = this._cachedBranchName !== branch.name;
+		// Verify local metadata once per branch so stale associations can self-heal.
+		const shouldVerifyLocalMetadata = !switchedToPullRequest
+			&& !!matchingPullRequestMetadata
+			&& !!branch.name
+			&& !this._staleMetadataCheckedBranches.has(branch.name);
+		// If an active PR loses its local metadata, retry GitHub before clearing the view.
+		const shouldRecoverMissingMetadata = !matchingPullRequestMetadata
+			&& !!activePullRequest
+			&& !branchChanged;
+
+		let shouldCheckGitHub = false;
+		if (!switchedToPullRequest) {
+			shouldCheckGitHub = branchChanged || shouldRecoverMissingMetadata || shouldVerifyLocalMetadata;
+			if (!shouldCheckGitHub) {
+				shouldCheckGitHub = await this.hasNewPullRequests();
+			}
+		}
+
+		if (shouldCheckGitHub) {
+			const metadataFromGithub = await this.checkGitHubForPrBranch(branch);
+			if (metadataFromGithub) {
+				matchingPullRequestMetadata = metadataFromGithub;
+			}
+			if (shouldVerifyLocalMetadata && branch.name) {
+				this._staleMetadataCheckedBranches.add(branch.name);
+			}
+		} else if (switchedToPullRequest) {
+			Logger.appendLine(`Skipping GitHub check for branch ${branch.name}: using explicitly selected pull request #${switchedToPullRequest.number}`, this.id);
+		} else {
+			Logger.appendLine(`Skipping GitHub check for branch ${branch.name}: no new PRs since last check`, this.id);
+		}
+		this._cachedBranchName = branch.name;
+
+		if (!matchingPullRequestMetadata) {
+			if (shouldRecoverMissingMetadata && activePullRequest) {
+				Logger.appendLine(`Keeping active pull request #${activePullRequest.number} after its branch metadata could not be refreshed`, this.id);
+				this._lastCommitSha = oldLastCommitSha;
+				return;
+			}
 			Logger.appendLine(
 				`No matching pull request metadata found on GitHub for current branch ${branch.name}`, this.id
 			);
@@ -466,7 +736,7 @@ export class ReviewManager extends Disposable {
 		Logger.appendLine(`Resolved PR #${matchingPullRequestMetadata.prNumber}, state is ${pr.state}`, this.id);
 
 		// Check if the PR is open, if not, check if there's another PR from the same branch on GitHub
-		if (pr.state !== GithubItemStateEnum.Open) {
+		if (!switchedToPullRequest && pr.state !== GithubItemStateEnum.Open) {
 			const metadataFromGithub = await this.checkGitHubForPrBranch(branch);
 			if (metadataFromGithub && metadataFromGithub?.prNumber !== pr.number) {
 				const prFromGitHub = await this.resolvePullRequest(metadataFromGithub, false);
@@ -478,6 +748,9 @@ export class ReviewManager extends Disposable {
 
 		const hasPushedChanges = branch.commit !== oldLastCommitSha && branch.ahead === 0 && branch.behind === 0;
 		if (!this.justSwitchedToReviewMode && (previousPrNumber === pr.number) && !hasPushedChanges && (this._isShowingLastReviewChanges === pr.showChangesSinceReview)) {
+			// No meaningful state change; keep the previous commit SHA so polling
+			// doesn't treat this as a change on the next cycle.
+			this._lastCommitSha = oldLastCommitSha;
 			return;
 		}
 		this._isShowingLastReviewChanges = pr.showChangesSinceReview;
@@ -489,17 +762,22 @@ export class ReviewManager extends Disposable {
 
 		// If this is the PR the user explicitly switched to, always use review mode regardless of state
 		const isSwitchedToPullRequest = this._switchedToPullRequest?.number === pr.number;
+		const wouldLeaveReviewMode = !isSwitchedToPullRequest && (
+			(pr.isClosed && !useReviewConfiguration.closed) ||
+			(pr.isMerged && !useReviewConfiguration.merged)
+		);
 
-		if (pr.isClosed && !useReviewConfiguration.closed && !isSwitchedToPullRequest) {
-			Logger.appendLine('This PR is closed', this.id);
-			await this.clear(true);
-			return;
-		}
-
-		if (pr.isMerged && !useReviewConfiguration.merged && !isSwitchedToPullRequest) {
-			Logger.appendLine('This PR is merged', this.id);
-			await this.clear(true);
-			return;
+		if (wouldLeaveReviewMode) {
+			if (this._reviewCommentController?.hasUnsavedCommentDrafts()) {
+				// Leaving review mode would dispose the comment controller and drop the drafts. Stay until
+				// they are submitted or discarded; the next full validation re-checks. Don't await the warning.
+				this.warnAboutUnsavedCommentDrafts(pr);
+				Logger.appendLine('Keeping review mode because of unsaved comment drafts', this.id);
+			} else {
+				Logger.appendLine(pr.isMerged ? 'This PR is merged' : 'This PR is closed', this.id);
+				await this.clear(true);
+				return;
+			}
 		}
 
 		const neverIgnoreDefaultBranch = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(NEVER_IGNORE_DEFAULT_BRANCH, false);
@@ -540,16 +818,12 @@ export class ReviewManager extends Disposable {
 
 		this._activePrViewCoordinator.setPullRequest(pr, this._folderRepoManager, this, previousActive);
 		this._localToDispose.push(
-			pr.onDidChangeChangesSinceReview(async _ => {
-				this._changesSinceLastReviewProgress.startProgress();
+			pr.onDidChangeChangesSinceReview(() => this._changesSinceLastReviewProgress.run(async () => {
 				this.changesInPrDataProvider.refresh();
 				await this.updateComments();
 				await this.reopenNewReviewDiffs();
-				if (pr) {
-					PullRequestModel.openChanges(this._folderRepoManager, pr);
-				}
-				this._changesSinceLastReviewProgress.endProgress();
-			})
+				PullRequestModel.openChanges(this._folderRepoManager, pr);
+			}))
 		);
 		Logger.appendLine(`Register in memory content provider`, this.id);
 		if (previousPrNumber !== pr.number) {
@@ -563,7 +837,7 @@ export class ReviewManager extends Disposable {
 			arguments: [pr],
 		};
 		Logger.appendLine(`Display pull request status bar indicator.`, this.id);
-		this.statusBarItem.show();
+		this.showStatusBarIfSelected();
 
 		this.layout(pr, updateLayout, this.justSwitchedToReviewMode ? false : silent);
 		this.justSwitchedToReviewMode = false;
@@ -571,17 +845,18 @@ export class ReviewManager extends Disposable {
 
 	private layout(pr: PullRequestModel, updateLayout: boolean, silent: boolean) {
 		const isFocusMode = this._context.workspaceState.get<boolean>(FOCUS_REVIEW_MODE);
+		const shouldShow = isFocusMode ? this._showPullRequest.takeShouldShow() : false;
 
 		Logger.appendLine(`Using focus mode = ${isFocusMode}.`, this.id);
 		Logger.appendLine(`State validation silent = ${silent}.`, this.id);
-		Logger.appendLine(`PR show should show = ${this._showPullRequest.shouldShow}.`, this.id);
+		Logger.appendLine(`PR show should show = ${shouldShow}.`, this.id);
 
-		if ((!silent || this._showPullRequest.shouldShow) && isFocusMode) {
+		if ((!silent || shouldShow) && isFocusMode) {
 			this._doFocusShow(pr, updateLayout);
-		} else if (!this._showPullRequest.shouldShow && isFocusMode) {
+		} else if (isFocusMode) {
 			const showPRChangedDisposable = this._showPullRequest.onChangedShowValue(shouldShow => {
 				Logger.appendLine(`PR show value changed = ${shouldShow}.`, this.id);
-				if (shouldShow) {
+				if (shouldShow && this._showPullRequest.takeShouldShow()) {
 					this._doFocusShow(pr, updateLayout);
 				}
 				showPRChangedDisposable.dispose();
@@ -676,7 +951,27 @@ export class ReviewManager extends Disposable {
 		}
 	}
 
+	private async _closeOutdatedMultiDiffEditors(pullRequest: PullRequestModel): Promise<void> {
+		// Close any multidiff editors for this PR that may be outdated
+		const multiDiffLabel = vscode.l10n.t('Changes in Pull Request #{0}', pullRequest.number);
+
+		const closePromises: Promise<boolean>[] = [];
+		for (const tabGroup of vscode.window.tabGroups.all) {
+			for (const tab of tabGroup.tabs) {
+				// Check if this is a TabInputTextMultiDiff with matching label
+				if (tab.input instanceof vscode.TabInputTextMultiDiff && tab.label.startsWith(multiDiffLabel)) {
+					Logger.appendLine(`Closing outdated multidiff editor for PR #${pullRequest.number}`, this.id);
+					closePromises.push(Promise.resolve(vscode.window.tabGroups.close(tab)));
+				}
+			}
+		}
+		await Promise.all(closePromises);
+	}
+
 	public async _upgradePullRequestEditors(pullRequest: PullRequestModel) {
+		// Close any outdated multidiff editors first
+		await this._closeOutdatedMultiDiffEditors(pullRequest);
+
 		// Go through all open editors and find pr scheme editors that belong to the active pull request.
 		// Close the editors, and reopen them from the pull request.
 		const reopenFilenames: Set<[PRUriParams, PRUriParams]> = new Set();
@@ -873,11 +1168,12 @@ export class ReviewManager extends Disposable {
 
 	public async updateComments(): Promise<void> {
 		const branch = this._repository.state.HEAD;
-		if (!branch) {
+		if (!branch?.name) {
 			return;
 		}
 
-		const matchingPullRequestMetadata = await this._folderRepoManager.getMatchingPullRequestMetadataForBranch();
+		const metadata = await PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this.repository, [branch.name]);
+		const matchingPullRequestMetadata = metadata.get(branch.name);
 		if (!matchingPullRequestMetadata) {
 			return;
 		}
@@ -953,11 +1249,11 @@ export class ReviewManager extends Disposable {
 
 	private async initializePullRequestData(pr: PullRequestModel & IResolvedPullRequestModel): Promise<void> {
 		try {
-			const contentChanges = await pr.getFileChangesInfo();
+			const contentChanges = await pr.getFileChangesInfo(this._folderRepoManager.repository);
 			this._reviewModel.localFileChanges = await this.getLocalChangeNodes(pr, contentChanges);
 			await Promise.all([pr.initializeReviewThreadCacheAndReviewComments(), pr.initializePullRequestFileViewState()]);
 			this._folderRepoManager.setFileViewedContext();
-			const outdatedComments = pr.comments.filter(comment => !comment.position);
+			const outdatedComments = pr.comments.filter(comment => comment.isOutdated || !comment.position);
 
 			const commitsGroup = groupBy(outdatedComments, comment => comment.originalCommitId!);
 			const obsoleteFileChanges: (GitFileChangeNode | RemoteFileChangeNode)[] = [];
@@ -1024,7 +1320,7 @@ export class ReviewManager extends Disposable {
 			if (!pr) {
 				return;
 			}
-			const rawChanges = await pr.getFileChangesInfo();
+			const rawChanges = await pr.getFileChangesInfo(this._folderRepoManager.repository);
 			const mergeBase = pr.mergeBase;
 			if (!mergeBase) {
 				return;
@@ -1097,35 +1393,28 @@ export class ReviewManager extends Disposable {
 		Logger.appendLine(`Switch to Pull Request #${pr.number} - start`, this.id);
 		this.statusBarItem.text = vscode.l10n.t('{0} Switching to Review Mode', '$(sync~spin)');
 		this.statusBarItem.command = undefined;
-		this.statusBarItem.show();
+		this.showStatusBarIfSelected();
 		this.switchingToReviewMode = true;
 		this._switchedToPullRequest = pr;
+		this._switchedToPullRequestBranch = undefined;
 
-		// Check if auto-stash is enabled and there are uncommitted changes
 		const autoStashEnabled = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(AUTO_STASH_ON_CHECKOUT, false);
 		this._folderRepoManager.stashedOnCheckout = false;
-
 		if (autoStashEnabled) {
 			const workingTreeChanges = this._repository.state.workingTreeChanges;
 			const indexChanges = this._repository.state.indexChanges;
-			const hasChanges = workingTreeChanges.length > 0 || indexChanges.length > 0;
-
-			if (hasChanges) {
+			if (workingTreeChanges.length > 0 || indexChanges.length > 0) {
 				try {
 					Logger.appendLine('Auto-stashing changes before PR checkout', this.id);
-					// Add only working tree changes to staging area (indexChanges are already staged)
 					if (workingTreeChanges.length > 0) {
-						const workingTreeFiles = workingTreeChanges.map(change => change.uri.fsPath);
-						await this._repository.add(workingTreeFiles);
+						await this._repository.add(workingTreeChanges.map(change => change.uri.fsPath));
 					}
-					// Stash the changes
 					await vscode.commands.executeCommand('git.stash', this._repository);
 					this._folderRepoManager.stashedOnCheckout = true;
 					Logger.appendLine('Changes stashed successfully', this.id);
 				} catch (stashError) {
 					Logger.error(`Failed to auto-stash changes: ${formatError(stashError)}`, this.id);
-					// Don't block checkout if stashing fails, but warn the user
-					vscode.window.showWarningMessage(vscode.l10n.t('Failed to auto-stash changes: {0}', formatError(stashError)));
+					void vscode.window.showWarningMessage(vscode.l10n.t('Failed to auto-stash changes: {0}', formatError(stashError)));
 				}
 			}
 		}
@@ -1175,7 +1464,7 @@ export class ReviewManager extends Disposable {
 		try {
 			this.statusBarItem.text = '$(sync~spin) ' + vscode.l10n.t('Fetching additional data: {0}', `pr/${pr.number}`);
 			this.statusBarItem.command = undefined;
-			this.statusBarItem.show();
+			this.showStatusBarIfSelected();
 
 			await this._folderRepoManager.fulfillPullRequestMissingInfo(pr);
 			this._upgradePullRequestEditors(pr);
@@ -1192,11 +1481,12 @@ export class ReviewManager extends Disposable {
 	}
 
 	private setStatusForPr(pr: PullRequestModel) {
+		this._switchedToPullRequestBranch = this._repository.state.HEAD?.name;
 		this.switchingToReviewMode = false;
 		this.justSwitchedToReviewMode = true;
 		this.statusBarItem.text = vscode.l10n.t('Pull Request #{0}', pr.number);
 		this.statusBarItem.command = undefined;
-		this.statusBarItem.show();
+		this.showStatusBarIfSelected();
 	}
 
 	public async createPullRequest(compareBranch?: string): Promise<void> {
@@ -1219,14 +1509,14 @@ export class ReviewManager extends Disposable {
 				const defaultBranch = await this._folderRepoManager.getPullRequestRepositoryDefaultBranch(createdPR);
 				if (defaultBranch) {
 					if (postCreate === 'checkoutDefaultBranch') {
-						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch);
+						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined);
 					} if (postCreate === 'checkoutDefaultBranchAndShow') {
 						await commands.executeCommand('pr:github.focus');
-						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch);
+						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined);
 						await this._pullRequestsTree.expandPullRequest(createdPR);
 					} else if (postCreate === 'checkoutDefaultBranchAndCopy') {
 						await Promise.all([
-							this._folderRepoManager.checkoutDefaultBranch(defaultBranch),
+							this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined),
 							vscode.env.clipboard.writeText(createdPR.html_url)
 						]);
 					}
@@ -1269,6 +1559,31 @@ export class ReviewManager extends Disposable {
 		}
 	}
 
+	async clearForAuthChange(): Promise<void> {
+		this._lastCommitSha = undefined;
+		this._cachedMaxPRNumbers = undefined;
+		this._cachedBranchName = undefined;
+		this._staleMetadataCheckedBranches.clear();
+		await this.clear(true);
+	}
+
+	/**
+	 * Non-modal notice that review mode was kept so unsaved file comments are not dropped.
+	 * Does not await the user's choice, so validateState can finish.
+	 */
+	private warnAboutUnsavedCommentDrafts(pr: PullRequestModel): void {
+		const exitReviewMode = vscode.l10n.t('Exit Review Mode');
+		const message = pr.isMerged
+			? vscode.l10n.t('This pull request has been merged. Exit review mode and discard unsaved comments?')
+			: vscode.l10n.t('This pull request has been closed. Exit review mode and discard unsaved comments?');
+		void vscode.window.showWarningMessage(message, exitReviewMode).then(choice => {
+			if (choice !== exitReviewMode || this._prNumber !== pr.number) {
+				return;
+			}
+			void this.clear(true);
+		});
+	}
+
 	private async clear(quitReviewMode: boolean) {
 		if (quitReviewMode) {
 			const activePullRequest = this._folderRepoManager.activePullRequest;
@@ -1283,6 +1598,7 @@ export class ReviewManager extends Disposable {
 			this._prNumber = undefined;
 			this._folderRepoManager.activePullRequest = undefined;
 			this._switchedToPullRequest = undefined;
+			this._switchedToPullRequestBranch = undefined;
 
 			if (this._statusBarItem) {
 				this._statusBarItem.hide();
@@ -1395,8 +1711,10 @@ export class ShowPullRequest {
 	private _onChangedShowValue: vscode.EventEmitter<boolean> = new vscode.EventEmitter();
 	public readonly onChangedShowValue: vscode.Event<boolean> = this._onChangedShowValue.event;
 	constructor() { }
-	get shouldShow(): boolean {
-		return this._shouldShow;
+	takeShouldShow(): boolean {
+		const shouldShow = this._shouldShow;
+		this._shouldShow = false;
+		return shouldShow;
 	}
 	set shouldShow(shouldShow: boolean) {
 		const oldShowValue = this._shouldShow;

@@ -1,4 +1,4 @@
-[![Build Status](https://dev.azure.com/vscode/vscode-pull-request-github/_apis/build/status/vscode-pull-request-github%20%28pr%29?branchName=main)](https://dev.azure.com/vscode/vscode-pull-request-github/_build?definitionId=44&branchName=main)
+[![PR Checks](https://github.com/microsoft/vscode-pull-request-github/actions/workflows/pr.yml/badge.svg?branch=main)](https://github.com/microsoft/vscode-pull-request-github/actions/workflows/pr.yml?query=branch%3Amain)
 
 > Review and manage your GitHub pull requests and issues directly in VS Code
 
@@ -35,6 +35,31 @@ Check out https://www.youtube.com/watch?v=LdSwWxVzUpo for additional getting sta
 # Configuring the extension
 
 There are several settings that can be used to configure the extension.
+
+## GitHub Enterprise
+
+VS Code 1.141 or later is required. If you use Insiders, keep it updated to the latest build.
+
+GitHub Enterprise Server 3.15 or later is required. Upgrade to a version currently supported by GitHub.
+
+Configure GHE.com and GitHub Enterprise Server instances using the built-in GitHub Authentication setting:
+
+```json
+{
+	"github-enterprise.uris": [
+		"https://company.ghe.com",
+		"https://github.example.com"
+	]
+}
+```
+
+The list order does not select a default instance. An explicitly configured list takes precedence over the deprecated `github-enterprise.uri` setting, including an empty list (`[]`), which disables Enterprise instances. If the list is not configured, the legacy setting still applies. Workspace and folder instance settings only apply in trusted workspaces.
+
+GitHub Pull Requests uses **one selected Enterprise account at a time**, alongside a separate GitHub.com account. When another instance is needed or no account is selected, use **Select Account** in the Pull Requests or Login view. This opens account preferences for this extension and GitHub Enterprise directly, or starts sign-in if you have no Enterprise accounts yet. You can also run **GitHub Pull Requests: Select GitHub Enterprise Account...** or use **Accounts > Manage Extension Account Preferences...**. To add another instance, edit `github-enterprise.uris` in Settings; ordinary sign-in does not replace your existing list.
+
+Removing an instance from the list does not delete its saved sign-ins. GitHub.com accounts do not need either Enterprise setting.
+
+## Remotes and queries
 
 As mentioned above, `githubPullRequests.remotes` is used to specify what remotes the extension should try to fetch pull requests from.
 

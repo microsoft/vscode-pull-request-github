@@ -10,11 +10,13 @@ import { COPILOT_ACCOUNTS } from '../../common/comment';
 import { getCommentingRanges } from '../../common/commentingRanges';
 import { InMemFileChange, SlimFileChange } from '../../common/file';
 import Logger from '../../common/logger';
-import { FILE_LIST_LAYOUT, PR_SETTINGS_NAMESPACE, SHOW_PULL_REQUEST_NUMBER_IN_TREE } from '../../common/settingKeys';
+import { FILE_LIST_LAYOUT, LIST_HORIZONTAL_SCROLLING, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, PullRequestAvatarDisplay, SHOW_PULL_REQUEST_NUMBER_IN_TREE, WORKBENCH } from '../../common/settingKeys';
 import { createPRNodeUri, DataUri, fromPRUri, Schemes } from '../../common/uri';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { CopilotWorkingStatus } from '../../github/githubRepository';
+import { GithubItemStateEnum } from '../../github/interface';
 import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRequestModel';
+import { isStackablePullRequest } from '../../github/pullRequestStack';
 import { InMemFileChangeModel, RemoteFileChangeModel } from '../fileChangeModel';
 import { getInMemPRFileSystemProvider, provideDocumentContentForChangeModel } from '../inMemPRContentProvider';
 import { getIconForeground, getListErrorForeground, getListWarningForeground, getNotebookStatusSuccessIconForeground } from '../theme';
@@ -56,12 +58,6 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 	) {
 		super(parent);
 		this.registerSinceReviewChange();
-		this.registerConfigurationChange();
-		this._register(this._folderReposManager.onDidChangeActivePullRequest(e => {
-			if (e.new?.number === this.pullRequestModel.number || e.old?.number === this.pullRequestModel.number) {
-				this.refresh(this);
-			}
-		}));
 		this._register(this._folderReposManager.themeWatcher.onDidChangeTheme(() => {
 			this.refresh(this);
 		}));
@@ -104,6 +100,7 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 				dirNode.finalize();
 				if (dirNode.label === '') {
 					// nothing on the root changed, pull children to parent
+					dirNode._children.forEach(child => { child.parent = this; });
 					result.push(...dirNode._children);
 				} else {
 					result.push(dirNode);
@@ -121,7 +118,9 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 
 			// Kick off review thread initialization but don't await it.
 			// Events will be fired later that will cause the tree to update when this is ready.
-			this.pullRequestModel.initializeReviewThreadCache();
+			if (!this.pullRequestModel.reviewThreadsCacheReady) {
+				this.pullRequestModel.initializeReviewThreadCache();
+			}
 
 			return result;
 		} catch (e) {
@@ -133,14 +132,6 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 	protected registerSinceReviewChange() {
 		this._register(this.pullRequestModel.onDidChangeChangesSinceReview(_ => {
 			this.refresh(this);
-		}));
-	}
-
-	protected registerConfigurationChange() {
-		this._register(vscode.workspace.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${SHOW_PULL_REQUEST_NUMBER_IN_TREE}`)) {
-				this.refresh();
-			}
 		}));
 	}
 
@@ -234,7 +225,7 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 			this.pullRequestModel = this._folderReposManager.activePullRequest;
 			rawChanges.push(...this._folderReposManager.activePullRequest.fileChanges.values());
 		} else {
-			rawChanges.push(...await this.pullRequestModel.getFileChangesInfo());
+			rawChanges.push(...await this.pullRequestModel.getFileChangesInfo(this._folderReposManager.repository));
 		}
 
 		// Merge base is set as part of getFileChangesInfo
@@ -268,12 +259,42 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 		});
 	}
 
+	private async _getAuthorIcon(): Promise<vscode.Uri | vscode.ThemeIcon> {
+		// For enterprise, use placeholder icon instead of trying to fetch avatar
+		if (!DataUri.isGitHubDotComAvatar(this.pullRequestModel.author.avatarUrl)) {
+			return new vscode.ThemeIcon('github');
+		}
+		return (await DataUri.avatarCirclesAsImageDataUris(this._folderReposManager.context, [this.pullRequestModel.author], 16, 16))[0]
+			?? new vscode.ThemeIcon('github');
+	}
+
+	private async _getBaseIcon(): Promise<vscode.Uri | vscode.ThemeIcon> {
+		const { state, isDraft } = this.pullRequestModel;
+		const iconMode = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullRequestAvatarDisplay>(PULL_REQUEST_AVATAR_DISPLAY, 'author');
+		if (iconMode === 'state') {
+			return new vscode.ThemeIcon(
+				state === GithubItemStateEnum.Closed ? 'git-pull-request-closed'
+					: state === GithubItemStateEnum.Merged ? 'git-merge'
+						: isDraft ? 'git-pull-request-draft'
+							: 'git-pull-request',
+				new vscode.ThemeColor(
+					state === GithubItemStateEnum.Closed ? 'pullRequests.closed'
+						: state === GithubItemStateEnum.Merged ? 'pullRequests.merged'
+							: isDraft ? 'pullRequests.draft'
+								: 'pullRequests.open'
+				)
+			);
+		} else if (iconMode === 'generic') {
+			return new vscode.ThemeIcon('github');
+		}
+		return this._getAuthorIcon();
+	}
+
 	private async _getIcon(): Promise<vscode.Uri | vscode.ThemeIcon | { light: vscode.Uri; dark: vscode.Uri }> {
-		const copilotWorkingStatus = await this.pullRequestModel.copilotWorkingStatus(this.pullRequestModel);
+		const copilotWorkingStatus = await this.pullRequestModel.copilotWorkingStatus();
 		const theme = this._folderReposManager.themeWatcher.themeData;
 		if (copilotWorkingStatus === CopilotWorkingStatus.NotCopilotIssue) {
-			return (await DataUri.avatarCirclesAsImageDataUris(this._folderReposManager.context, [this.pullRequestModel.author], 16, 16))[0]
-				?? new vscode.ThemeIcon('github');
+			return this._getBaseIcon();
 		}
 		switch (copilotWorkingStatus) {
 			case CopilotWorkingStatus.InProgress:
@@ -292,8 +313,7 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 					dark: DataUri.copilotErrorAsImageDataURI(getIconForeground(theme, 'dark'), getListErrorForeground(theme, 'dark'))
 				};
 			default:
-				return (await DataUri.avatarCirclesAsImageDataUris(this._folderReposManager.context, [this.pullRequestModel.author], 16, 16))[0]
-					?? new vscode.ThemeIcon('github');
+				return this._getBaseIcon();
 		}
 	}
 
@@ -314,14 +334,16 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 			label += `#${number}: `;
 		}
 
-		let labelTitle = title.length > 50 ? `${title.substring(0, 50)}...` : title;
+		const horizontalScrolling = vscode.workspace.getConfiguration(WORKBENCH).get<boolean>(LIST_HORIZONTAL_SCROLLING, false);
+		let labelTitle = (horizontalScrolling && title.length > 50) ? `${title.substring(0, 50)}...` : title;
 		if (COPILOT_ACCOUNTS[author.login]) {
 			labelTitle = labelTitle.replace('[WIP]', '');
 		}
 		// Escape any $(...) syntax to avoid rendering PR titles as icons.
 		label += labelTitle.replace(/\$\([a-zA-Z0-9~-]+\)/g, '\\$&');
 
-		if (isDraft) {
+		const iconMode = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullRequestAvatarDisplay>(PULL_REQUEST_AVATAR_DISPLAY, 'author');
+		if (isDraft && iconMode !== 'state') {
 			label = `_${label}_`;
 		}
 
@@ -353,7 +375,8 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 				(this._isLocal ? ':local' : '') +
 				(currentBranchIsForThisPR ? ':active' : ':nonactive') +
 				(hasNotification ? ':notification' : '') +
-				(((this.pullRequestModel.item.isRemoteHeadDeleted && !this._isLocal) || !this._folderReposManager.isPullRequestAssociatedWithOpenRepository(this.pullRequestModel)) ? '' : ':hasHeadRef'),
+				(((this.pullRequestModel.item.isRemoteHeadDeleted && !this._isLocal) || !this._folderReposManager.isPullRequestAssociatedWithOpenRepository(this.pullRequestModel)) ? '' : ':hasHeadRef') +
+				(isStackablePullRequest(this.pullRequestModel) ? ':stackable' : ''),
 			iconPath: await this._getIcon(),
 			accessibilityInformation: {
 				label: `${isDraft ? 'Draft ' : ''}Pull request number ${number}: ${title} by ${login}`

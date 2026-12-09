@@ -76,11 +76,18 @@ export interface CreatePullRequestNew {
 	draft: boolean;
 	autoMerge: boolean;
 	autoMergeMethod?: MergeMethod;
+	addToStack?: boolean;
+	stackParentPullRequest?: number;
+	stackNumber?: number;
 	labels: ILabel[];
 	projects: IProject[];
 	assignees: IAccount[];
 	reviewers: (IAccount | ITeam)[];
 	milestone?: IMilestone;
+}
+
+export interface CancelCreatePullRequestNew extends CreatePullRequestNew {
+	hasUnsavedChanges: boolean;
 }
 
 // #region new create view
@@ -127,9 +134,12 @@ export interface CreateParamsNew {
 	defaultMergeMethod?: MergeMethod;
 	mergeMethodsAvailability?: MergeMethodsAvailability;
 	baseHasMergeQueue: boolean;
+	stackCandidate?: StackCandidate;
+	addToStack?: boolean;
 
 	creating: boolean;
 	reviewing: boolean;
+	usingTemplate: boolean;
 }
 
 export interface ChooseRemoteAndBranchArgs {
@@ -146,6 +156,8 @@ export interface ChooseBaseRemoteAndBranchResult {
 	mergeMethodsAvailability: MergeMethodsAvailability;
 	autoMergeDefault: boolean;
 	baseHasMergeQueue: boolean;
+	stackCandidate?: StackCandidate;
+	warning?: string;
 	defaultTitle: string;
 	defaultDescription: string;
 }
@@ -154,6 +166,20 @@ export interface ChooseCompareRemoteAndBranchResult {
 	compareRemote: RemoteInfo;
 	compareBranch: string;
 	defaultCompareBranch: string;
+	defaultDescription?: string;
+	stackCandidate?: StackCandidate;
+	warning?: string;
+}
+
+export interface StackCandidate {
+	parentPullRequestNumber: number;
+	stackNumber?: number;
+	size: number;
+	url: string;
+	/** The branch that the stack merges into. */
+	base?: string;
+	/** Whether `base` has a merge queue, which the create view adds a stacked pull request to. */
+	baseHasMergeQueue?: boolean;
 }
 
 export interface TitleAndDescriptionArgs {
@@ -165,6 +191,10 @@ export interface TitleAndDescriptionResult {
 	description: string | undefined;
 }
 
+export interface DescriptionResult {
+	description: string | undefined;
+}
+
 export interface CloseResult {
 	state: GithubItemStateEnum;
 	commentEvent?: CommentEvent;
@@ -173,6 +203,13 @@ export interface CloseResult {
 
 export interface OpenCommitChangesArgs {
 	commitSha: string;
+}
+
+export interface OpenLocalFileArgs {
+	file: string;
+	startLine: number;
+	endLine: number;
+	href: string;
 }
 
 // #endregion

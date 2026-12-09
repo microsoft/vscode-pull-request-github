@@ -10,17 +10,19 @@ import {
 	PullRequestDefaults,
 	titleAndBodyFrom,
 } from './folderRepositoryManager';
-import { GitHubRepository } from './githubRepository';
+import { GitHubRepository, isRateLimitError, ViewerPermission } from './githubRepository';
 import { IAccount, ILabel, IMilestone, IProject, isITeam, ITeam, MergeMethod, RepoAccessAndMergeMethods } from './interface';
 import { BaseBranchMetadata, PullRequestGitHelper } from './pullRequestGitHelper';
 import { PullRequestModel } from './pullRequestModel';
 import { getDefaultMergeMethod } from './pullRequestOverview';
-import { getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick, reviewersQuickPick } from './quickPicks';
-import { getIssueNumberLabelFromParsed, ISSUE_EXPRESSION, ISSUE_OR_URL_EXPRESSION, parseIssueExpressionOutput, variableSubstitution } from './utils';
-import { DisplayLabel, PreReviewState } from './views';
+import { chooseStackAutoMerge, enableAutoMergeForStack, stackWithoutAutoMerge } from './pullRequestStack';
+import { branchPicks, cachedBranchPicks, getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick, reviewersQuickPick } from './quickPicks';
+import { ISSUE_EXPRESSION, parseIssueExpressionOutput, variableSubstitution } from './utils';
+import { ChangeTemplateReply, DisplayLabel, PreReviewState } from './views';
 import { RemoteInfo } from '../../common/types';
-import { ChooseBaseRemoteAndBranchResult, ChooseCompareRemoteAndBranchResult, ChooseRemoteAndBranchArgs, CreateParamsNew, CreatePullRequestNew, TitleAndDescriptionArgs } from '../../common/views';
-import type { Branch, Ref } from '../api/api';
+import { CancelCreatePullRequestNew, ChooseBaseRemoteAndBranchResult, ChooseCompareRemoteAndBranchResult, ChooseRemoteAndBranchArgs, CreateParamsNew, CreatePullRequestNew, StackCandidate, TitleAndDescriptionArgs } from '../../common/views';
+import type { Branch, UpstreamRef } from '../api/api';
+import { debounce } from '../common/async';
 import { GitHubServerType } from '../common/authentication';
 import { emojify, ensureEmojis } from '../common/emoji';
 import { commands, contexts } from '../common/executeCommands';
@@ -34,20 +36,23 @@ import {
 	PR_SETTINGS_NAMESPACE,
 	PULL_REQUEST_DESCRIPTION,
 	PULL_REQUEST_LABELS,
-	PUSH_BRANCH
+	PUSH_BRANCH,
+	SHOW_CREATE_PULL_REQUEST_CANCEL_CONFIRMATION
 } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
+import { toOpenPullRequestWebviewUri } from '../common/uri';
 import { asPromise, compareIgnoreCase, formatError, promiseWithTimeout } from '../common/utils';
 import { generateUuid } from '../common/uuid';
 import { IRequestMessage, WebviewViewBase } from '../common/webview';
-import { PREVIOUS_CREATE_METHOD } from '../extensionState';
+import { PREVIOUS_CREATE_METHOD, RECENTLY_USED_BRANCHES, RecentlyUsedBranchesState } from '../extensionState';
+import { getIssueForBranch } from '../issues/stateManager';
 import { CreatePullRequestDataModel } from '../view/createPullRequestDataModel';
 
 const ISSUE_CLOSING_KEYWORDS = new RegExp('closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve\s$', 'i'); // https://docs.github.com/en/issues/tracking-your-work-with-issues/linking-a-pull-request-to-an-issue#linking-a-pull-request-to-an-issue-using-a-keyword
 
 export interface BasePullRequestDataModel {
 	baseOwner: string;
-	repositoryName: string;
+	baseRepositoryName: string;
 }
 
 export abstract class BaseCreatePullRequestViewProvider<T extends BasePullRequestDataModel = BasePullRequestDataModel> extends WebviewViewBase implements vscode.WebviewViewProvider {
@@ -128,9 +133,33 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 
 	protected abstract getTitleAndDescription(compareBranch: Branch, baseBranch: string): Promise<{ title: string, description: string }>;
 
-	protected async getMergeConfiguration(owner: string, name: string, refetch: boolean = false): Promise<RepoAccessAndMergeMethods> {
+	protected async getMergeConfiguration(owner: string, name: string, refetch: boolean = false): Promise<RepoAccessAndMergeMethods | undefined> {
 		const repo = await this._folderRepositoryManager.createGitHubRepositoryFromOwnerName(owner, name);
+		if (!repo) {
+			return undefined;
+		}
 		return repo.getRepoAccessAndMergeMethods(refetch);
+	}
+
+	protected saveRecentlyUsedBranch(owner: string, repositoryName: string, branchName: string): void {
+		const repoKey = `${owner}/${repositoryName}`;
+		const state = this._folderRepositoryManager.context.workspaceState.get<RecentlyUsedBranchesState>(RECENTLY_USED_BRANCHES, { branches: {} });
+
+		// Get the current list for this repo
+		let recentBranches = state.branches[repoKey] || [];
+
+		// Remove the branch if it's already in the list
+		recentBranches = recentBranches.filter(b => b !== branchName);
+
+		// Add it to the front
+		recentBranches.unshift(branchName);
+
+		// Limit to 10 branches
+		recentBranches = recentBranches.slice(0, 10);
+
+		// Save back to state
+		state.branches[repoKey] = recentBranches;
+		this._folderRepositoryManager.context.workspaceState.update(RECENTLY_USED_BRANCHES, state);
 	}
 
 	private initializeWhenVisibleDisposable: vscode.Disposable | undefined;
@@ -164,6 +193,10 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 
 	protected abstract detectBaseMetadata(defaultCompareBranch: Branch): Promise<BaseBranchMetadata | undefined>;
 
+	// Called once the detected base branch is known, before getTitleAndDescription runs.
+	// Subclasses can override to update model state that getTitleAndDescription depends on.
+	protected onBaseBranchDetected(_baseRemote: RemoteInfo, _baseBranch: string): void { }
+
 	protected getTitleAndDescriptionProvider(name?: string) {
 		return this._folderRepositoryManager.getTitleAndDescriptionProvider(name);
 	}
@@ -189,17 +222,54 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 
 		const defaultBaseBranch = detectedBaseMetadata?.branch ?? this._pullRequestDefaults.base;
 
-		const [defaultTitleAndDescription, mergeConfiguration, viewerPermission, mergeQueueMethodForBranch, labels] = await Promise.all([
-			this.getTitleAndDescription(defaultCompareBranch, defaultBaseBranch),
-			this.getMergeConfiguration(defaultBaseRemote.owner, defaultBaseRemote.repositoryName),
-			defaultOrigin.getViewerPermission(),
-			this._folderRepositoryManager.mergeQueueMethodForBranch(defaultBaseBranch, defaultBaseRemote.owner, defaultBaseRemote.repositoryName),
-			this.getPullRequestDefaultLabels(defaultBaseRemote)
-		]);
+		// Notify subclasses so they can update model state before getTitleAndDescription runs.
+		this.onBaseBranchDetected(defaultBaseRemote, defaultBaseBranch);
+
+		let defaultTitleAndDescription: { title: string; description: string };
+		let mergeConfiguration: RepoAccessAndMergeMethods | undefined;
+		let viewerPermission: ViewerPermission;
+		let mergeQueueMethodForBranch: MergeMethod | undefined;
+		let labels: ILabel[];
+		try {
+			[defaultTitleAndDescription, mergeConfiguration, viewerPermission, mergeQueueMethodForBranch, labels] = await Promise.all([
+				this.getTitleAndDescription(defaultCompareBranch, defaultBaseBranch),
+				this.getMergeConfiguration(defaultBaseRemote.owner, defaultBaseRemote.repositoryName),
+				defaultOrigin.getViewerPermission(),
+				this._folderRepositoryManager.mergeQueueMethodForBranch(defaultBaseBranch, defaultBaseRemote.owner, defaultBaseRemote.repositoryName),
+				this.getPullRequestDefaultLabels(defaultBaseRemote)
+			]);
+		} catch (e) {
+			if (isRateLimitError(e)) {
+				vscode.window.showErrorMessage(vscode.l10n.t('GitHub API rate limit exceeded. Please wait and try again.'));
+			}
+			Logger.error(`Error initializing create pull request view: ${e}`, BaseCreatePullRequestViewProvider.ID);
+			return {
+				canModifyBranches: true,
+				defaultBaseRemote,
+				defaultBaseBranch,
+				defaultCompareRemote,
+				defaultCompareBranch: this._defaultCompareBranch,
+				defaultTitle: '',
+				defaultDescription: '',
+				baseHasMergeQueue: false,
+				remoteCount: remotes.length,
+				autoMergeDefault: false,
+				createError: '',
+				isDraftDefault: false,
+				isDarkTheme: vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark,
+				generateTitleAndDescriptionTitle: undefined,
+				creating: false,
+				initializeWithGeneratedTitleAndDescription: false,
+				preReviewState: PreReviewState.None,
+				preReviewer: undefined,
+				reviewing: false,
+				usingTemplate: false,
+			};
+		}
 
 		const defaultCreateOption = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'lastUsed' | 'create' | 'createDraft' | 'createAutoMerge'>(DEFAULT_CREATE_OPTION, 'lastUsed');
 		const lastCreateMethod: { autoMerge: boolean, mergeMethod: MergeMethod | undefined, isDraft: boolean } | undefined = this._folderRepositoryManager.context.workspaceState.get<{ autoMerge: boolean, mergeMethod: MergeMethod, isDraft } | undefined>(PREVIOUS_CREATE_METHOD, undefined);
-		const repoMergeMethod = getDefaultMergeMethod(mergeConfiguration.mergeMethodsAvailability);
+		const repoMergeMethod = mergeConfiguration ? getDefaultMergeMethod(mergeConfiguration.mergeMethodsAvailability) : 'merge' as MergeMethod;
 
 		// default values are for 'create'
 		let defaultMergeMethod: MergeMethod = repoMergeMethod;
@@ -210,15 +280,17 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		if (defaultCreateOption === 'lastUsed') {
 			defaultMergeMethod = lastCreateMethod?.mergeMethod ?? repoMergeMethod;
 			isDraftDefault = !!lastCreateMethod?.isDraft;
-			autoMergeDefault = mergeConfiguration.viewerCanAutoMerge && !!lastCreateMethod?.autoMerge;
+			autoMergeDefault = !!mergeConfiguration?.viewerCanAutoMerge && !!lastCreateMethod?.autoMerge;
 		} else if (defaultCreateOption === 'createDraft') {
 			isDraftDefault = true;
 		} else if (defaultCreateOption === 'createAutoMerge') {
-			autoMergeDefault = mergeConfiguration.viewerCanAutoMerge;
+			autoMergeDefault = !!mergeConfiguration?.viewerCanAutoMerge;
 		}
 		commands.setContext(contexts.CREATE_PR_PERMISSIONS, viewerPermission);
 
-		const useCopilot: boolean = !!this.getTitleAndDescriptionProvider('Copilot') && (vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'commit' | 'template' | 'none' | 'Copilot'>(PULL_REQUEST_DESCRIPTION) === 'Copilot');
+		const descriptionSource = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'commit' | 'template' | 'none' | 'Copilot'>(PULL_REQUEST_DESCRIPTION);
+		const useCopilot: boolean = !!this.getTitleAndDescriptionProvider('Copilot') && (descriptionSource === 'Copilot');
+		const usingTemplate: boolean = descriptionSource === 'template';
 		const defaultTitleAndDescriptionProvider = this.getTitleAndDescriptionProvider()?.title;
 		if (defaultTitleAndDescriptionProvider) {
 			/* __GDPR__
@@ -243,8 +315,8 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 			defaultMergeMethod,
 			baseHasMergeQueue: !!mergeQueueMethodForBranch,
 			remoteCount: remotes.length,
-			allowAutoMerge: mergeConfiguration.viewerCanAutoMerge,
-			mergeMethodsAvailability: mergeConfiguration.mergeMethodsAvailability,
+			allowAutoMerge: mergeConfiguration?.viewerCanAutoMerge,
+			mergeMethodsAvailability: mergeConfiguration?.mergeMethodsAvailability,
 			autoMergeDefault,
 			createError: '',
 			labels: this.labels,
@@ -255,7 +327,8 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 			initializeWithGeneratedTitleAndDescription: useCopilot,
 			preReviewState: PreReviewState.None,
 			preReviewer: preReviewer?.title,
-			reviewing: false
+			reviewing: false,
+			usingTemplate
 		};
 
 		return params;
@@ -340,11 +413,11 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 	}
 
 	private async getBaseRemote(): Promise<GitHubRemote> {
-		return (await this._folderRepositoryManager.getGitHubRemotes()).find(remote => compareIgnoreCase(remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(remote.repositoryName, this.model.repositoryName) === 0)!;
+		return (await this._folderRepositoryManager.getGitHubRemotes()).find(remote => compareIgnoreCase(remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(remote.repositoryName, this.model.baseRepositoryName) === 0)!;
 	}
 
 	private getBaseGitHubRepo(): GitHubRepository | undefined {
-		return this._folderRepositoryManager.gitHubRepositories.find(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0);
+		return this._folderRepositoryManager.gitHubRepositories.find(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.baseRepositoryName) === 0);
 	}
 
 	private milestone: IMilestone | undefined;
@@ -423,16 +496,18 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		if (!githubRepo) {
 			return;
 		}
-		await new Promise<void>((resolve) => {
-			getProjectFromQuickPick(this._folderRepositoryManager, githubRepo, this.projects, async (projects) => {
+		try {
+			const projects = await getProjectFromQuickPick(this._folderRepositoryManager, githubRepo, this.projects);
+			if (projects) {
 				this.projects = projects;
 				this._postMessage({
 					command: 'set-projects',
 					params: { projects: this.projects }
 				});
-				resolve();
-			});
-		});
+			}
+		} catch (error) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to add project: {0}', formatError(error)));
+		}
 	}
 
 	private labels: DisplayLabel[] = [];
@@ -440,7 +515,7 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 		let newLabels: DisplayLabel[] = [];
 
 		const labelsToAdd = await vscode.window.showQuickPick<vscode.QuickPickItem & { name: string }>(
-			getLabelOptions(this._folderRepositoryManager, this.labels, this.model.baseOwner, this.model.repositoryName).then(options => {
+			getLabelOptions(this._folderRepositoryManager, this.labels, this.model.baseOwner, this.model.baseRepositoryName).then(options => {
 				newLabels = options.newLabels;
 				return options.labelPicks;
 			}),
@@ -498,11 +573,34 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 			this.setProjects(createdPR, message.args.projects)]);
 	}
 
-	private async cancel(message: IRequestMessage<CreatePullRequestNew>) {
+	private async cancel(message: IRequestMessage<CancelCreatePullRequestNew>) {
+		if (message.args.hasUnsavedChanges
+			&& vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(SHOW_CREATE_PULL_REQUEST_CANCEL_CONFIRMATION, true)) {
+			const discard = vscode.l10n.t('Discard');
+			const dontAskAgain = vscode.l10n.t('Don\'t Ask Again');
+			const result = await vscode.window.showWarningMessage(
+				vscode.l10n.t('Are you sure you want to cancel creating this pull request?'),
+				{ modal: true, detail: vscode.l10n.t('Your unsaved changes to this pull request will be lost.') },
+				discard,
+				dontAskAgain
+			);
+			if (result !== discard && result !== dontAskAgain) {
+				return this._replyMessage(message, { cancelled: false });
+			}
+			if (result === dontAskAgain) {
+				await vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).update(SHOW_CREATE_PULL_REQUEST_CANCEL_CONFIRMATION, false, vscode.ConfigurationTarget.Global);
+			}
+		}
+		// Reply before firing _onDone so the webview receives the message before
+		// the panel is disposed (disposing clears _webview, making _replyMessage a no-op).
+		this._replyMessage(message, { cancelled: true });
 		this._onDone.fire(undefined);
 		// Re-fetch the automerge info so that it's updated for next time.
 		await this.getMergeConfiguration(message.args.owner, message.args.repo, true);
-		return this._replyMessage(message, undefined);
+	}
+
+	private async openDescriptionSettings(): Promise<void> {
+		return vscode.commands.executeCommand('workbench.action.openSettings', 'githubPullRequests.pullRequestDescription');
 	}
 
 	protected override async _onDidReceiveMessage(message: IRequestMessage<any>) {
@@ -538,6 +636,9 @@ export abstract class BaseCreatePullRequestViewProvider<T extends BasePullReques
 
 			case 'pr.removeLabel':
 				return this.removeLabel(message);
+
+			case 'pr.openDescriptionSettings':
+				return this.openDescriptionSettings();
 
 			default:
 				return this.MESSAGE_UNHANDLED;
@@ -577,6 +678,7 @@ function serializeRemoteInfo(remote: { owner: string, repositoryName: string }) 
 
 export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProvider<CreatePullRequestDataModel> implements vscode.WebviewViewProvider {
 	public override readonly viewType = 'github:createPullRequestWebview';
+	private _stackCandidateSequence = 0;
 
 	constructor(
 		telemetry: ITelemetry,
@@ -588,10 +690,11 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		super(telemetry, model, extensionUri, folderRepositoryManager, pullRequestDefaults, model.compareBranch);
 
 		this._register(this.model.onDidChange(async (e) => {
+			const stackCandidateSequence = ++this._stackCandidateSequence;
 			let baseRemote: RemoteInfo | undefined;
 			let baseBranch: string | undefined;
-			if (e.baseOwner) {
-				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.baseOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0)?.remote;
+			if (e.baseOwner || e.baseRepositoryName) {
+				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, this.model.baseOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.baseRepositoryName) === 0)?.remote;
 				baseRemote = gitHubRemote ? serializeRemoteInfo(gitHubRemote) : undefined;
 				baseBranch = this.model.baseBranch;
 			}
@@ -601,20 +704,34 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			let compareRemote: RemoteInfo | undefined;
 			let compareBranch: string | undefined;
 			if (e.compareOwner) {
-				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.repositoryName) === 0)?.remote;
+				const gitHubRemote = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, e.compareOwner!) === 0 && compareIgnoreCase(repo.remote.repositoryName, this.model.compareRepositoryName) === 0)?.remote;
 				compareRemote = gitHubRemote ? serializeRemoteInfo(gitHubRemote) : undefined;
 				compareBranch = this.model.compareBranch;
 			}
 			if (e.compareBranch) {
 				compareBranch = e.compareBranch;
 			}
+			const warning = await this.existingPRMessage();
+			// A later change posts its own update, so this one doesn't need its own stack lookup.
+			if (stackCandidateSequence !== this._stackCandidateSequence) {
+				return;
+			}
 			const params: Partial<CreateParamsNew> = {
 				baseRemote,
 				baseBranch,
 				compareRemote,
 				compareBranch,
-				warning: await this.existingPRMessage(),
+				warning,
+				stackCandidate: await this.getStackCandidateForView(
+					{ owner: this.model.baseOwner, repositoryName: this.model.baseRepositoryName },
+					this.model.baseBranch,
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName },
+					this.model.compareBranch
+				),
 			};
+			if (stackCandidateSequence !== this._stackCandidateSequence) {
+				return;
+			}
 			// TODO: consider updating title and description
 			return this._postMessage({
 				command: 'pr.initialize',
@@ -625,32 +742,62 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 	}
 
 	private async existingPRMessage(): Promise<string | undefined> {
-		const [existingPR, hasUpstream] = await Promise.all([PullRequestGitHelper.getMatchingPullRequestMetadataForBranch(this._folderRepositoryManager.repository, this.model.compareBranch), this.model.getCompareHasUpstream()]);
+		const branchName = this.model.compareBranch;
+		const [metadata, hasUpstream] = await Promise.all([
+			PullRequestGitHelper.getMatchingPullRequestMetadataForBranches(this._folderRepositoryManager.repository, [branchName]),
+			this.model.getCompareHasUpstream(),
+		]);
+		const existingPR = metadata.get(branchName);
 		if (!existingPR || !hasUpstream) {
 			return undefined;
 		}
 
-		const [pr, compareBranch] = await Promise.all([this._folderRepositoryManager.resolvePullRequest(existingPR.owner, existingPR.repositoryName, existingPR.prNumber), this._folderRepositoryManager.repository.getBranch(this.model.compareBranch)]);
+		const [pr, compareBranch] = await Promise.all([this._folderRepositoryManager.resolvePullRequest(existingPR.owner, existingPR.repositoryName, existingPR.prNumber), this._folderRepositoryManager.repository.getBranch(branchName)]);
 		return (pr?.head?.sha === compareBranch.commit) ? vscode.l10n.t('A pull request already exists for this branch.') : undefined;
 	}
 
 	public async setDefaultCompareBranch(compareBranch: Branch | undefined) {
-		this._defaultCompareBranch = compareBranch!.name!;
-		this.model.setCompareBranch(compareBranch!.name);
-		this.changeBranch(compareBranch!.name!, false).then(async titleAndDescription => {
+		if (!compareBranch?.name) {
+			return;
+		}
+		this._defaultCompareBranch = compareBranch.name;
+		const { baseOwner, baseRepositoryName, baseBranch, compareOwner } = this.model;
+		const isCurrentSelection = () =>
+			this.model.baseOwner === baseOwner && this.model.baseRepositoryName === baseRepositoryName && this.model.baseBranch === baseBranch
+			&& this.model.compareOwner === compareOwner && this.model.compareBranch === compareBranch.name;
+		try {
+			const titleAndDescription = await this.changeBranch(compareBranch.name, false);
+			if (!isCurrentSelection()) {
+				return;
+			}
+			const [warning, stackCandidate] = await Promise.all([
+				this.existingPRMessage(),
+				this.getStackCandidateForView(
+					{ owner: baseOwner, repositoryName: baseRepositoryName },
+					baseBranch,
+					{ owner: compareOwner, repositoryName: this.model.compareRepositoryName },
+					compareBranch.name
+				),
+			]);
+			if (!isCurrentSelection()) {
+				return;
+			}
 			const params: Partial<CreateParamsNew> = {
 				defaultTitle: titleAndDescription.title,
 				defaultDescription: titleAndDescription.description,
-				compareBranch: compareBranch?.name,
-				defaultCompareBranch: compareBranch?.name,
-				warning: await this.existingPRMessage(),
+				compareBranch: compareBranch.name,
+				defaultCompareBranch: compareBranch.name,
+				warning,
+				stackCandidate,
 			};
-			return this._postMessage({
+			await this._postMessage({
 				command: 'pr.initialize',
 				params,
 			});
-		});
-
+		} catch (error) {
+			Logger.error(`Failed to change the default compare branch: ${formatError(error)}`, CreatePullRequestViewProvider.ID);
+			void vscode.window.showErrorMessage(vscode.l10n.t('Unable to change compare branch: {0}', formatError(error)));
+		}
 	}
 
 	public override show(compareBranch?: Branch): void {
@@ -682,8 +829,22 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 	protected async getTitleAndDescription(compareBranch: Branch, baseBranch: string): Promise<{ title: string, description: string }> {
 		let title: string = '';
 		let description: string = '';
-		const descrptionSource = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'commit' | 'template' | 'none' | 'Copilot'>(PULL_REQUEST_DESCRIPTION);
-		if (descrptionSource === 'none') {
+		const descriptionSource = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'commit' | 'template' | 'branchName' | 'none' | 'Copilot'>(PULL_REQUEST_DESCRIPTION);
+		if (descriptionSource === 'none') {
+			return { title, description };
+		}
+
+		const name = compareBranch.name;
+		const branchNameTitle = (name: string) => {
+			const nameWithSpaces = name.replace(/[-_]/g, ' ');
+			return `${nameWithSpaces.charAt(0).toUpperCase()}${nameWithSpaces.slice(1)}`;
+		};
+
+		// If branchName is selected, use the branch name as the title
+		if (descriptionSource === 'branchName') {
+			if (name) {
+				title = branchNameTitle(name);
+			}
 			return { title, description };
 		}
 
@@ -695,19 +856,30 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		let useBranchName = this._pullRequestDefaults.base === compareBranch.name;
 		Logger.debug(`Compare branch name: ${compareBranch.name}, Base branch name: ${this._pullRequestDefaults.base}`, CreatePullRequestViewProvider.ID);
 		try {
-			const name = compareBranch.name;
 			const [totalCommits, lastCommit, pullRequestTemplate] = await Promise.all([
 				this.getTotalGitHubCommits(compareBranch, baseBranch),
 				name ? titleAndBodyFrom(promiseWithTimeout(this._folderRepositoryManager.getTipCommitMessage(name), 5000)) : undefined,
-				descrptionSource === 'template' ? this.getPullRequestTemplate() : undefined
+				descriptionSource === 'template' ? this.getPullRequestTemplate(name, baseBranch) : undefined
 			]);
-			const totalNonMergeCommits = totalCommits?.filter(commit => commit.parents.length < 2);
+			let totalNonMergeCommitsCount: number | undefined = totalCommits?.filter(commit => commit.parents.length < 2).length;
 
-			Logger.debug(`Total commits: ${totalNonMergeCommits?.length}`, CreatePullRequestViewProvider.ID);
-			if (totalNonMergeCommits === undefined) {
-				// There is no upstream branch. Use the last commit as the title and description.
+			// If we couldn't determine the number of commits from GitHub (e.g. no upstream, or the compare API
+			// call failed), fall back to the local git log so that we can still match github.com's behavior of
+			// using the branch name when there is more than one commit.
+			if (totalNonMergeCommitsCount === undefined) {
+				try {
+					const localCommits = await this.model.gitCommits();
+					totalNonMergeCommitsCount = localCommits.filter(commit => commit.parents.length < 2).length;
+				} catch (e) {
+					Logger.debug(`Failed to retrieve local git commits as fallback for PR title for branch ${name}: ${e}`, CreatePullRequestViewProvider.ID);
+				}
+			}
+
+			Logger.debug(`Total commits: ${totalNonMergeCommitsCount}`, CreatePullRequestViewProvider.ID);
+			if (totalNonMergeCommitsCount === undefined) {
+				// We couldn't determine the number of commits at all. Use the last commit as the title and description.
 				useBranchName = false;
-			} else if (totalNonMergeCommits && totalNonMergeCommits.length > 1) {
+			} else if (totalNonMergeCommitsCount > 1) {
 				const defaultBranch = await origin.getDefaultBranch();
 				useBranchName = defaultBranch !== compareBranch.name;
 			}
@@ -721,17 +893,18 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			}
 			// Set title
 			if (useBranchName && name) {
-				title = `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+				title = branchNameTitle(name);
 			} else if (name && lastCommit) {
 				title = lastCommit.title;
 			}
 
 			// Set description
-			if (pullRequestTemplate && lastCommit?.body) {
+			// Match GitHub.com behavior: only use the commit body when there is a single commit.
+			if (pullRequestTemplate && lastCommit?.body && !useBranchName) {
 				description = `${lastCommit.body}\n\n${pullRequestTemplate}`;
 			} else if (pullRequestTemplate) {
 				description = pullRequestTemplate;
-			} else if (lastCommit?.body && (this._pullRequestDefaults.base !== compareBranch.name)) {
+			} else if (lastCommit?.body && !useBranchName && (this._pullRequestDefaults.base !== compareBranch.name)) {
 				description = lastCommit.body;
 			}
 
@@ -756,13 +929,170 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		return { title, description };
 	}
 
-	private async getPullRequestTemplate(): Promise<string | undefined> {
-		return this._folderRepositoryManager.getPullRequestTemplateBody(this.model.baseOwner);
+	private async getPullRequestTemplate(compareBranch: string | undefined, baseBranch: string): Promise<string | undefined> {
+		const template = await this._folderRepositoryManager.getPullRequestTemplateBody(this.model.baseOwner);
+		return template === undefined ? undefined : this.resolvePullRequestTemplate(template, compareBranch, baseBranch);
+	}
+
+	private async resolvePullRequestTemplate(template: string, compareBranch: string | undefined, baseBranch: string): Promise<string> {
+		if (!template.includes('${')) {
+			return template;
+		}
+		const issue = compareBranch ? await this.lookupTemplateValue('issue', () => getIssueForBranch(this._folderRepositoryManager, compareBranch)) : undefined;
+		const user = /\$\{user\}/.test(template) ? await this.lookupTemplateValue('user', () => this._folderRepositoryManager.getCurrentUser()) : undefined;
+		return variableSubstitution(template, issue, {
+			owner: this.model.baseOwner,
+			repo: this.model.baseRepositoryName,
+			base: baseBranch,
+		}, user?.login);
+	}
+
+	private async lookupTemplateValue<T>(name: string, lookup: () => Promise<T>): Promise<T | undefined> {
+		try {
+			return await lookup();
+		} catch (e) {
+			Logger.debug(`Unable to resolve the ${name} for pull request template variables: ${e}`, CreatePullRequestViewProvider.ID);
+			return undefined;
+		}
+	}
+
+	private async changeTemplate(message: IRequestMessage<any>): Promise<void> {
+		const templates = await this._folderRepositoryManager.getAllPullRequestTemplates(this.model.baseOwner);
+
+		if (!templates || templates.length === 0) {
+			// No templates found - show helpful options
+			const learnMore = vscode.l10n.t('Learn More');
+			const createTemplate = vscode.l10n.t('Create Template');
+			const selected = await vscode.window.showQuickPick(
+				[
+					{
+						label: createTemplate,
+						description: vscode.l10n.t('Create a new pull request template')
+					},
+					{
+						label: learnMore,
+						description: vscode.l10n.t('Open GitHub documentation')
+					}
+				],
+				{
+					placeHolder: vscode.l10n.t('No pull request templates found'),
+					ignoreFocusOut: true
+				}
+			);
+
+			if (selected?.label === learnMore) {
+				vscode.env.openExternal(vscode.Uri.parse('https://docs.github.com/communities/using-templates-to-encourage-useful-issues-and-pull-requests/creating-a-pull-request-template-for-your-repository'));
+			} else if (selected?.label === createTemplate) {
+				await this.createPullRequestTemplate();
+			}
+			return this._replyMessage(message, undefined);
+		}
+
+		// Multiple templates exist - show quick pick
+		const selectedTemplate = await vscode.window.showQuickPick(
+			templates.map((template, index) => {
+				// Try to extract a meaningful name from the template (first line or first few chars)
+				const firstLine = template.split('\n')[0].trim();
+				const label = firstLine || vscode.l10n.t('Template {0}', index + 1);
+				return {
+					label: label.substring(0, 50) + (label.length > 50 ? '...' : ''),
+					description: vscode.l10n.t('{0} characters', template.length),
+					template: template
+				};
+			}),
+			{
+				placeHolder: vscode.l10n.t('Select a pull request template'),
+				ignoreFocusOut: true
+			}
+		);
+
+		if (selectedTemplate) {
+			const reply: ChangeTemplateReply = {
+				description: await this.resolvePullRequestTemplate(selectedTemplate.template, this.model.compareBranch, this.model.baseBranch)
+			};
+			return this._replyMessage(message, reply);
+		}
+		return this._replyMessage(message, undefined);
+	}
+
+	private async createPullRequestTemplate(): Promise<void> {
+		// Show options for where to create the template
+		const templateLocations = [
+			{
+				label: '.github/pull_request_template.md',
+				description: vscode.l10n.t('Default location for a single template')
+			},
+			{
+				label: 'docs/pull_request_template.md',
+				description: vscode.l10n.t('Alternative location in docs folder')
+			},
+			{
+				label: '.github/PULL_REQUEST_TEMPLATE/template.md',
+				description: vscode.l10n.t('For multiple templates')
+			}
+		];
+
+		const selected = await vscode.window.showQuickPick(templateLocations, {
+			placeHolder: vscode.l10n.t('Choose where to create the pull request template'),
+			ignoreFocusOut: true
+		});
+
+		if (!selected) {
+			return;
+		}
+
+		// Get the repository root
+		const workspaceFolder = this._folderRepositoryManager.repository.rootUri;
+		const templatePath = vscode.Uri.joinPath(workspaceFolder, selected.label);
+
+		// Default template content
+		const templateContent = `## Sample Pull Request Template Description
+
+This is a sample pull request template. You can customize it to fit your project's needs.
+
+Don't forget to commit your template file to the repository so that it can be used for future pull requests!
+`;
+
+		try {
+			// Ensure all parent directories exist by creating them step by step
+			const pathParts = selected.label.split('/');
+			let currentPath = workspaceFolder;
+
+			// Create each directory in the path (excluding the file name)
+			for (let i = 0; i < pathParts.length - 1; i++) {
+				currentPath = vscode.Uri.joinPath(currentPath, pathParts[i]);
+				try {
+					await vscode.workspace.fs.createDirectory(currentPath);
+				} catch (e) {
+					// Re-throw if it's not a FileSystemError about the directory already existing
+					if (e instanceof vscode.FileSystemError && e.code !== 'FileExists') {
+						throw e;
+					}
+					// Directory already exists, which is fine
+				}
+			}
+
+			// Create the template file
+			const encoder = new TextEncoder();
+			await vscode.workspace.fs.writeFile(templatePath, encoder.encode(templateContent));
+
+			// Open the file for editing
+			const document = await vscode.workspace.openTextDocument(templatePath);
+			await vscode.window.showTextDocument(document);
+
+			vscode.window.showInformationMessage(
+				vscode.l10n.t('Pull request template created at {0}', selected.label)
+			);
+		} catch (error) {
+			vscode.window.showErrorMessage(
+				vscode.l10n.t('Failed to create pull request template: {0}', error instanceof Error ? error.message : String(error))
+			);
+		}
 	}
 
 	protected async detectBaseMetadata(defaultCompareBranch: Branch): Promise<BaseBranchMetadata | undefined> {
 		const owner = this.model.compareOwner;
-		const repositoryName = this.model.repositoryName;
+		const repositoryName = this.model.compareRepositoryName;
 		const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'repositoryDefault' | 'createdFromBranch' | 'auto'>(CREATE_BASE_BRANCH);
 		if (!defaultCompareBranch.name || settingValue === 'repositoryDefault') {
 			return undefined;
@@ -778,7 +1108,8 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				const repo = this._folderRepositoryManager.findRepo(repo => repo.remote.remoteName === baseFromProvider.remote);
 				if (repo) {
 					return {
-						branch: baseFromProvider.name,
+						// A branch created from `<remote>/HEAD` is based on the branch that the remote's HEAD points to, which is the default branch.
+						branch: baseFromProvider.name === 'HEAD' ? await repo.getDefaultBranch() : baseFromProvider.name,
 						owner: repo.remote.owner,
 						repositoryName: repo.remote.repositoryName
 					};
@@ -790,16 +1121,77 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		}
 	}
 
+	protected override onBaseBranchDetected(baseRemote: RemoteInfo, baseBranch: string): void {
+		this.model.setBase(baseRemote.owner, baseRemote.repositoryName, baseBranch);
+	}
+
 	protected override async getCreateParams(): Promise<CreateParamsNew> {
 		const params = await super.getCreateParams();
-		this.model.baseOwner = params.defaultBaseRemote!.owner;
-		this.model.baseBranch = params.defaultBaseBranch!;
+		// Pre-fetch branches so they're cached when the user opens the branch picker
+		this.prefetchBranches(params.defaultBaseRemote!);
+		params.stackCandidate = await this.getStackCandidateForView(params.defaultBaseRemote, params.defaultBaseBranch, params.defaultCompareRemote, params.defaultCompareBranch);
 		return params;
+	}
+
+	private async getStackCandidate(baseRemote: RemoteInfo | undefined, baseBranch: string | undefined, compareRemote: RemoteInfo | undefined, compareBranch: string | undefined): Promise<StackCandidate | undefined> {
+		if (!baseRemote || !baseBranch || !compareRemote || !compareBranch ||
+			(compareIgnoreCase(baseRemote.owner, compareRemote.owner) === 0 &&
+				compareIgnoreCase(baseRemote.repositoryName, compareRemote.repositoryName) === 0 &&
+				baseBranch === compareBranch)) {
+			return;
+		}
+		const repo = await this._folderRepositoryManager.createGitHubRepositoryFromOwnerName(baseRemote.owner, baseRemote.repositoryName);
+		if (!repo) {
+			throw new Error(vscode.l10n.t('Unable to find the selected base repository.'));
+		}
+		return repo.getStackCandidate(baseBranch);
+	}
+
+	protected async getStackCandidateForView(baseRemote: RemoteInfo | undefined, baseBranch: string | undefined, compareRemote: RemoteInfo | undefined, compareBranch: string | undefined): Promise<StackCandidate | undefined> {
+		try {
+			const candidate = await this.getStackCandidate(baseRemote, baseBranch, compareRemote, compareBranch);
+			if (!candidate || !baseRemote) {
+				return candidate;
+			}
+			const [url, stackMergeQueue] = await Promise.all([
+				toOpenPullRequestWebviewUri({
+					owner: baseRemote.owner,
+					repo: baseRemote.repositoryName,
+					pullRequestNumber: candidate.parentPullRequestNumber,
+				}),
+				candidate.base !== undefined
+					? this._folderRepositoryManager.mergeQueueMethodForBranch(candidate.base, baseRemote.owner, baseRemote.repositoryName)
+					: undefined,
+			]);
+			return {
+				...candidate,
+				url: url.toString(),
+				...(candidate.base !== undefined ? { baseHasMergeQueue: !!stackMergeQueue } : {}),
+			};
+		} catch (error) {
+			Logger.error(`Failed to check stack eligibility: ${formatError(error)}`, CreatePullRequestViewProvider.ID);
+			// The check can finish after the view is gone, when there is nothing left to warn about.
+			if (!this.isDisposed) {
+				void vscode.window.showWarningMessage(vscode.l10n.t('Unable to check pull request stack eligibility: {0}', formatError(error)));
+			}
+			return;
+		}
+	}
+
+	private prefetchBranches(baseRemote: RemoteInfo): void {
+		const githubRepository = this._folderRepositoryManager.findRepo(
+			repo => repo.remote.owner === baseRemote.owner && repo.remote.repositoryName === baseRemote.repositoryName,
+		);
+		if (githubRepository) {
+			githubRepository.listBranches(baseRemote.owner, baseRemote.repositoryName, undefined).catch(e => {
+				Logger.debug(`Pre-fetching branches failed: ${e}`, CreatePullRequestViewProvider.ID);
+			});
+		}
 	}
 
 
 	private async remotePicks(isBase: boolean): Promise<(vscode.QuickPickItem & { remote?: RemoteInfo })[]> {
-		const remotes = isBase ? await this._folderRepositoryManager.getActiveGitHubRemotes(await this._folderRepositoryManager.getGitHubRemotes()) : this._folderRepositoryManager.gitHubRepositories.map(repo => repo.remote);
+		const remotes = isBase ? this._folderRepositoryManager.getActiveGitHubRemotes(await this._folderRepositoryManager.getGitHubRemotes()) : this._folderRepositoryManager.gitHubRepositories.map(repo => repo.remote);
 		return remotes.map(remote => {
 			return {
 				iconPath: new vscode.ThemeIcon('repo'),
@@ -812,57 +1204,38 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		});
 	}
 
-	private async branchPicks(githubRepository: GitHubRepository, changeRepoMessage: string, isBase: boolean): Promise<(vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[]> {
-		let branches: (string | Ref)[];
-		if (isBase) {
-			// For the base, we only want to show branches from GitHub.
-			branches = await githubRepository.listBranches(githubRepository.remote.owner, githubRepository.remote.repositoryName);
-		} else {
-			// For the compare, we only want to show local branches.
-			branches = (await this._folderRepositoryManager.repository.getBranches({ remote: false })).filter(branch => branch.name);
-		}
-		// TODO: @alexr00 - Add sorting so that the most likely to be used branch (ex main or release if base) is at the top of the list.
-		const branchPicks: (vscode.QuickPickItem & { remote?: RemoteInfo, branch?: string })[] = branches.map(branch => {
-			const branchName = typeof branch === 'string' ? branch : branch.name!;
-			const pick: (vscode.QuickPickItem & { remote: RemoteInfo, branch: string }) = {
-				iconPath: new vscode.ThemeIcon('git-branch'),
-				label: branchName,
-				remote: {
-					owner: githubRepository.remote.owner,
-					repositoryName: githubRepository.remote.repositoryName
-				},
-				branch: branchName
-			};
-			return pick;
-		});
-		branchPicks.unshift({
-			kind: vscode.QuickPickItemKind.Separator,
-			label: `${githubRepository.remote.owner}/${githubRepository.remote.repositoryName}`
-		});
-		branchPicks.unshift({
-			iconPath: new vscode.ThemeIcon('repo'),
-			label: changeRepoMessage
-		});
-		return branchPicks;
-	}
-
 	private async processRemoteAndBranchResult(githubRepository: GitHubRepository, result: { remote: RemoteInfo, branch: string }, isBase: boolean) {
-		const [defaultBranch, viewerPermission] = await Promise.all([githubRepository.getDefaultBranch(), githubRepository.getViewerPermission()]);
+		let viewerPermission: ViewerPermission;
+		try {
+			viewerPermission = await githubRepository.getViewerPermission();
+		} catch (e) {
+			if (isRateLimitError(e)) {
+				vscode.window.showErrorMessage(vscode.l10n.t('GitHub API rate limit exceeded. Please wait and try again.'));
+				viewerPermission = ViewerPermission.Unknown;
+			} else {
+				throw e;
+			}
+		}
+		const defaultBranch = await githubRepository.getDefaultBranch();
 
-		commands.setContext(contexts.CREATE_PR_PERMISSIONS, viewerPermission);
 		let chooseResult: ChooseBaseRemoteAndBranchResult | ChooseCompareRemoteAndBranchResult;
 		if (isBase) {
-			const baseRemoteChanged = this.model.baseOwner !== result.remote.owner;
+			const warning = await this.existingPRMessage();
+			commands.setContext(contexts.CREATE_PR_PERMISSIONS, viewerPermission);
+			const baseRemoteChanged = this.model.baseOwner !== result.remote.owner || this.model.baseRepositoryName !== result.remote.repositoryName;
 			const baseBranchChanged = baseRemoteChanged || this.model.baseBranch !== result.branch;
-			this.model.baseOwner = result.remote.owner;
-			this.model.baseBranch = result.branch;
+			this.model.setBase(result.remote.owner, result.remote.repositoryName, result.branch);
+
+			// Save the selected base branch to recently used branches
+			this.saveRecentlyUsedBranch(result.remote.owner, result.remote.repositoryName, result.branch);
+
 			const compareBranch = await this._folderRepositoryManager.repository.getBranch(this.model.compareBranch);
 			const [mergeConfiguration, titleAndDescription, mergeQueueMethodForBranch] = await Promise.all([
 				this.getMergeConfiguration(result.remote.owner, result.remote.repositoryName),
 				this.getTitleAndDescription(compareBranch, this.model.baseBranch),
-				this._folderRepositoryManager.mergeQueueMethodForBranch(this.model.baseBranch, this.model.baseOwner, this.model.repositoryName)]);
+				this._folderRepositoryManager.mergeQueueMethodForBranch(this.model.baseBranch, this.model.baseOwner, this.model.baseRepositoryName)]);
 			let autoMergeDefault = false;
-			if (mergeConfiguration.viewerCanAutoMerge) {
+			if (mergeConfiguration?.viewerCanAutoMerge) {
 				const defaultCreateOption = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'lastUsed' | 'create' | 'createDraft' | 'createAutoMerge'>(DEFAULT_CREATE_OPTION, 'lastUsed');
 				const lastCreateMethod: { autoMerge: boolean, mergeMethod: MergeMethod | undefined, isDraft: boolean } | undefined = this._folderRepositoryManager.context.workspaceState.get<{ autoMerge: boolean, mergeMethod: MergeMethod, isDraft } | undefined>(PREVIOUS_CREATE_METHOD, undefined);
 				autoMergeDefault = (defaultCreateOption === 'lastUsed' && lastCreateMethod?.autoMerge) || (defaultCreateOption === 'createAutoMerge');
@@ -872,10 +1245,13 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				baseRemote: result.remote,
 				baseBranch: result.branch,
 				defaultBaseBranch: defaultBranch,
-				defaultMergeMethod: getDefaultMergeMethod(mergeConfiguration.mergeMethodsAvailability),
-				allowAutoMerge: mergeConfiguration.viewerCanAutoMerge,
+				defaultMergeMethod: mergeConfiguration ? getDefaultMergeMethod(mergeConfiguration.mergeMethodsAvailability) : 'merge' as MergeMethod,
+				allowAutoMerge: mergeConfiguration?.viewerCanAutoMerge ?? false,
 				baseHasMergeQueue: !!mergeQueueMethodForBranch,
-				mergeMethodsAvailability: mergeConfiguration.mergeMethodsAvailability,
+				stackCandidate: await this.getStackCandidateForView(result.remote, result.branch,
+					{ owner: this.model.compareOwner, repositoryName: this.model.compareRepositoryName }, this.model.compareBranch),
+				warning,
+				mergeMethodsAvailability: mergeConfiguration?.mergeMethodsAvailability ?? { merge: true, squash: true, rebase: true },
 				autoMergeDefault,
 				defaultTitle: titleAndDescription.title,
 				defaultDescription: titleAndDescription.description
@@ -893,12 +1269,32 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				this._folderRepositoryManager.telemetry.sendTelemetryEvent('pr.create.changedBaseBranch');
 			}
 		} else {
-			await this.changeBranch(result.branch, false);
-			chooseResult = {
-				compareRemote: result.remote,
-				compareBranch: result.branch,
-				defaultCompareBranch: defaultBranch
-			};
+			const compareBranch = await this._folderRepositoryManager.repository.getBranch(result.branch);
+			const previousOwner = this.model.compareOwner;
+			const previousBranch = this.model.compareBranch;
+			try {
+				this.model.compareOwner = result.remote.owner;
+				await this.model.setCompareBranch(result.branch);
+				const titleAndDescription = await this.getTitleAndDescription(compareBranch, this.model.baseBranch);
+				chooseResult = {
+					compareRemote: result.remote,
+					compareBranch: result.branch,
+					defaultCompareBranch: defaultBranch,
+					defaultDescription: titleAndDescription.description,
+					stackCandidate: await this.getStackCandidateForView(
+						{ owner: this.model.baseOwner, repositoryName: this.model.baseRepositoryName },
+						this.model.baseBranch, result.remote, result.branch),
+					warning: await this.existingPRMessage()
+				};
+			} catch (error) {
+				const ownerChanged = this.model.compareOwner !== previousOwner;
+				this.model.compareOwner = previousOwner;
+				if (ownerChanged || this.model.compareBranch !== previousBranch) {
+					await this.model.setCompareBranch(previousBranch);
+				}
+				throw error;
+			}
+			commands.setContext(contexts.CREATE_PR_PERMISSIONS, viewerPermission);
 			/* __GDPR__
 			"pr.create.changedCompare" : {}
 			*/
@@ -919,19 +1315,46 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		const branchPlaceholder = isBase ? vscode.l10n.t('Choose a base branch') : vscode.l10n.t('Choose a branch to merge');
 		const repositoryPlaceholder = isBase ? vscode.l10n.t('Choose a base repository') : vscode.l10n.t('Choose a repository to merge from');
 
+		let updateCounter = 0;
+		const updateItems = async (githubRepository: GitHubRepository, prefix: string | undefined) => {
+			const currentUpdate = ++updateCounter;
+			quickPick.busy = true;
+			const items = await branchPicks(githubRepository, this._folderRepositoryManager, chooseDifferentRemote, isBase, prefix);
+			if (currentUpdate === updateCounter) {
+				quickPick.items = items;
+				quickPick.busy = false;
+			}
+		};
+		const debounced = debounce(updateItems, 300);
+		let onDidChangeValueDisposable: vscode.Disposable | undefined;
+		const addValueChangeListener = () => {
+			if (githubRepository && !onDidChangeValueDisposable) {
+				onDidChangeValueDisposable = quickPick.onDidChangeValue(async value => {
+					return debounced(githubRepository!, value);
+				});
+			}
+		};
+		addValueChangeListener();
+
 		quickPick.placeholder = githubRepository ? branchPlaceholder : remotePlaceholder;
 		quickPick.show();
 		quickPick.busy = true;
-		quickPick.items = githubRepository ? await this.branchPicks(githubRepository, chooseDifferentRemote, isBase) : await this.remotePicks(isBase);
-		const activeItem = message.args.currentBranch ? quickPick.items.find(item => item.branch === message.args.currentBranch) : undefined;
-		quickPick.activeItems = activeItem ? [activeItem] : [];
-		quickPick.busy = false;
+		if (githubRepository) {
+			// Show cached branches immediately if available, then refresh in the background
+			const cached = cachedBranchPicks(githubRepository, this._folderRepositoryManager, chooseDifferentRemote, isBase);
+			if (cached) {
+				quickPick.items = cached;
+				const activeItem = message.args.currentBranch ? quickPick.items.find(item => item.branch === message.args.currentBranch) : undefined;
+				quickPick.activeItems = activeItem ? [activeItem] : [];
+			}
+		}
+		// Register event handlers before awaiting async operations to avoid missing early user interactions
 		const remoteAndBranch: Promise<{ remote: RemoteInfo, branch: string } | undefined> = new Promise((resolve) => {
 			quickPick.onDidAccept(async () => {
-				if (quickPick.selectedItems.length === 0) {
+				const selectedPick = quickPick.selectedItems[0] ?? quickPick.activeItems[0];
+				if (!selectedPick) {
 					return;
 				}
-				const selectedPick = quickPick.selectedItems[0];
 				if (selectedPick.label === chooseDifferentRemote) {
 					quickPick.busy = true;
 					quickPick.items = await this.remotePicks(isBase);
@@ -941,7 +1364,8 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 					const selectedRemote = selectedPick as vscode.QuickPickItem & { remote: RemoteInfo };
 					quickPick.busy = true;
 					githubRepository = this._folderRepositoryManager.findRepo(repo => repo.remote.owner === selectedRemote.remote.owner && repo.remote.repositoryName === selectedRemote.remote.repositoryName)!;
-					quickPick.items = await this.branchPicks(githubRepository, chooseDifferentRemote, isBase);
+					await updateItems(githubRepository, undefined);
+					addValueChangeListener();
 					quickPick.placeholder = branchPlaceholder;
 					quickPick.busy = false;
 				} else if (selectedPick.branch && selectedPick.remote) {
@@ -951,86 +1375,51 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 			});
 		});
 		const hidePromise = new Promise<void>((resolve) => quickPick.onDidHide(() => resolve()));
+		if (githubRepository) {
+			await updateItems(githubRepository, undefined);
+		} else {
+			quickPick.items = await this.remotePicks(isBase);
+		}
+		const activeItem = message.args.currentBranch ? quickPick.items.find(item => item.branch === message.args.currentBranch) : undefined;
+		quickPick.activeItems = activeItem ? [activeItem] : [];
+		quickPick.busy = false;
 		const result = await Promise.race([remoteAndBranch, hidePromise]);
 		if (!result || !githubRepository) {
 			quickPick.hide();
 			quickPick.dispose();
+			onDidChangeValueDisposable?.dispose();
 			return;
 		}
 
 		quickPick.busy = true;
-		const chooseResult = await this.processRemoteAndBranchResult(githubRepository, result, isBase);
-
-		quickPick.hide();
-		quickPick.dispose();
-		return this._replyMessage(message, chooseResult);
-	}
-
-	private async findIssueContext(commits: string[]): Promise<{ content: string, reference: string }[] | undefined> {
-		const issues: Promise<{ content: string, reference: string } | undefined>[] = [];
-		for (const commit of commits) {
-			const tryParse = parseIssueExpressionOutput(commit.match(ISSUE_OR_URL_EXPRESSION));
-			if (tryParse) {
-				const owner = tryParse.owner ?? this.model.baseOwner;
-				const name = tryParse.name ?? this.model.repositoryName;
-				issues.push(new Promise(resolve => {
-					this._folderRepositoryManager.resolveIssue(owner, name, tryParse.issueNumber).then(issue => {
-						if (issue) {
-							resolve({ content: `${issue.title}\n${issue.body}`, reference: getIssueNumberLabelFromParsed(tryParse) });
-						} else {
-							resolve(undefined);
-						}
-					}).catch(() => resolve(undefined));
-				}));
-			}
+		try {
+			const chooseResult = await this.processRemoteAndBranchResult(githubRepository, result, isBase);
+			await this._replyMessage(message, chooseResult);
+		} catch (error) {
+			Logger.error(`Failed to change pull request branch: ${formatError(error)}`, CreatePullRequestViewProvider.ID);
+			await this._throwError(message, formatError(error));
+		} finally {
+			quickPick.hide();
+			quickPick.dispose();
+			onDidChangeValueDisposable?.dispose();
 		}
-		if (issues.length) {
-			return (await Promise.all(issues)).filter(issue => !!issue) as { content: string, reference: string }[];
-		}
-		return undefined;
 	}
 
 	private async getCommitsAndPatches(): Promise<{ commitMessages: string[], patches: { patch: string, fileUri: string, previousFileUri?: string }[] }> {
-		let commitMessages: string[];
-		let patches: ({ patch: string, fileUri: string, previousFileUri?: string } | undefined)[] | undefined;
-		if (await this.model.getCompareHasUpstream()) {
-			[commitMessages, patches] = await Promise.all([
-				this.model.gitHubCommits().then(rawCommits => rawCommits.map(commit => commit.commit.message)),
-				this.model.gitHubFiles().then(rawPatches => rawPatches?.map(file => {
-					if (!file.patch) {
-						return;
-					}
-					const fileUri = vscode.Uri.joinPath(this._folderRepositoryManager.repository.rootUri, file.filename).toString();
-					const previousFileUri = file.previous_filename ? vscode.Uri.joinPath(this._folderRepositoryManager.repository.rootUri, file.previous_filename).toString() : undefined;
-					return { patch: file.patch, fileUri, previousFileUri };
-				}))]);
-		} else {
-			[commitMessages, patches] = await Promise.all([
-				this.model.gitCommits().then(rawCommits => rawCommits.filter(commit => commit.parents.length === 1).map(commit => commit.message)),
-				Promise.all((await this.model.gitFiles()).map(async (file) => {
-					return {
-						patch: await this._folderRepositoryManager.repository.diffBetween(this.model.baseBranch, this.model.compareBranch, file.uri.fsPath),
-						fileUri: file.uri.toString(),
-					};
-				}))]);
-		}
-		const filteredPatches: { patch: string, fileUri: string, previousFileUri?: string }[] =
-			patches?.filter<{ patch: string, fileUri: string, previousFileUri?: string }>((patch): patch is { patch: string, fileUri: string, previousFileUri?: string } => !!patch) ?? [];
-		return { commitMessages, patches: filteredPatches };
+		return this.model.getCommitsAndPatches();
 	}
 
 	private lastGeneratedTitleAndDescription: { title?: string, description?: string, providerTitle: string } | undefined;
 	private async getTitleAndDescriptionFromProvider(token: vscode.CancellationToken, searchTerm?: string) {
 		return CreatePullRequestViewProvider.withProgress(async () => {
 			try {
-				const templatePromise = this.getPullRequestTemplate(); // Fetch in parallel
+				const templatePromise = this.getPullRequestTemplate(this.model.compareBranch, this.model.baseBranch); // Fetch in parallel
 				const { commitMessages, patches } = await this.getCommitsAndPatches();
-				const issues = await this.findIssueContext(commitMessages);
+				const issues = await this.model.findIssueContext(commitMessages);
 				const template = await templatePromise;
 
 				const provider = this._folderRepositoryManager.getTitleAndDescriptionProvider(searchTerm);
-				const result = await provider?.provider.provideTitleAndDescription({ commitMessages, patches, issues, template }, token);
-
+				const result = await provider?.provider.provideTitleAndDescription({ commitMessages, patches, issues, template, compareBranch: this.model.compareBranch }, token);
 				if (provider) {
 					this.lastGeneratedTitleAndDescription = { ...result, providerTitle: provider.title };
 					/* __GDPR__
@@ -1139,6 +1528,53 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 		}
 	}
 
+	/**
+	 * Pushes the commits of the compare branch to the remote it tracks. Without permission to push to that remote,
+	 * the user is offered to fork the repository, and the commits are pushed to the fork instead.
+	 * @returns The repository that the commits were pushed to when it isn't the one the branch tracks, such as a fork,
+	 * or undefined if the commits weren't pushed.
+	 */
+	private async pushCommits(remoteName: string, compareBranchName: string): Promise<{ headRemote?: GitHubRemote } | undefined> {
+		const trackedRemote = this._folderRepositoryManager.findRepo(byRemoteName(remoteName))?.remote;
+		const pushRemote = trackedRemote ? await this._folderRepositoryManager.getPushRemote(trackedRemote) : undefined;
+		if (!trackedRemote || !pushRemote) {
+			await this._folderRepositoryManager.repository.push(remoteName, compareBranchName);
+			return {};
+		}
+
+		const pushedTo = await this._folderRepositoryManager.publishBranch(pushRemote, compareBranchName);
+		if (!pushedTo) {
+			return undefined;
+		}
+		const isTrackedRepository = (compareIgnoreCase(pushedTo.owner, trackedRemote.owner) === 0) && (compareIgnoreCase(pushedTo.repositoryName, trackedRemote.repositoryName) === 0);
+		return { headRemote: isTrackedRepository ? undefined : pushedTo };
+	}
+
+	/**
+	 * The ahead count of a branch is relative to its upstream, but the branch is pushed to the remote branch with the same name.
+	 * When the upstream is a different branch (ex. the branch was created with `git switch -c feature origin/main`),
+	 * the unpushed commits are the ones that aren't on the remote branch with the same name.
+	 */
+	private async getUnpushedCommitCount(branchName: string, branch: Branch, upstream: UpstreamRef): Promise<number> {
+		if (upstream.name === branchName) {
+			return branch.ahead ?? 0;
+		}
+		const repository = this._folderRepositoryManager.repository;
+		const remoteBranchRef = `refs/remotes/${upstream.remote}/${branchName}`;
+		try {
+			await repository.fetch(upstream.remote, branchName);
+			const remoteBranch = await repository.getBranch(remoteBranchRef);
+			if (remoteBranch.commit === branch.commit) {
+				return 0;
+			}
+			return (await repository.log({ range: `${remoteBranchRef}..refs/heads/${branchName}` })).length;
+		} catch (e) {
+			// The branch hasn't been pushed yet, so all the commits that are ahead of the upstream are unpushed.
+			Logger.debug(`Unable to compare ${branchName} with ${remoteBranchRef}: ${formatError(e)}`, CreatePullRequestViewProvider.ID);
+			return branch.ahead ?? 0;
+		}
+	}
+
 	private checkGeneratedTitleAndDescription(title: string, description: string) {
 		if (!this.lastGeneratedTitleAndDescription) {
 			return;
@@ -1195,12 +1631,97 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 				let totalIncrement = 0;
 				progress.report({ message: vscode.l10n.t('Checking for upstream branch'), increment: totalIncrement });
 				let createdPR: PullRequestModel | undefined = undefined;
+				let stackAdditionFailed = false;
+				let stackAutoMergeMethod: MergeMethod | undefined;
+				// Auto-merge for a stacked pull request is enabled for the stack once the pull request is in it.
+				const detailsMessage = message.args.addToStack ? { ...message, args: { ...message.args, autoMerge: false } } : message;
 				try {
-					const compareOwner = message.args.compareOwner;
-					const compareRepositoryName = message.args.compareRepo;
+					let stackCandidate: StackCandidate | undefined;
+					let stackParentWithAutoMerge: PullRequestModel | undefined;
+					if (message.args.addToStack) {
+						stackCandidate = await this.getStackCandidate(
+							{ owner: message.args.owner, repositoryName: message.args.repo }, message.args.base,
+							{ owner: message.args.compareOwner, repositoryName: message.args.compareRepo }, message.args.compareBranch);
+						if (!stackCandidate || stackCandidate.parentPullRequestNumber !== message.args.stackParentPullRequest
+							|| stackCandidate.stackNumber !== message.args.stackNumber) {
+							throw new Error(vscode.l10n.t('The selected base branch is no longer at the top of a pull request stack. Refresh and try again.'));
+						}
+						const baseRepo = await this._folderRepositoryManager.createGitHubRepositoryFromOwnerName(message.args.owner, message.args.repo);
+						const stackParent = await baseRepo?.getPullRequest(stackCandidate.parentPullRequestNumber, 'createPullRequest');
+						if (!stackParent) {
+							throw new Error(vscode.l10n.t('Unable to load pull request #{0}.', stackCandidate.parentPullRequestNumber));
+						}
+						if (message.args.autoMerge) {
+							// The new pull request is the top of the stack, so its auto-merge covers the parent too.
+							stackAutoMergeMethod = message.args.autoMergeMethod ?? 'merge';
+						} else {
+							const autoMergeChoice = await chooseStackAutoMerge([stackParent]);
+							if (!autoMergeChoice) {
+								progress.report({ message: vscode.l10n.t('Pull request cancelled'), increment: 100 - totalIncrement });
+								return;
+							}
+							stackAutoMergeMethod = autoMergeChoice.stackAutoMergeMethod;
+						}
+						stackParentWithAutoMerge = stackParent.autoMerge ? stackParent : undefined;
+					}
+					let compareOwner = message.args.compareOwner;
+					let compareRepositoryName = message.args.compareRepo;
 					const compareBranchName = message.args.compareBranch;
 					const compareGithubRemoteName = `${compareOwner}/${compareRepositoryName}`;
-					const compareBranch = await this._folderRepositoryManager.repository.getBranch(compareBranchName);
+					let compareBranch = await this._folderRepositoryManager.repository.getBranch(compareBranchName);
+
+					// Fetch upstream to get accurate ahead/behind count
+					if (compareBranch.upstream) {
+						await this._folderRepositoryManager.repository.fetch(compareBranch.upstream.remote, compareBranch.upstream.name);
+						// Re-fetch branch info after fetch to get accurate ahead count
+						compareBranch = await this._folderRepositoryManager.repository.getBranch(compareBranchName);
+					}
+
+					// Check for unpushed commits when there's an upstream
+					const commitCount = compareBranch.upstream ? await this.getUnpushedCommitCount(compareBranchName, compareBranch, compareBranch.upstream) : 0;
+					if (compareBranch.upstream && commitCount > 0) {
+						const pushCommits = vscode.l10n.t('Push Commits');
+						const continueWithoutPushing = vscode.l10n.t('Continue Without Pushing');
+						const messageResult = await vscode.window.showInformationMessage(
+							vscode.l10n.t({
+								message: 'You have {0} unpushed commit(s) on \'{1}\'.\n\nDo you want to push them before creating the pull request?',
+								comment: ['{0} is the number of commits, {1} is the branch name'],
+								args: [commitCount, compareBranchName]
+							}),
+							{ modal: true },
+							pushCommits,
+							continueWithoutPushing
+						);
+						if (messageResult === pushCommits) {
+							progress.report({ message: vscode.l10n.t('Pushing commits'), increment: 10 });
+							totalIncrement += 10;
+							const pushResult = await this.pushCommits(compareBranch.upstream.remote, compareBranchName);
+							if (!pushResult) {
+								progress.report({ message: vscode.l10n.t('Pull request cancelled'), increment: 100 - totalIncrement });
+								return;
+							}
+							if (pushResult.headRemote) {
+								// The commits were pushed to another repository than the one the branch tracks, such as a fork,
+								// which becomes the head of the pull request.
+								compareOwner = pushResult.headRemote.owner;
+								compareRepositoryName = pushResult.headRemote.repositoryName;
+								// Also select it in the view, so that retrying after a failed create doesn't use the
+								// original repository, which also has this branch, as the head.
+								if (compareIgnoreCase(compareRepositoryName, this.model.compareRepositoryName) === 0) {
+									this.model.compareOwner = compareOwner;
+									// The model change only reaches the view after looking up existing and stacked pull requests,
+									// which a retry could beat.
+									await this._postMessage({ command: 'pr.initialize', params: { compareRemote: serializeRemoteInfo(pushResult.headRemote) } });
+								}
+							}
+						} else if (messageResult !== continueWithoutPushing) {
+							// User cancelled (clicked X or pressed Escape)
+							progress.report({ message: vscode.l10n.t('Pull request cancelled'), increment: 100 - totalIncrement });
+							return;
+						}
+						// If continueWithoutPushing was selected, just continue with PR creation
+					}
+
 					let headRepo = compareBranch.upstream ? this._folderRepositoryManager.findRepo((githubRepo) => {
 						return (githubRepo.remote.owner === compareOwner) && (githubRepo.remote.repositoryName === compareRepositoryName);
 					}) : undefined;
@@ -1259,7 +1780,32 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 					if (!createdPR) {
 						this._throwError(message, vscode.l10n.t('There must be a difference in commits to create a pull request.'));
 					} else {
-						await this.postCreate(message, createdPR);
+						// Save the base branch to recently used branches after successful PR creation
+						this.saveRecentlyUsedBranch(message.args.owner, message.args.repo, message.args.base);
+						let postCreateError: unknown;
+						try {
+							await this.postCreate(detailsMessage, createdPR);
+						} catch (error) {
+							postCreateError = error;
+							Logger.error(`Failed to set pull request details: ${formatError(error)}`, CreatePullRequestViewProvider.ID);
+						}
+						if (stackCandidate) {
+							const candidate = stackCandidate;
+							const created = createdPR;
+							try {
+								await stackWithoutAutoMerge(stackParentWithAutoMerge ? [stackParentWithAutoMerge] : [],
+									() => created.githubRepository.addPullRequestToStack(candidate, created.number));
+							} catch (error) {
+								stackAdditionFailed = true;
+								throw error;
+							}
+							if (stackAutoMergeMethod) {
+								await enableAutoMergeForStack(createdPR, stackAutoMergeMethod, [candidate.parentPullRequestNumber, createdPR.number]);
+							}
+						}
+						if (postCreateError) {
+							throw postCreateError;
+						}
 					}
 				} catch (e) {
 					if (!createdPR) {
@@ -1271,10 +1817,14 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 					} else {
 						if ((e as Error).message === 'GraphQL error: ["Pull request Pull request is in unstable status"]') {
 							// This error can happen if the PR isn't fully created by the time we try to set properties on it. Try again.
-							await this.postCreate(message, createdPR);
+							await this.postCreate(detailsMessage, createdPR);
 						}
 						// All of these errors occur after the PR is created, so the error is not critical.
-						vscode.window.showErrorMessage(vscode.l10n.t('There was an error creating the pull request: {0}', (e as Error).message));
+						vscode.window.showErrorMessage(!stackAdditionFailed
+							? vscode.l10n.t('There was an error creating the pull request: {0}', (e as Error).message)
+							: stackAutoMergeMethod
+								? vscode.l10n.t('Pull request #{0} was created but could not be added to its stack, so auto-merge was not enabled for it: {1}', createdPR.number, formatError(e))
+								: vscode.l10n.t('Pull request #{0} was created but could not be added to its stack: {1}', createdPR.number, formatError(e)));
 					}
 				} finally {
 					commands.setContext(contexts.CREATING, false);
@@ -1330,6 +1880,9 @@ export class CreatePullRequestViewProvider extends BaseCreatePullRequestViewProv
 
 			case 'pr.cancelGenerateTitleAndDescription':
 				return this.cancelGenerateTitleAndDescription();
+
+			case 'pr.changeTemplate':
+				return this.changeTemplate(message);
 
 			case 'pr.preReview':
 				return this.preReview(message);

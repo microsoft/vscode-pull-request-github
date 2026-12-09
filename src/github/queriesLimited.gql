@@ -100,6 +100,15 @@ fragment IssueBase on Issue {
 		}
 		url
 	}
+	projectItems(first: 100) @include(if: $includeProjects) {
+		nodes {
+			id
+			project {
+				title
+				id
+			}
+		}
+	}
 }
 
 fragment IssueFragment on Issue {
@@ -171,6 +180,15 @@ fragment PullRequestFragment on PullRequest {
 		totalCount
 	}
 	...Reactable
+	projectItems(first: 100) @include(if: $includeProjects) {
+		nodes {
+			id
+			project {
+				title
+				id
+			}
+		}
+	}
 	comments(first: 1) {
 		totalCount
 	}
@@ -206,6 +224,15 @@ fragment PullRequestFragment on PullRequest {
 		}
 		url
 	}
+	closingIssuesReferences(first: 50) {
+		nodes {
+			databaseId
+			number
+			title
+			state
+			url
+		}
+	}
 	merged
 	mergeable
 	mergeStateStatus
@@ -230,7 +257,7 @@ fragment PullRequestFragment on PullRequest {
 	}
 }
 
-query Issue($owner: String!, $name: String!, $number: Int!) {
+query Issue($owner: String!, $name: String!, $number: Int!, $includeProjects: Boolean! = false) {
 	repository(owner: $owner, name: $name) {
 		issue(number: $number) {
 			...IssueFragment
@@ -241,7 +268,7 @@ query Issue($owner: String!, $name: String!, $number: Int!) {
 	}
 }
 
-query IssueWithComments($owner: String!, $name: String!, $number: Int!) {
+query IssueWithComments($owner: String!, $name: String!, $number: Int!, $includeProjects: Boolean! = false) {
 	repository(owner: $owner, name: $name) {
 		issue(number: $number) {
 			...IssueWithCommentsFragment
@@ -252,7 +279,7 @@ query IssueWithComments($owner: String!, $name: String!, $number: Int!) {
 	}
 }
 
-query Issues($query: String!) {
+query Issues($query: String!, $includeProjects: Boolean! = false) {
 	search(first: 100, type: ISSUE, query: $query) {
 		issueCount
 		pageInfo {
@@ -270,7 +297,7 @@ query Issues($query: String!) {
 	}
 }
 
-query PullRequest($owner: String!, $name: String!, $number: Int!) {
+query PullRequest($owner: String!, $name: String!, $number: Int!, $includeProjects: Boolean! = false) {
 	repository(owner: $owner, name: $name) {
 		pullRequest(number: $number) {
 			...PullRequestFragment
@@ -281,8 +308,13 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {
 	}
 }
 
-query PullRequestForHead($owner: String!, $name: String!, $headRefName: String!) {
+query PullRequestForHead($owner: String!, $name: String!, $headRefName: String!, $includeProjects: Boolean! = false) {
 	repository(owner: $owner, name: $name) {
+		openPullRequests: pullRequests(first: 3, headRefName: $headRefName, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
+			nodes {
+				...PullRequestFragment
+			}
+		}
 		pullRequests(first: 3, headRefName: $headRefName, orderBy: { field: CREATED_AT, direction: DESC }) {
 			nodes {
 				...PullRequestFragment
@@ -641,7 +673,7 @@ query LatestIssueUpdates($owner: String!, $name: String!, $number: Int!, $since:
 	}
 }
 
-mutation CreatePullRequest($input: CreatePullRequestInput!) {
+mutation CreatePullRequest($input: CreatePullRequestInput!, $includeProjects: Boolean! = false) {
 	createPullRequest(input: $input) {
 		pullRequest {
 			...PullRequestFragment
@@ -649,7 +681,7 @@ mutation CreatePullRequest($input: CreatePullRequestInput!) {
 	}
 }
 
-mutation RevertPullRequest($input: RevertPullRequestInput!) {
+mutation RevertPullRequest($input: RevertPullRequestInput!, $includeProjects: Boolean! = false) {
 	revertPullRequest(input: $input) {
 		revertPullRequest {
 			...PullRequestFragment

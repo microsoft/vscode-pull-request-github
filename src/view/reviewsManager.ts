@@ -51,6 +51,15 @@ export class ReviewsManager extends Disposable {
 		return this._reviewManagers;
 	}
 
+	async clearForAuthChange(): Promise<void> {
+		this._prsTreeDataProvider.clear();
+		await Promise.all(this._reviewManagers.map(reviewManager => reviewManager.clearForAuthChange()));
+	}
+
+	refreshPullRequestsTree(reset: boolean = false): void {
+		this._prsTreeDataProvider.refreshAll(reset);
+	}
+
 	private registerListeners(): void {
 		this._register(vscode.workspace.onDidChangeConfiguration(async e => {
 			if (e.affectsConfiguration('githubPullRequests.showInSCM')) {
@@ -64,10 +73,27 @@ export class ReviewsManager extends Disposable {
 				}
 
 				this._prsTreeDataProvider.dispose();
-				this._prsTreeDataProvider = this._register(new PullRequestsTreeDataProvider(this._prsTreeModel, this._telemetry, this._context, this._reposManager, this._copilotManager));
+				this._prsTreeDataProvider = this._register(new PullRequestsTreeDataProvider(this._prsTreeModel, this._telemetry, this._context, this._reposManager));
 				this._prsTreeDataProvider.initialize(this._reviewManagers.map(manager => manager.reviewModel), this._notificationsManager);
 			}
 		}));
+
+		this._register(this._reposManager.onDidChangeFolderRepositories(changed => {
+			if (!changed.added) {
+				this.removeOrphanedReviewManagers();
+			}
+		}));
+	}
+
+	private removeOrphanedReviewManagers(): void {
+		const folderManagerUris = new Set(this._reposManager.folderManagers.map(m => m.repository.rootUri.toString()));
+		for (let i = this._reviewManagers.length - 1; i >= 0; i--) {
+			const manager = this._reviewManagers[i];
+			if (!folderManagerUris.has(manager.repository.rootUri.toString())) {
+				this._reviewManagers.splice(i, 1);
+				manager.dispose();
+			}
+		}
 	}
 
 	async provideTextDocumentContent(uri: vscode.Uri): Promise<string | undefined> {
@@ -103,7 +129,7 @@ export class ReviewsManager extends Disposable {
 		);
 		if (reviewManagerIndex >= 0) {
 			const manager = this._reviewManagers[reviewManagerIndex];
-			this._reviewManagers.splice(reviewManagerIndex);
+			this._reviewManagers.splice(reviewManagerIndex, 1);
 			manager.dispose();
 		}
 	}
@@ -215,4 +241,3 @@ async function handleUncommittedChanges(repository: Repository): Promise<boolean
 		return false;
 	}
 }
-
