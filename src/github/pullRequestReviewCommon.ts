@@ -7,10 +7,11 @@
 import * as vscode from 'vscode';
 import { addAttestationCommit } from './attestationCommit';
 import { FolderRepositoryManager } from './folderRepositoryManager';
-import { GithubItemStateEnum, IAccount, isITeam, ITeam, MergeMethod, PullRequestMergeability, reviewerId, ReviewState } from './interface';
+import { GithubItemStateEnum, IAccount, isITeam, ITeam, MergeMethod, MergeQueueEntry, PullRequestMergeability, reviewerId, ReviewState } from './interface';
 import { BranchInfo } from './pullRequestGitHelper';
 import { PullRequestModel } from './pullRequestModel';
-import { ConvertToDraftReply, MergeStackArgs, PullRequest, ReadyForReviewReply, ReviewType, StackMergeResult, SubmitReviewReply } from './views';
+import { ConvertToDraftReply, MergeStackArgs, OpenCheckDetailsArgs, PullRequest, ReadyForReviewReply, ReviewType, StackMergeResult, SubmitReviewReply } from './views';
+import { openWithDefaultExternalOpener } from '../common/externalUri';
 import Logger from '../common/logger';
 import { DEFAULT_DELETION_METHOD, DELETE_BRANCH_AFTER_MERGE, PR_SETTINGS_NAMESPACE, SELECT_LOCAL_BRANCH, SELECT_REMOTE, SELECT_WORKTREE } from '../common/settingKeys';
 import { CommitEvent, ReviewEvent, TimelineEvent } from '../common/timelineEvent';
@@ -194,7 +195,12 @@ export namespace PullRequestReviewCommon {
 			userReviewers.push(targetReviewer.reviewer);
 		}
 
-		await ctx.item.requestReview(userReviewers, teamReviewers, true);
+		try {
+			await ctx.item.requestReview(userReviewers, teamReviewers, true);
+		} catch (e) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Re-requesting review failed. {0}', formatError(e)));
+			return ctx.throwError(message, formatError(e));
+		}
 		if (targetReviewer) {
 			targetReviewer.state = 'REQUESTED';
 		}
@@ -213,6 +219,58 @@ export namespace PullRequestReviewCommon {
 		} finally {
 			// Complete webview promise so that button becomes enabled again
 			ctx.replyMessage(message, {});
+		}
+	}
+
+	export async function enqueue(ctx: ReviewContext, message: IRequestMessage<void>): Promise<void> {
+		let result: MergeQueueEntry | undefined;
+		try {
+			result = await ctx.item.enqueuePullRequest();
+		} catch (e) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Adding the pull request to the merge queue failed. {0}', formatError(e)));
+			return ctx.throwError(message, formatError(e));
+		}
+
+		const deleteBranchAfterMerge = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(DELETE_BRANCH_AFTER_MERGE, false);
+		if (deleteBranchAfterMerge && result) {
+			// For merge queues, only delete the local branch since the PR isn't merged yet
+			try {
+				await autoDeleteLocalBranchAfterEnqueue(ctx.folderRepositoryManager, ctx.item);
+			} catch (e) {
+				Logger.appendLine(`Auto-delete local branch after enqueue failed: ${formatError(e)}`, 'PullRequestReviewCommon');
+				void vscode.window.showWarningMessage(vscode.l10n.t('Auto-deleting the local branch after enqueueing to the merge queue failed.'));
+			}
+		}
+
+		ctx.replyMessage(message, { mergeQueueEntry: result });
+	}
+
+	export async function dequeue(ctx: ReviewContext, message: IRequestMessage<void>): Promise<void> {
+		let isDequeued: boolean;
+		try {
+			isDequeued = await ctx.item.dequeuePullRequest();
+		} catch (e) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Removing the pull request from the merge queue failed. {0}', formatError(e)));
+			return ctx.throwError(message, formatError(e));
+		}
+		ctx.replyMessage(message, isDequeued);
+	}
+
+	/**
+	 * Opens the details of a check in the browser. Checks without details of their own link to the pull request, which
+	 * the extension's link opener would otherwise open in the overview that the check is shown in.
+	 */
+	export async function openCheckDetails(ctx: ReviewContext, message: IRequestMessage<OpenCheckDetailsArgs>): Promise<void> {
+		try {
+			const uri = vscode.Uri.parse(message.args.url, true);
+			if (uri.scheme !== 'http' && uri.scheme !== 'https') {
+				throw new Error(`Check details must be a web page, not ${uri.scheme}.`);
+			}
+			await openWithDefaultExternalOpener(uri);
+			ctx.replyMessage(message, {});
+		} catch (e) {
+			Logger.error(`Opening check details failed: ${formatError(e)}`, 'PullRequestReviewCommon');
+			ctx.throwError(message, formatError(e));
 		}
 	}
 
@@ -375,8 +433,7 @@ export namespace PullRequestReviewCommon {
 
 	export async function deleteBranch(folderRepositoryManager: FolderRepositoryManager, item: PullRequestModel, remoteBranchDeletedOnMerge = false): Promise<{ isReply: boolean, message: any }> {
 		const branchInfo = await folderRepositoryManager.getBranchNameForPullRequest(item);
-		const actions: (vscode.MessageItem & SelectedAction)[] = [];
-		const cleanupDetails: string[] = [];
+		const actions: (vscode.QuickPickItem & SelectedAction)[] = [];
 		const defaultBranch = await folderRepositoryManager.getPullRequestRepositoryDefaultBranch(item);
 
 		if (item.isResolved()) {
@@ -386,51 +443,56 @@ export namespace PullRequestReviewCommon {
 			const isDefaultBranch = defaultBranch === item.head.ref;
 			if (!isDefaultBranch && !item.isRemoteHeadDeleted && !remoteBranchDeletedOnMerge) {
 				const remoteBranch = headRepo ? `${headRepo.remote.remoteName}/${branchHeadRef}` : branchHeadRef;
-				const remoteRepository = item.head.repositoryCloneUrl.toString() ??
-					`${item.remote.normalizedHost}/${item.head.repositoryCloneUrl.owner}/${item.head.repositoryCloneUrl.repositoryName}`;
 				actions.push({
-					title: vscode.l10n.t('Delete Remote Branch'),
+					label: vscode.l10n.t('Delete remote branch {0}', remoteBranch),
+					description: `${item.remote.normalizedHost}/${item.head.repositoryCloneUrl.owner}/${item.head.repositoryCloneUrl.repositoryName}`,
 					type: 'remoteHead',
+					picked: true,
 				});
-				cleanupDetails.push(
-					vscode.l10n.t('Remote branch: {0}', remoteBranch),
-					vscode.l10n.t('Remote repository: {0}', remoteRepository),
-				);
 			}
 		}
 
 		if (branchInfo) {
+			const preferredLocalBranchDeletionMethod = vscode.workspace
+				.getConfiguration(PR_SETTINGS_NAMESPACE)
+				.get<boolean>(`${DEFAULT_DELETION_METHOD}.${SELECT_LOCAL_BRANCH}`);
 			actions.push({
-				title: vscode.l10n.t('Delete Local Branch'),
+				label: vscode.l10n.t('Delete local branch {0}', branchInfo.branch),
 				type: 'local',
+				picked: !!preferredLocalBranchDeletionMethod,
 			});
-			cleanupDetails.push(vscode.l10n.t('Local branch: {0}', branchInfo.branch));
+
+			const preferredRemoteDeletionMethod = vscode.workspace
+				.getConfiguration(PR_SETTINGS_NAMESPACE)
+				.get<boolean>(`${DEFAULT_DELETION_METHOD}.${SELECT_REMOTE}`);
 
 			if (branchInfo.remote && branchInfo.createdForPullRequest && !branchInfo.remoteInUse) {
 				actions.push({
-					title: vscode.l10n.t('Delete Remote'),
+					label: vscode.l10n.t('Delete remote {0}, which is no longer used by any other branch', branchInfo.remote),
 					type: 'remote',
+					picked: !!preferredRemoteDeletionMethod,
 				});
-				cleanupDetails.push(vscode.l10n.t('Unused Git remote: {0}', branchInfo.remote));
 			}
 
 			const worktreePath = folderRepositoryManager.getWorktreeForBranch(branchInfo.branch);
 			if (worktreePath && !isWorktreeInWorkspace(worktreePath)) {
+				const preferredWorktreeDeletion = vscode.workspace
+					.getConfiguration(PR_SETTINGS_NAMESPACE)
+					.get<boolean>(`${DEFAULT_DELETION_METHOD}.${SELECT_WORKTREE}`);
 				actions.push({
-					title: vscode.l10n.t('Remove Worktree'),
+					label: vscode.l10n.t('Remove worktree {0}', worktreePath.fsPath),
 					type: 'worktree',
 					worktreePath: worktreePath.fsPath,
+					picked: !!preferredWorktreeDeletion,
 				});
-				cleanupDetails.push(vscode.l10n.t('Worktree: {0}', worktreePath.fsPath));
 			}
 		}
 
 		if (vscode.env.remoteName === 'codespaces') {
 			actions.push({
-				title: vscode.l10n.t('Suspend Codespace'),
+				label: vscode.l10n.t('Suspend Codespace'),
 				type: 'suspend'
 			});
-			cleanupDetails.push(vscode.l10n.t('Codespace: current Codespace'));
 		}
 
 		if (!actions.length) {
@@ -447,28 +509,13 @@ export namespace PullRequestReviewCommon {
 			};
 		}
 
-		const options: (vscode.MessageItem & { actions: SelectedAction[] })[] = actions.map(action => ({
-			title: action.title,
-			actions: [action],
-		}));
-		const deletionActions = actions.filter(action => action.type !== 'suspend');
-		if (deletionActions.length > 1) {
-			options.unshift({ title: vscode.l10n.t('Delete All'), actions: deletionActions });
-		}
-		const selectedOption = await vscode.window.showWarningMessage(
-			vscode.l10n.t('Choose what to delete for Pull Request #{0}', item.number),
-			{
-				modal: true,
-				detail: vscode.l10n.t(
-					'Choose an action below to clean up the resources associated with this pull request.\n\n{0}',
-					cleanupDetails.join('\n'),
-				)
-			},
-			...options,
-		);
+		const selectedActions = await vscode.window.showQuickPick(actions, {
+			canPickMany: true,
+			ignoreFocusOut: true,
+		});
 
-		if (selectedOption) {
-			const deletedBranchTypes: string[] = await performBranchDeletion(folderRepositoryManager, item, defaultBranch, branchInfo!, selectedOption.actions);
+		if (selectedActions) {
+			const deletedBranchTypes: string[] = await performBranchDeletion(folderRepositoryManager, item, defaultBranch, branchInfo!, selectedActions);
 
 			return {
 				isReply: false,

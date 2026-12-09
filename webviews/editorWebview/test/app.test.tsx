@@ -15,7 +15,7 @@ import { IssuePreview, PullRequestPreview } from '../../../src/github/views';
 import { PRContext, default as PullRequestContext } from '../../common/context';
 import { vscode } from '../../common/message';
 import { Root } from '../app';
-import { Overview, OverviewPreview } from '../overview';
+import { Overview, OverviewPreview, singleColumnLayoutQuery } from '../overview';
 
 describe('Root', function () {
 	let sinon: SinonSandbox;
@@ -163,11 +163,35 @@ describe('Root', function () {
 			</PullRequestContext.Provider>,
 		);
 		out.container.querySelector('.overview-title h2 a')!.removeAttribute('data-vscode-context');
+		// The preview has no controls, so it has no chevron to collapse the description.
+		out.container.querySelector('#description .comment-chevron')!.remove();
 		assert.deepStrictEqual(selectors.map(selector => out.container.querySelector(selector)!.outerHTML), previewMarkup);
 	});
 
+	it('shows the description collapsed in the preview when the last one was collapsed', function () {
+		const pr = new PullRequestBuilder().canEdit(false).isAuthor(false).isDescriptionCollapsed(true).build();
+		const context = new PRContext(pr);
+		const out = render(
+			<PullRequestContext.Provider value={context}>
+				<OverviewPreview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+		const header = '#description .review-comment-header';
+		const previewHeader = out.container.querySelector(header)!.outerHTML;
+		assert.strictEqual(out.container.querySelector('#description .comment-body'), null);
+
+		out.rerender(
+			<PullRequestContext.Provider value={context}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+		out.container.querySelector('#description .comment-chevron')!.remove();
+		assert.strictEqual(out.container.querySelector(header)!.outerHTML, previewHeader, 'the description does not move when it is loaded');
+		assert(document.getElementById('description-content')?.hidden);
+	});
+
 	it('uses a collapsed metadata placeholder in a narrow preview', function () {
-		const media = window.matchMedia('(max-width: 768px)');
+		const media = window.matchMedia(singleColumnLayoutQuery);
 		sinon.stub(window, 'matchMedia').returns({ ...media, matches: true, addEventListener() { }, removeEventListener() { } });
 		const out = render(<OverviewPreview {...new PullRequestBuilder().build()} />);
 		assert(out.container.querySelector('.collapsible-sidebar'));

@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.186.0
+
+### Changes
+
+- Projects can now be viewed and edited on GitHub Enterprise Server pull requests and issues. The minimum supported GitHub Enterprise Server version is now 3.15.
+- Opening a GitHub pull request or issue link to the side (for example with Alt+click or Alt+Enter in Quick Open) now opens or reveals the overview beside the active editor.
+- Dismissed reviews in the pull request overview timeline now show their state before dismissal (such as "previously approved" or "previously requested changes").
+- The merge section of the pull request overview uses warning icons when merging is only waiting for approvals or required checks, reserving error icons for failed checks or requested changes.
+
+### Fixes
+
+- GitHub Issues and Pull Requests attachment pickers in the Agents window intermittently show only "Go back". https://github.com/microsoft/vscode-pull-request-github/issues/9259
+- Repeated stack eligibility warning when creating pull requests from a fork with a different name. https://github.com/microsoft/vscode-pull-request-github/issues/9099
+- Notifications can use the wrong account when signed in to both GitHub.com and GitHub Enterprise. https://github.com/microsoft/vscode-pull-request-github/pull/9258
+- Bottom corners are clipped on empty review headers, pending review forms, and collapsed review threads in the pull request overview. https://github.com/microsoft/vscode-pull-request-github/pull/9249
+
+## 0.184.0
+
+### Changes
+
+- The merge section of the pull request overview starts with a summary of whether the pull request can be merged and, if it can't, what's blocking it.
+- The description in the pull request and issue overviews can be collapsed. Whether it's collapsed is remembered for the next pull request or issue you open.
+- Buttons and other actions in the pull request and issue overviews and the sidebar are disabled and show progress while they run.
+
+### Fixes
+
+- Rendering bugs in the checks section of the pull request overview, such as a doubled bottom border. https://github.com/microsoft/vscode-pull-request-github/issues/9216
+- The Metadata tab of the tabbed pull request overview is missing dividers. https://github.com/microsoft/vscode-pull-request-github/issues/9217
+
+## 0.182.0
+
+### Changes
+
+- The experimental tabbed pull request overview can now be enabled everywhere with `githubPullRequests.experimental.overviewTabs` set to `true`, or only in the Agents window with `"agents"`. This replaces `githubPullRequests.experimental.agentsOverviewTabs`.
+- The tabbed pull request overview offers actions to prefill chat with a request to address unresolved review comments or fix failed checks.
+
+## 0.180.0
+
+### Changes
+
+- When GitHub Actions workflows are waiting for a maintainer's approval, such as for a pull request from a first-time contributor, the checks section of the pull request overview has an "Approve workflows to run" button.
+- Comments and other timeline items in the pull request overview use the full width once they're below the sidebar, and the overview switches to a single column below 1000px wide instead of 768px.
+- The pull request overview in the Agents window doesn't show the checkout button.
+- In the Agents window, the pull request overview can be split into Timeline, Checks/Merge, and Metadata tabs with the experimental setting `"githubPullRequests.experimental.agentsOverviewTabs"`. The Timeline tab shows the number of unresolved conversations, and the Checks/Merge tab shows whether the pull request is ready to merge.
+
+### Fixes
+
+- Pull requests fail to open when a review comment's commit is null: "Cannot read properties of null (reading 'oid')". https://github.com/microsoft/vscode-pull-request-github/issues/9159
+- Opening a comment's file from the pull request overview in the Agents window fails. https://github.com/microsoft/vscode-pull-request-github/pull/9186
+
+**_Thank You_**
+
+* [@hungud (Uong Dong Hung)](https://github.com/hungud): Handle null review comment commit in parseGraphQLComment [PR #9168](https://github.com/microsoft/vscode-pull-request-github/pull/9168)
+
+## 0.178.0
+
+### Changes
+
+- "Changes since last review" no longer includes changes from merge commits, matching GitHub's web view.
+- Branch names in the pull request overview header are shorter: the owner is only shown for pull requests from forks, and the repository name is only shown in workspaces with multiple GitHub repositories.
+
+### Fixes
+
+- Headings, lists, and inline code in pull request descriptions and comments don't match GitHub's markdown styles. https://github.com/microsoft/vscode-pull-request-github/pull/9171
+- Opening all changes of a pull request fails for repositories that aren't open in the workspace. https://github.com/microsoft/vscode-pull-request-github/pull/9163
+- The branch deletion dialog after merging makes "Delete All" look like it deletes the repository, and deleting both branches without "Delete All" takes two trips through the dialog. https://github.com/microsoft/vscode-pull-request-github/issues/9060
+- There's no guidance when a repository can't be accessed because the workspace uses the wrong one of multiple signed-in GitHub accounts. https://github.com/microsoft/vscode-pull-request-github/issues/7745
+
+## 0.176.1
+
+### Fixes
+
+- [github.dev] 0.176.0: Pull Requests view missing and PR info fails to open (0.174.0 works). https://github.com/microsoft/vscode-pull-request-github/issues/9162
+
 ## 0.176.0
 
 ### Changes
