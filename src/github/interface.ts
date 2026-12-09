@@ -76,6 +76,8 @@ export enum PullRequestMergeability {
 export interface PullRequestMergeabilityResult {
 	mergeability: PullRequestMergeability;
 	conflicts?: string[];
+	/** Whether the viewer can enable or disable auto-merge, which changes with the merge state. */
+	allowAutoMerge?: boolean;
 }
 
 export function getUpdatableStackEntries(stack: PullRequestStack): PullRequestStack['pullRequests'] | undefined {
@@ -430,6 +432,16 @@ export type MergeMethodsAvailability = {
 	[method in MergeMethod]: boolean;
 };
 
+/** Auto-merge for a stacked pull request together with the unmerged pull requests below it. */
+export interface StackAutoMerge {
+	/** The pull request that the auto-merge request covering this one was enabled on, if there is one. */
+	enabledThrough?: number;
+	mergeMethod?: MergeMethod;
+	/** Whether auto-merge can be enabled through this pull request, with any merge method the repository allows. */
+	viewerCanEnable: boolean;
+	viewerCanDisable: boolean;
+}
+
 export type RepoAccessAndMergeMethods = {
 	hasWritePermission: boolean;
 	mergeMethodsAvailability: MergeMethodsAvailability;
@@ -472,6 +484,11 @@ export interface PullRequestCheckStatus {
 export interface PullRequestChecks {
 	state: CheckState;
 	statuses: PullRequestCheckStatus[];
+	/**
+	 * The IDs of the GitHub Actions workflow runs that won't run until a maintainer approves them,
+	 * such as those for pull requests from first-time contributors. Absent when there are none.
+	 */
+	workflowRunIdsAwaitingApproval?: number[];
 }
 
 export interface PullRequestReviewRequirement {

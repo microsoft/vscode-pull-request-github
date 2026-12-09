@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { default as assert } from 'assert';
+import { createSandbox } from 'sinon';
 import * as vscode from 'vscode';
 import { StateManager } from '../../issues/stateManager';
 import { CurrentIssue } from '../../issues/currentIssue';
@@ -11,7 +12,15 @@ import { USE_BRANCH_FOR_ISSUES, ISSUES_SETTINGS_NAMESPACE } from '../../common/s
 import { AuthProvider, GitHubServerType } from '../../common/authentication';
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
+import { GitApiImpl } from '../../api/api1';
+import { CredentialStore } from '../../github/credentials';
+import { FolderRepositoryManager, ReposManagerState } from '../../github/folderRepositoryManager';
+import { RepositoriesManager } from '../../github/repositoriesManager';
+import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
+import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockRepository } from '../mocks/mockRepository';
+import { MockTelemetry } from '../mocks/mockTelemetry';
+import { MockThemeWatcher } from '../mocks/mockThemeWatcher';
 
 // Mock classes for testing
 class MockFolderRepositoryManager {
@@ -317,6 +326,46 @@ describe('StateManager branch behavior with useBranchForIssues setting', functio
 			}
 		} finally {
 			vscode.workspace.getConfiguration = originalGetConfiguration;
+		}
+	});
+
+	it('fetches the issues of a repository opened after initialization once its GitHub repositories are added', async function () {
+		const sandbox = createSandbox();
+		const context = new MockExtensionContext();
+		try {
+			const telemetry = new MockTelemetry();
+			const credentialStore = new CredentialStore(telemetry, context);
+			sandbox.stub(credentialStore, 'isAnyAuthenticated').returns(true);
+			const reposManager = new RepositoriesManager(credentialStore, telemetry);
+			sandbox.stub(reposManager, 'state').get(() => ReposManagerState.RepositoriesLoaded);
+			const git = new GitApiImpl(reposManager);
+			const helper = new CreatePullRequestHelper();
+			context.subscriptions.push(credentialStore, reposManager, git, helper);
+			const sm = new StateManager(git, reposManager, context);
+			await sm.tryInitializeAndWait();
+
+			// Such as the folder of another session in the agents window.
+			const repository = new MockRepository();
+			repository.rootUri = vscode.Uri.file('/opened-later');
+			const folderManager = new FolderRepositoryManager(0, context, repository, telemetry, git, credentialStore, helper, new MockThemeWatcher());
+			context.subscriptions.push(folderManager);
+			const repositoriesChanged = new vscode.EventEmitter<{ added: boolean }>();
+			sandbox.stub(folderManager, 'onDidChangeRepositories').value(repositoriesChanged.event);
+			sandbox.stub(folderManager, 'getMaxIssue').resolves(0);
+			const fetched = new Promise<void>(resolve => {
+				sandbox.stub(folderManager, 'getIssues').callsFake(async () => {
+					resolve();
+					return { items: [], hasMorePages: false, hasUnsearchedRepositories: false, totalCount: 0 };
+				});
+			});
+			reposManager.insertFolderManager(folderManager);
+
+			repositoriesChanged.fire({ added: true });
+
+			await fetched;
+		} finally {
+			context.dispose();
+			sandbox.restore();
 		}
 	});
 
