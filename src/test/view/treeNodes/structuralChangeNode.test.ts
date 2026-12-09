@@ -117,14 +117,16 @@ describe('Structural change nodes', function () {
 	});
 
 	it('selects a deleted declaration where it was deleted from the modified document', async function () {
-		const deleted = (name: string, line: number): vscode.StructuralDiffNode => ({ id: name, originalItem: item(name, line, 4), originalChanges: [], modifiedChanges: [] });
+		const deleted = (name: string, line: number, character = 4): vscode.StructuralDiffNode => ({ id: name, originalItem: item(name, line, character), originalChanges: [], modifiedChanges: [] });
 		const change = (originalStart: number, originalEnd: number, modifiedStart: number, modifiedEnd: number): vscode.DiffTextChange => ({
 			originalRange: new vscode.Range(originalStart, 0, originalEnd, 0),
 			modifiedRange: new vscode.Range(modifiedStart, 0, modifiedEnd, 0),
 		});
 
 		const nodes = await getDiffNodes([
-			// Starts in text that the diff kept, after changes that add two lines and one line
+			// Starts where a change ends, after changes that add two lines and one line. Diff ranges exclude their end.
+			deleted('afterChange', 6, 0),
+			// Starts in text that the diff kept, after the same changes
 			deleted('kept', 8),
 			// Starts in the change that deletes it
 			deleted('removed', 12),
@@ -135,15 +137,18 @@ describe('Structural change nodes', function () {
 		]);
 
 		assert.deepStrictEqual(nodes.map(node => [node.label, node.tooltip, node.command?.arguments?.[3]]), [
+			['afterChange', 'Deleted', { selection: new vscode.Range(9, 0, 9, 0) }],
 			['kept', 'Deleted', { selection: new vscode.Range(11, 0, 11, 0) }],
 			['removed', 'Deleted', { selection: new vscode.Range(14, 0, 14, 0) }],
 		]);
 	});
 
-	it('keeps a file expandable when its children are requested while structural diffs are off', async function () {
-		let enabled = false;
+	/**
+	 * Creates the node of the modified file `src/a.ts`, which can show structural changes while `isEnabled` returns true.
+	 */
+	function createFileNode(isEnabled: () => boolean): GitFileChangeNode {
 		sinon.stub(vscode.workspace, 'getConfiguration').returns({
-			get: sinon.stub().callsFake((key: string, fallback?: unknown) => key === STRUCTURAL_DIFF_ENABLED ? enabled : fallback),
+			get: sinon.stub().callsFake((key: string, fallback?: unknown) => key === STRUCTURAL_DIFF_ENABLED ? isEnabled() : fallback),
 			has: sinon.stub().returns(false),
 			inspect: sinon.stub().returns(undefined),
 			update: sinon.stub().rejects(new Error('Tests must not write settings')),
@@ -160,7 +165,12 @@ describe('Structural change nodes', function () {
 		const model = new GitFileChangeModel(manager, pullRequest, { status: GitChangeType.MODIFY, fileName: 'src/a.ts', blobUrl: undefined }, uri, uri, 'head');
 		pullRequest.isResolved.returns(true);
 		assert.ok(pullRequest.isResolved());
-		const file = new GitFileChangeNode(parent, manager, pullRequest, model);
+		return new GitFileChangeNode(parent, manager, pullRequest, model);
+	}
+
+	it('keeps a file expandable when its children are requested while structural diffs are off', async function () {
+		let enabled = false;
+		const file = createFileNode(() => enabled);
 
 		try {
 			const children = await file.getChildren();
@@ -170,6 +180,34 @@ describe('Structural change nodes', function () {
 				{ children, refreshed: parent.refresh.called, collapsibleState: file.getTreeItem().collapsibleState },
 				{ children: [], refreshed: false, collapsibleState: vscode.TreeItemCollapsibleState.Collapsed },
 			);
+		} finally {
+			file.dispose();
+		}
+	});
+
+	it('turns a file without structural changes into a leaf, refreshing it once', async function () {
+		const file = createFileNode(() => true);
+		const executeCommand = sinon.stub(vscode.commands, 'executeCommand').resolves(undefined);
+
+		try {
+			const treeItem = file.getTreeItem();
+			const expandable = { collapsibleState: treeItem.collapsibleState, role: treeItem.accessibilityInformation?.role };
+			const children = [await file.getChildren(), await file.getChildren()];
+			const leaf = file.getTreeItem();
+
+			assert.deepStrictEqual({
+				expandable,
+				children,
+				requests: executeCommand.getCalls().map(call => call.args[0]),
+				refreshes: parent.refresh.getCalls().map(call => call.args[0] === file),
+				leaf: { collapsibleState: leaf.collapsibleState, role: leaf.accessibilityInformation?.role },
+			}, {
+				expandable: { collapsibleState: vscode.TreeItemCollapsibleState.Collapsed, role: 'treeitem' },
+				children: [[], []],
+				requests: ['vscode.executeStructuralDiffProvider', 'vscode.executeStructuralDiffProvider'],
+				refreshes: [true],
+				leaf: { collapsibleState: vscode.TreeItemCollapsibleState.None, role: 'link' },
+			});
 		} finally {
 			file.dispose();
 		}

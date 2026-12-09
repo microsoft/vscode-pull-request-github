@@ -85,6 +85,8 @@ export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem
 	 */
 	private _hasNoStructuralChanges = false;
 
+	private readonly _accessibilityLabel: string;
+
 	get status(): GitChangeType {
 		return this.changeModel.status;
 	}
@@ -147,7 +149,8 @@ export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem
 			}),
 		);
 
-		this.accessibilityInformation = { label: `${this.label} pull request diff`, role: 'link' };
+		this._accessibilityLabel = `${this.label} pull request diff`;
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: 'link' };
 		this.description = this._getDescription();
 	}
 
@@ -216,7 +219,7 @@ export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem
 	getTreeItem(): vscode.TreeItem {
 		const expandable = this.canShowStructuralChanges() && !this._hasNoStructuralChanges && isStructuralDiffEnabled(this.pullRequestManager.repository.rootUri);
 		this.collapsibleState = expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None;
-		this.accessibilityInformation = { label: this.accessibilityInformation!.label, role: expandable ? 'treeitem' : 'link' };
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: expandable ? 'treeitem' : 'link' };
 		return this;
 	}
 

@@ -132,7 +132,8 @@ function describeChange(node: vscode.StructuralDiffNode): string | undefined {
 function deletedAt(start: vscode.Position, changes: readonly vscode.DiffTextChange[]): vscode.Range {
 	let lineDelta = 0;
 	for (const change of changes) {
-		if (change.originalRange.contains(start)) {
+		// Diff ranges exclude their end, unlike Range.contains.
+		if (!start.isBefore(change.originalRange.start) && start.isBefore(change.originalRange.end)) {
 			return new vscode.Range(change.modifiedRange.start, change.modifiedRange.start);
 		}
 		if (change.originalRange.start.isAfter(start)) {
