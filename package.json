@@ -39,6 +39,7 @@
 		"quickDiffProvider",
 		"remoteCodingAgents",
 		"shareProvider",
+		"structuralDiff",
 		"tabInputMultiDiff",
 		"tokenInformation",
 		"treeItemMarkdownLabel",
