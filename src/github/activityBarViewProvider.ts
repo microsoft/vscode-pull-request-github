@@ -133,6 +133,12 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				return this.updateBranch(message);
 			case 'pr.re-request-review':
 				return this.reRequestReview(message);
+			case 'pr.enqueue':
+				return PullRequestReviewCommon.enqueue(this.getReviewContext(), message);
+			case 'pr.dequeue':
+				return PullRequestReviewCommon.dequeue(this.getReviewContext(), message);
+			case 'pr.open-check-details':
+				return PullRequestReviewCommon.openCheckDetails(this.getReviewContext(), message);
 			case 'pr.add-attestation-commit':
 				return this.addAttestationCommitMessage(message);
 		}
@@ -335,6 +341,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 			const doneCheckoutBranch = postDoneAction.startsWith(CHECKOUT_PULL_REQUEST_BASE_BRANCH)
 				? pullRequest.base.ref
 				: defaultBranch;
+			const head = pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.head.name}:${pullRequest.head.ref}` : '';
 
 			const context: Partial<PullRequest> = {
 				number: pullRequest.number,
@@ -359,7 +366,8 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				base: `${pullRequest.base.owner}/${pullRequest.base.name}:${pullRequest.base.ref}`,
 				isRemoteHeadDeleted: pullRequest.isRemoteHeadDeleted,
 				isLocalHeadDeleted: !branchInfo,
-				head: pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.head.name}:${pullRequest.head.ref}` : '',
+				head,
+				qualifiedHead: head,
 				canEdit: canEdit,
 				hasWritePermission,
 				mergeable: pullRequest.item.mergeable,
@@ -371,6 +379,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				mergeMethodsAvailability,
 				defaultMergeMethod,
 				mergeQueueMethod,
+				mergeQueueEntry: pullRequest.mergeQueueEntry,
 				stack: pullRequest.item.stack,
 				stackLoaded: false,
 				stackLoadError: false,

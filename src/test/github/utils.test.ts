@@ -7,7 +7,7 @@ import { default as assert } from 'assert';
 import * as vscode from 'vscode';
 import { createSandbox, SinonSandbox } from 'sinon';
 import { AccountType, isITeam, reviewerLabel } from '../../github/interface';
-import { getPRFetchQuery, insertNewCommitsSinceReview, parseGraphQLIssue, parseCombinedTimelineEvents, sanitizeIssueTitle, variableSubstitution } from '../../github/utils';
+import { getPRFetchQuery, getPullRequestBranchLabels, insertNewCommitsSinceReview, parseGraphQLIssue, parseGraphQLComment, parseCombinedTimelineEvents, sanitizeIssueTitle, variableSubstitution } from '../../github/utils';
 import { IssueModel } from '../../github/issueModel';
 import { GitHubRef } from '../../common/githubRef';
 import { CommitEvent, EventType, ReviewEvent, TimelineEvent } from '../../common/timelineEvent';
@@ -15,6 +15,30 @@ import * as GraphQL from '../../github/graphql';
 import { GitHubRepository } from '../../github/githubRepository';
 
 describe('utils', () => {
+
+	describe('getPullRequestBranchLabels', () => {
+		const sameOwner = { base: { owner: 'owner', ref: 'main' }, head: { owner: 'owner', ref: 'feature' } };
+		const fork = { base: { owner: 'owner', ref: 'main' }, head: { owner: 'contributor', ref: 'feature' } };
+
+		it('shows only the branch names for a same-owner pull request in a single-repo workspace', () => {
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', sameOwner.base, sameOwner.head, false), { base: 'main', head: 'feature' });
+		});
+
+		it('shows the owners only when the base and head owners differ', () => {
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', fork.base, fork.head, false), { base: 'owner:main', head: 'contributor:feature' });
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', sameOwner.base, { owner: 'OWNER', ref: 'feature' }, false), { base: 'main', head: 'feature' });
+		});
+
+		it('shows the repository name only in a multi-repo workspace', () => {
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', sameOwner.base, sameOwner.head, true), { base: 'repo:main', head: 'repo:feature' });
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', fork.base, fork.head, true), { base: 'owner/repo:main', head: 'contributor/repo:feature' });
+		});
+
+		it('has no head label and no owner when the head repository is gone', () => {
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', fork.base, undefined, false), { base: 'main', head: '' });
+			assert.deepStrictEqual(getPullRequestBranchLabels('repo', fork.base, undefined, true), { base: 'repo:main', head: '' });
+		});
+	});
 
 	describe('transformHtmlUrlsToExtensionUrls', () => {
 		let sinon: SinonSandbox;
@@ -252,7 +276,7 @@ describe('utils', () => {
 					afterCommit: { oid: 'after', commitUrl: 'https://github.com/octocat/repo/commit/after' },
 				} satisfies GraphQL.HeadRefForcePushedEvent,
 				{ __typename: 'HeadRefRestoredEvent', id: 'restored', actor, createdAt, pullRequest: { headRefName: 'feature' } } satisfies GraphQL.HeadRefRestoredEvent,
-				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, review: { author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
+				{ __typename: 'ReviewDismissedEvent', id: 'dismissed', actor, createdAt, dismissalMessage: null, previousReviewState: 'APPROVED', review: { id: 'review-1', author: { ...actor, login: 'reviewer' } } } satisfies GraphQL.ReviewDismissedEvent,
 				{ __typename: 'AutoSquashEnabledEvent', id: 'auto-squash', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeEnabledEvent', id: 'auto-merge', actor, createdAt } satisfies GraphQL.AutoMergeEnabledEvent,
 				{ __typename: 'AutoMergeDisabledEvent', id: 'auto-merge-disabled', actor, createdAt, reason: 'Base branch was changed' } satisfies GraphQL.AutoMergeDisabledEvent,
@@ -293,8 +317,53 @@ describe('utils', () => {
 			assert.strictEqual(dequeued.actor.login, '');
 		});
 
+		it('records the state that dismissed reviews had before their dismissal', async () => {
+			const review = (id: string, databaseId: number | null) => ({
+				__typename: 'PullRequestReview', id, databaseId, authorAssociation: 'MEMBER', url: '', author: actor,
+				state: 'DISMISSED', body: '', submittedAt: createdAt, updatedAt: createdAt, createdAt, reactionGroups: [],
+			} satisfies GraphQL.Review);
+			const dismissal = (id: string, previousReviewState: GraphQL.ReviewDismissedEvent['previousReviewState']) => ({
+				__typename: 'ReviewDismissedEvent', id: `dismissal-${id}`, actor, createdAt, dismissalMessage: null, previousReviewState,
+				review: { id, author: actor },
+			} satisfies GraphQL.ReviewDismissedEvent);
+			const restReview: ReviewEvent = Object.freeze({
+				id: 1, event: EventType.Reviewed, comments: [], submittedAt: createdAt, body: '', htmlUrl: '',
+				user: { id: actor.id, login: actor.login, url: actor.url, accountType: AccountType.User }, authorAssociation: 'MEMBER', state: 'DISMISSED',
+			});
+
+			// Some queries, like the activity timeline, select reviews without their dismissals.
+			const events = await parseCombinedTimelineEvents([
+				review('review-1', 1),
+				review('review-2', null),
+				review('review-3', null),
+				review('review-4', 4),
+				review('review-5', 5),
+				review('review-6', 6),
+				dismissal('review-1', 'APPROVED'),
+				dismissal('review-2', 'APPROVED'),
+				dismissal('review-3', 'CHANGES_REQUESTED'),
+				dismissal('review-5', 'PENDING'),
+				{ ...dismissal('review-6', 'COMMENTED'), id: '' },
+			], [restReview], githubRepository);
+
+			const reviews = events.filter((event): event is ReviewEvent => event.event === EventType.Reviewed);
+			assert.deepStrictEqual(reviews.map(r => [r.id, r.state, r.stateBeforeDismissal]), [
+				[1, 'DISMISSED', 'APPROVED'],
+				[null, 'DISMISSED', 'APPROVED'],
+				[null, 'DISMISSED', 'CHANGES_REQUESTED'],
+				[4, 'DISMISSED', undefined],
+				[5, 'DISMISSED', undefined],
+				[6, 'DISMISSED', 'COMMENTED'],
+				[1, 'DISMISSED', undefined],
+			]);
+			assert.strictEqual(restReview.stateBeforeDismissal, undefined);
+			assert.strictEqual(events[events.length - 1], restReview);
+		});
+
 		it('skips timeline items whose type the query does not select', async () => {
 			const events = await parseCombinedTimelineEvents([
+				null,
+				{ __typename: 'ReviewDismissedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'LabeledEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'MilestonedEvent' } satisfies GraphQL.UnselectedTimelineItem,
 				{ __typename: 'HeadRefForcePushedEvent' } satisfies GraphQL.UnselectedTimelineItem,
@@ -409,6 +478,35 @@ describe('utils', () => {
 			assert.strictEqual(events[2].event, EventType.Reviewed);
 			assert.strictEqual(events[3].event, EventType.NewCommitsSinceReview);
 			assert.strictEqual((events[4] as CommitEvent).sha, HEAD_SHA);
+		});
+	});
+
+	describe('parseGraphQLComment', () => {
+		it('handles review comment with null commit gracefully without throwing (#9159)', () => {
+			const githubRepository = {} as any;
+			const comment = {
+				id: 'comment-node-id',
+				databaseId: 123456,
+				url: 'https://github.com/llvm/llvm-project/pull/171234#discussion_r2600682231',
+				body: 'Review comment on a rebased/detached commit',
+				bodyHTML: '<p>Review comment on a rebased/detached commit</p>',
+				path: 'src/main.cpp',
+				diffHunk: '@@ -1,5 +1,5 @@',
+				position: 10,
+				originalPosition: 10,
+				commit: null,
+				originalCommit: { oid: 'orig1234567890' },
+				author: null,
+				createdAt: '2026-11-04T16:06:57Z',
+				viewerCanDelete: false,
+				viewerCanUpdate: false,
+				reactionGroups: [],
+			} as any;
+
+			const parsed = parseGraphQLComment(comment, false, false, githubRepository);
+			assert.strictEqual(parsed.id, 123456);
+			assert.strictEqual(parsed.commitId, undefined);
+			assert.strictEqual(parsed.originalCommitId, 'orig1234567890');
 		});
 	});
 });
