@@ -44,7 +44,7 @@ export class StructuralChangeNode extends TreeNode implements vscode.TreeItem {
 /**
  * Creates nodes for the declarations that changed in a file. The command that opens the file determines the documents
  * that are compared: those of a `vscode.diff` command, or `original` and the document of a `vscode.open` command, which
- * opens an added file, for example. Selecting a declaration runs that command with the declaration selected.
+ * opens an added file, for example. Selecting a declaration runs that command with the cursor at the first change in it.
  */
 export async function getStructuralChangeNodes(parent: TreeNodeParent, open: vscode.Command | undefined, original: vscode.Uri): Promise<StructuralChangeNode[]> {
 	const target = getTarget(open, original);
@@ -70,7 +70,7 @@ export async function getStructuralChangeNodes(parent: TreeNodeParent, open: vsc
 		element.description = item.detail;
 		element.tooltip = change;
 		element.accessibilityInformation = { label: [item.name, change, item.detail].filter(value => !!value).join(', ') };
-		element.command = target.openAt(node.modifiedItem ? node.modifiedItem.selectionRange ?? node.modifiedItem.range : deletedAt(node.originalItem!.range.start, changes));
+		element.command = target.openAt(node.modifiedItem ? firstChangeAt(node, node.modifiedItem, changes) : deletedAt(node.originalItem!.range.start, changes));
 		element._children = toNodes(node.children ?? [], element);
 		element.collapsibleState = element._children.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None;
 		return element;
@@ -83,8 +83,8 @@ export async function getStructuralChangeNodes(parent: TreeNodeParent, open: vsc
 }
 
 /**
- * The documents that a command opening a file shows, and how to show them with a declaration selected, or `undefined`
- * when the command doesn't name the documents it opens.
+ * The documents that a command opening a file shows, and how to show them with a range of the modified document
+ * selected, or `undefined` when the command doesn't name the documents it opens.
  */
 function getTarget(open: vscode.Command | undefined, original: vscode.Uri): { original: vscode.Uri; modified: vscode.Uri; openAt(selection: vscode.Range): vscode.Command } | undefined {
 	const args = open?.arguments ?? [];
@@ -123,6 +123,29 @@ function describeChange(node: vscode.StructuralDiffNode): string | undefined {
 		return header ? vscode.l10n.t('Declaration changed') : vscode.l10n.t('Implementation changed');
 	}
 	return classifications.length ? vscode.l10n.t('Changed') : undefined;
+}
+
+/**
+ * Where selecting a declaration that is in the modified document puts the cursor: at the start of the first change in
+ * the declaration or in the declarations in it, so that the diff shows that change. A declaration without classified
+ * changes, which a partial result can have, selects its name instead.
+ */
+function firstChangeAt(node: vscode.StructuralDiffNode, item: vscode.StructuralDiffItem, changes: readonly vscode.DiffTextChange[]): vscode.Range {
+	const indices = changeIndices(node);
+	if (!indices.length) {
+		return item.selectionRange ?? item.range;
+	}
+	// Text changes are ordered by position, and the first one can begin before the declaration.
+	const start = changes[Math.min(...indices)].modifiedRange.start;
+	const position = start.isBefore(item.range.start) ? item.range.start : start;
+	return new vscode.Range(position, position);
+}
+
+/**
+ * The indices of the text changes in a declaration and in the declarations in it.
+ */
+function changeIndices(node: vscode.StructuralDiffNode): number[] {
+	return [...node.originalChanges, ...node.modifiedChanges].map(coverage => coverage.textChangeIndex).concat((node.children ?? []).flatMap(changeIndices));
 }
 
 /**
