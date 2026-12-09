@@ -141,7 +141,9 @@ export interface HeadRefRestoredEvent extends ActorTimelineEvent {
 
 export interface ReviewDismissedEvent extends ActorTimelineEvent {
 	dismissalMessage: string | null;
+	previousReviewState: Exclude<Review['state'], 'DISMISSED'>;
 	review: {
+		id: string;
 		author: Actor | Account | null;
 	} | null;
 }
@@ -266,12 +268,12 @@ export interface ReviewComment {
 	pullRequestReview: {
 		databaseId: number;
 	};
-	commit: {
+	commit?: {
 		oid: string;
-	};
-	originalCommit: {
+	} | null;
+	originalCommit?: {
 		oid: string;
-	};
+	} | null;
 	createdAt: string;
 	replyTo: {
 		databaseId: number;
@@ -343,11 +345,11 @@ export interface MergeQueueEntry {
 export interface Review {
 	__typename: string;
 	id: string;
-	databaseId: number;
+	databaseId: number | null;
 	authorAssociation: string;
 	url: string;
 	author: Actor | Account;
-	state: 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING';
+	state: 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'DISMISSED';
 	body: string;
 	bodyHTML?: string;
 	submittedAt: string;
@@ -974,6 +976,19 @@ export interface PullRequestStackResponse {
 	} | null;
 }
 
+export interface PullRequestStackAutoMergeResponse {
+	repository: {
+		pullRequest: {
+			autoMergeRequest: {
+				mergeMethod: MergeMethod;
+				pullRequest: { number: number };
+			} | null;
+			viewerCanEnableAutoMerge: boolean;
+			viewerCanDisableAutoMerge: boolean;
+		} | null;
+	} | null;
+}
+
 export interface StackablePullRequestBranchesNode {
 	number: number;
 	baseRefName: string;
@@ -1019,6 +1034,8 @@ export interface PullRequestMergabilityResponse {
 			mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN';
 			mergeStateStatus: 'BEHIND' | 'BLOCKED' | 'CLEAN' | 'DIRTY' | 'HAS_HOOKS' | 'UNKNOWN' | 'UNSTABLE';
 			viewerCanUpdate?: boolean;
+			viewerCanEnableAutoMerge?: boolean;
+			viewerCanDisableAutoMerge?: boolean;
 			mergeRequirements?: {
 				conditions: {
 					__typename: string | 'PullRequestMergeConflictStateCondition';
@@ -1260,6 +1277,7 @@ export interface CheckSuiteForRollup {
 	| 'TIMED_OUT'
 	| null;
 	workflowRun?: {
+		databaseId: number | null;
 		event: string;
 		workflow: {
 			name: string;

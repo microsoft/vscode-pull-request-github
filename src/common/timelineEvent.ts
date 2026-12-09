@@ -72,10 +72,12 @@ export interface ReviewResolveInfo {
 	isResolved: boolean;
 }
 
-export type ReviewStateValue = 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'REQUESTED';
+export type ReviewStateValue = 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED' | 'PENDING' | 'REQUESTED' | 'DISMISSED';
+
+export type ReviewStateBeforeDismissal = Extract<ReviewStateValue, 'COMMENTED' | 'APPROVED' | 'CHANGES_REQUESTED'>;
 
 export interface ReviewEvent {
-	id: number;
+	id: number | null;
 	/**
 	 * Map of review thread GraphQL node id to its resolve info, for all
 	 * review threads belonging to this review. A single review can have
@@ -92,6 +94,8 @@ export interface ReviewEvent {
 	user: IAccount;
 	authorAssociation: string;
 	state?: ReviewStateValue;
+	/** Only known for a dismissed review whose dismissal is in the timeline. */
+	stateBeforeDismissal?: ReviewStateBeforeDismissal;
 	reactions?: Reaction[];
 }
 

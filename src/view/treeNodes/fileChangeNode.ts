@@ -13,6 +13,7 @@ import { groupBy } from '../../common/utils';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRequestModel';
 import { FileChangeModel, GitFileChangeModel, InMemFileChangeModel, RemoteFileChangeModel } from '../fileChangeModel';
+import { getStructuralChangeNodes, isStructuralDiffEnabled } from './structuralChangeNode';
 import { TreeNode, TreeNodeParent } from './treeNode';
 
 export function openFileCommand(uri: vscode.Uri, inputOpts: vscode.TextDocumentShowOptions = {}): vscode.Command {
@@ -64,7 +65,7 @@ async function openDiffCommand(
 /**
  * File change node whose content is stored in memory and resolved when being revealed.
  */
-export class FileChangeNode extends TreeNode implements vscode.TreeItem {
+export abstract class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	public iconPath?:
 		| string
 		| vscode.Uri
@@ -76,6 +77,15 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	public opts: vscode.TextDocumentShowOptions;
 
 	public checkboxState?: { state: vscode.TreeItemCheckboxState; tooltip?: string; accessibilityInformation: vscode.AccessibilityInformation };
+
+	public collapsibleState?: vscode.TreeItemCollapsibleState;
+
+	/**
+	 * Set when the file turned out to have no structural changes, so that it no longer shows a twistie.
+	 */
+	private _hasNoStructuralChanges = false;
+
+	private readonly _accessibilityLabel: string;
 
 	get status(): GitChangeType {
 		return this.changeModel.status;
@@ -139,7 +149,8 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 			}),
 		);
 
-		this.accessibilityInformation = { label: `${this.label} pull request diff`, role: 'link' };
+		this._accessibilityLabel = `${this.label} pull request diff`;
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: 'link' };
 		this.description = this._getDescription();
 	}
 
@@ -206,7 +217,40 @@ export class FileChangeNode extends TreeNode implements vscode.TreeItem {
 	}
 
 	getTreeItem(): vscode.TreeItem {
+		const expandable = this.canShowStructuralChanges() && !this._hasNoStructuralChanges && isStructuralDiffEnabled(this.pullRequestManager.repository.rootUri);
+		this.collapsibleState = expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None;
+		this.accessibilityInformation = { label: this._accessibilityLabel, role: expandable ? 'treeitem' : 'link' };
 		return this;
+	}
+
+	/**
+	 * Resolves the command that opens the file when it isn't known yet. The declarations that changed in the file open
+	 * like this command does.
+	 */
+	abstract resolve(): Promise<void>;
+
+	/**
+	 * Whether the file can expand to the declarations that changed in it. Files that open on GitHub can't.
+	 */
+	protected canShowStructuralChanges(): boolean {
+		return true;
+	}
+
+	/**
+	 * The declarations that changed in the file. They open like the file does, in its diff or, for an added file, in the
+	 * file itself.
+	 */
+	override async getChildren(): Promise<TreeNode[]> {
+		if (!this.canShowStructuralChanges() || !isStructuralDiffEnabled(this.pullRequestManager.repository.rootUri)) {
+			return [];
+		}
+		await this.resolve();
+		this._children = await getStructuralChangeNodes(this, this.command, this.changeModel.parentFilePath);
+		if (this._children.length === 0 && !this._hasNoStructuralChanges) {
+			this._hasNoStructuralChanges = true;
+			this.refresh(this);
+		}
+		return this._children;
 	}
 
 	openFileCommand(): vscode.Command {
@@ -259,6 +303,15 @@ export class RemoteFileChangeNode extends FileChangeNode implements vscode.TreeI
 		return vscode.commands.executeCommand(this.command.command);
 	}
 
+	/**
+	 * The command, which opens the file on GitHub, is known when the node is created.
+	 */
+	override async resolve(): Promise<void> { }
+
+	protected override canShowStructuralChanges(): boolean {
+		return false;
+	}
+
 	override openFileCommand(): vscode.Command {
 		return this.command;
 	}
@@ -281,7 +334,7 @@ export class InMemFileChangeNode extends FileChangeNode implements vscode.TreeIt
 		return this.pullRequest.comments.filter(comment => (comment.path === this.changeModel.fileName) && (comment.position !== null));
 	}
 
-	async resolve(): Promise<void> {
+	override async resolve(): Promise<void> {
 		if (this.status === GitChangeType.ADD && !this.changeModel.submoduleChange) {
 			this.command = openFileCommand(this.changeModel.filePath);
 		} else {
@@ -420,7 +473,7 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 		};
 	}
 
-	async resolve(): Promise<void> {
+	override async resolve(): Promise<void> {
 		if (this._useViewChangesCommand) {
 			this.command = await this.alternateCommand();
 		} else {
