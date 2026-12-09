@@ -272,15 +272,17 @@ describe('Overview', function () {
 			url: undefined, avatarUrl: undefined, isRequired: false, isCheckRun: true, databaseId: undefined,
 		};
 
-		function renderAwaitingApproval(workflowRunIds: number[], hasWritePermission: boolean) {
+		function renderAwaitingApproval(workflowRunIds: number[], hasWritePermission: boolean, isCrossRepository = true) {
 			const pr = new PullRequestBuilder()
 				.hasWritePermission(hasWritePermission)
+				.isCrossRepository(isCrossRepository)
 				.status(checks => checks.state(CheckState.Pending).statuses([waiting]).workflowRunIdsAwaitingApproval(workflowRunIds))
 				.build();
 			const context = new PRContext(pr);
 			const approveWorkflowRuns = sinon.stub(context, 'approveWorkflowRuns').resolves();
+			const openOnGitHub = sinon.stub(context, 'openOnGitHub').resolves();
 			const out = render(<PullRequestContext.Provider value={context}><Overview {...pr} /></PullRequestContext.Provider>);
-			return { out, approveWorkflowRuns };
+			return { out, approveWorkflowRuns, openOnGitHub };
 		}
 
 		it('offers maintainers to approve them above the checks', async function () {
@@ -291,6 +293,16 @@ describe('Overview', function () {
 			fireEvent.click(out.getByText('Approve Workflows'));
 
 			await wait(() => assert(approveWorkflowRuns.calledOnceWithExactly([11, 12])));
+		});
+
+		it('sends maintainers to GitHub to approve them for a pull request from the same repository', function () {
+			const { out, approveWorkflowRuns, openOnGitHub } = renderAwaitingApproval([11], true, false);
+
+			assert.strictEqual(out.queryByText('Approve Workflows'), null);
+			fireEvent.click(out.getByText('Approve on GitHub'));
+
+			assert(openOnGitHub.calledOnce);
+			assert(approveWorkflowRuns.notCalled);
 		});
 
 		it('only explains them to users who cannot approve them', function () {
