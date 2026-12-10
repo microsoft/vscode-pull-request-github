@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { ViewedState } from '../common/comment';
 import Logger from '../common/logger';
 import { MARK_AS_VIEWED_ON_OPEN, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
-import { fromPRUri, fromReviewUri, ReviewUriParams, Schemes } from '../common/uri';
+import { fromPRUri, fromReviewUri, PRUriParams, ReviewUriParams, Schemes } from '../common/uri';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { PullRequestModel } from '../github/pullRequestModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
@@ -32,15 +32,7 @@ function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager):
 		if (!params || params.isBase) {
 			return undefined;
 		}
-		const manager = reposManager.getManagerForFile(uri);
-		// Pull requests of different remotes, such as a fork and its upstream, can have the same number.
-		const githubRepository = manager?.gitHubRepositories.find(repository => repository.remote.remoteName === params.remoteName);
-		const pullRequest = githubRepository?.getExistingPullRequestModel(Number(params.prNumber));
-		// A tab can stay open after the pull request gets new commits: it then shows an older version of the file.
-		if (!manager || !pullRequest || params.headCommit !== pullRequest.head?.sha) {
-			return undefined;
-		}
-		return { manager, pullRequest, fileName: params.fileName };
+		return getPullRequestFileOfPRUri(uri, params, reposManager);
 	}
 
 	if (uri.scheme === Schemes.Review) {
@@ -57,10 +49,36 @@ function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager):
 		return getWorkspaceFile(uri, reposManager);
 	}
 
-	if (uri.scheme === Schemes.File) {
+	// Remote Repositories opens the files of a repository with the vscode-vfs scheme.
+	if (uri.scheme === Schemes.File || uri.scheme === Schemes.VscodeVfs) {
 		return getWorkspaceFile(uri, reposManager);
 	}
 
+	return undefined;
+}
+
+function getPullRequestFileOfPRUri(uri: vscode.Uri, params: PRUriParams, reposManager: RepositoriesManager): PullRequestFile | undefined {
+	// The path of a pr: URI is the path of the file in its repository's folder. Look in that repository first:
+	// getManagerForFile finds the manager of a pr: URI by remote name only, and repositories of a multi-root workspace can share a remote name.
+	const candidates = new Set<FolderRepositoryManager>();
+	for (const manager of [
+		reposManager.getManagerForFile(uri.with({ scheme: Schemes.File, query: '' })),
+		reposManager.getManagerForFile(uri),
+		...(reposManager.folderManagers ?? []),
+	]) {
+		if (manager) {
+			candidates.add(manager);
+		}
+	}
+	for (const manager of candidates) {
+		// Pull requests of different remotes, such as a fork and its upstream, can have the same number.
+		const githubRepository = manager.gitHubRepositories.find(repository => repository.remote.remoteName === params.remoteName);
+		const pullRequest = githubRepository?.getExistingPullRequestModel(Number(params.prNumber));
+		// A tab can stay open after the pull request gets new commits: it then shows an older version of the file.
+		if (pullRequest && params.headCommit === pullRequest.head?.sha) {
+			return { manager, pullRequest, fileName: params.fileName };
+		}
+	}
 	return undefined;
 }
 

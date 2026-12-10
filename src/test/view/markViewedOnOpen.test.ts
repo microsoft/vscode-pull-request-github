@@ -177,6 +177,55 @@ describe('Mark files as viewed on open', function () {
 		}
 	});
 
+	it('marks the file in the pull request of the repository that the document is in, when another repository has a remote of the same name', async function () {
+		const otherRemote = new GitHubRemote(remote.remoteName, 'other/test', new Protocol('https://github.com/other/test.git'), GitHubServerType.GitHubDotCom);
+		const otherRepo = new MockGitHubRepository(otherRemote, credentials, telemetry, sinon);
+		const otherMutate = sinon.stub(otherRepo, 'mutate').resolves({ data: {} });
+		const otherPullRequest = new PullRequestModel(credentials, telemetry, otherRepo, otherRemote, convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(794).head(head => head.sha('1111111111111111111111111111111111111111')).build(), otherRepo));
+		otherPullRequest.fileChanges.set('src/a.ts', new SlimFileChange('base', 'blob', GitChangeType.MODIFY, 'src/a.ts', undefined));
+		sinon.stub(otherRepo, 'getExistingPullRequestModel').callsFake(number => number === otherPullRequest.number ? otherPullRequest : undefined);
+		const otherManager = {
+			gitHubRepositories: [otherRepo],
+			activePullRequest: undefined,
+			gitRelativeRootPath: (filePath: string) => path.posix.relative('/other', filePath),
+			setFileViewedContext: sinon.spy(),
+		} as unknown as FolderRepositoryManager;
+		// Like RepositoriesManager.getManagerForFile, which returns the first repository with the remote of a pr: URI, and otherwise the repository whose folder holds the path.
+		reposManager = {
+			folderManagers: [manager, otherManager],
+			getManagerForFile: (uri: vscode.Uri) => uri.scheme === 'pr' || uri.path.startsWith('/repo/') ? manager : uri.path.startsWith('/other/') ? otherManager : undefined,
+		} as unknown as RepositoriesManager;
+
+		try {
+			const uri = toPRUri(vscode.Uri.file('/other/src/a.ts'), otherPullRequest, 'base', otherPullRequest.head!.sha, 'src/a.ts', false, GitChangeType.MODIFY);
+			const marked = await markFileViewedOnOpen(uri, reposManager);
+
+			assert.deepStrictEqual({
+				marked,
+				otherMutations: otherMutate.callCount,
+				otherViewedState: otherPullRequest.fileChangeViewedState['src/a.ts'],
+				firstRepositoryMutations: mutate.callCount,
+				firstRepositoryViewedState: pullRequest.fileChangeViewedState['src/a.ts'],
+			}, {
+				marked: true,
+				otherMutations: 1,
+				otherViewedState: ViewedState.VIEWED,
+				firstRepositoryMutations: 0,
+				firstRepositoryViewedState: undefined,
+			});
+		} finally {
+			otherRepo.dispose();
+		}
+	});
+
+	it('marks a workspace file of a remote repository as viewed when its pull request is checked out', async function () {
+		const uri = vscode.Uri.from({ scheme: 'vscode-vfs', authority: 'github', path: '/repo/src/a.ts' });
+
+		const marked = await markFileViewedOnOpen(uri, reposManager);
+
+		assert.deepStrictEqual({ marked, mutations: mutate.callCount, viewedState: pullRequest.fileChangeViewedState['src/a.ts'] }, { marked: true, mutations: 1, viewedState: ViewedState.VIEWED });
+	});
+
 	it('leaves a file alone when its tab shows an older head commit of the pull request', async function () {
 		const staleUri = toPRUri(vscode.Uri.file('/repo/src/a.ts'), pullRequest, 'base', 'stale-head-sha', 'src/a.ts', false, GitChangeType.MODIFY);
 
