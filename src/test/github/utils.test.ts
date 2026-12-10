@@ -117,6 +117,8 @@ describe('utils', () => {
 			{ input: 'Issue ;A', expected: 'Issue-A' },
 			{ input: 'Issue ~A', expected: 'Issue-A' },
 			{ input: 'Issue #A', expected: 'Issue-A' },
+			{ input: 'Support Result<T>', expected: 'Support-ResultT' },
+			{ input: 'Issue A | B', expected: 'Issue-A-B' },
 		].forEach(testCase => {
 			it(`Transforms '${testCase.input}' into '${testCase.expected}'`, () => {
 				const actual = sanitizeIssueTitle(testCase.input);
