@@ -2011,6 +2011,120 @@ describe('Overview', function () {
 				assert.strictEqual(stackVisibleWhenScrolled, true, `from ${tab.textContent}`);
 			}
 		});
+
+		const stackOfTwo = (): PullRequestStack => ({
+			position: 2,
+			size: 2,
+			base: 'main',
+			pullRequests: [
+				{ position: 1, number: 1233, title: 'First Change', head: 'D1', url: 'https://example.com/1233', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
+				{ position: 2, number: 1234, title: 'Second Change', head: 'D2', url: 'https://example.com/1234', state: GithubItemStateEnum.Open, isDraft: false, mergeable: PullRequestMergeability.Mergeable },
+			],
+		});
+
+		/** Renders the overview again whenever the pull request changes, such as once it is merged. */
+		function renderLiveOverview(pr: PullRequest, beforeRender: (context: PRContext) => void) {
+			const context = new PRContext(pr);
+			context.setPR(pr);
+			beforeRender(context);
+			const out = render(
+				<PullRequestContext.Provider value={context}>
+					<EditorRoot>{(current: PullRequest) => <Overview {...current} />}</EditorRoot>
+				</PullRequestContext.Provider>,
+			);
+			return { out, mergeNow: () => out.container.querySelector<HTMLButtonElement>('.merge-now .split-left') };
+		}
+
+		it('merges a pull request that is ready right away from next to the tabs', async function () {
+			let merge: SinonStub | undefined;
+			const { out, mergeNow } = renderLiveOverview(new PullRequestBuilder().overviewTabs(true).title('Add a feature').defaultMergeMethod('squash').build(),
+				context => { merge = sinon.stub(context, 'merge').resolves({ state: GithubItemStateEnum.Merged, revertable: true }); });
+
+			// Right after the last tab, but not in the tab list, which only has tabs.
+			assert(out.container.querySelector('.overview-tab-bar > [role="tablist"] + .merge-now'));
+			assert.strictEqual(mergeNow()?.textContent, 'Squash and Merge');
+			fireEvent.click(mergeNow()!);
+			assert.strictEqual(mergeNow()?.textContent, 'Merging...');
+			assert.strictEqual(mergeNow()?.disabled, true);
+
+			// It merges with the commit message that the merge in the checks tab suggests, without asking to confirm it.
+			await wait(() => assert.strictEqual(mergeNow(), null));
+			assert.deepStrictEqual(merge?.args, [[{ title: 'Add a feature (#1234)', description: '', method: 'squash', email: 'email-address' }]]);
+		});
+
+		it('merges right away with a method from the menu next to the tabs, but not with one from the menu in the checks tab', function () {
+			let merge: SinonStub | undefined;
+			const { context, out } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).build(),
+				context => { merge = sinon.stub(context, 'merge').returns(new Promise(() => { })); });
+			const mergesNow = (selector: string) => JSON.parse(out.container.querySelector(`${selector} .split-right`)!.getAttribute('data-vscode-context')!).mergeNow;
+			assert.strictEqual(mergesNow('.merge-now'), true);
+			assert.strictEqual(mergesNow('#status-checks'), false);
+
+			act(() => context.handleMessage({ command: 'pr.select-merge-method', method: 'merge', mergeNow: false }));
+			assert(out.container.querySelector('#status-checks #merge-comment-form'));
+			assert.strictEqual(merge?.callCount, 0);
+
+			act(() => context.handleMessage({ command: 'pr.select-merge-method', method: 'rebase', mergeNow: true }));
+			assert.deepStrictEqual(merge?.args.map(([args]) => args.method), ['rebase']);
+		});
+
+		it('ignores a method chosen from the menu next to the tabs once the pull request can\'t be merged right away', function () {
+			let merge: SinonStub | undefined;
+			const { context } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).mergeable(PullRequestMergeability.Conflict).build(),
+				context => { merge = sinon.stub(context, 'merge').returns(new Promise(() => { })); });
+
+			act(() => context.handleMessage({ command: 'pr.select-merge-method', method: 'squash', mergeNow: true }));
+
+			assert.strictEqual(merge?.callCount, 0);
+		});
+
+		it('only offers to merge from next to the tabs when the pull request can be merged right away', function () {
+			const tabbedPullRequest = () => new PullRequestBuilder().overviewTabs(true);
+			const queued: MergeQueueEntry = { position: 1, state: MergeQueueState.Queued, url: 'https://github.com/owner/name/queue/main' };
+			const cases: [string, PullRequest, label: string | undefined, hasMethodMenu: boolean][] = [
+				['mergeable', tabbedPullRequest().build(), 'Merge Pull Request', true],
+				['mergeable with only one method', tabbedPullRequest().mergeMethodsAvailability({ merge: false, squash: true, rebase: false }).build(), 'Squash and Merge', false],
+				['mergeable with a merge queue', tabbedPullRequest().mergeQueueMethod('squash').build(), 'Add to Merge Queue', false],
+				['in a stack', tabbedPullRequest().stack(stackOfTwo()).build(), 'Merge Stack (2 Pull Requests)', true],
+				['in a stack with a merge queue', tabbedPullRequest().stack(stackOfTwo()).mergeQueueMethod('squash').build(), 'Add Stack to Merge Queue', false],
+				['conflicting', tabbedPullRequest().mergeable(PullRequestMergeability.Conflict).build(), undefined, false],
+				['a draft', tabbedPullRequest().isDraft(true).build(), undefined, false],
+				['without write permission', tabbedPullRequest().hasWritePermission(false).build(), undefined, false],
+				['in the merge queue', tabbedPullRequest().mergeQueueMethod('squash').mergeQueueEntry(queued).build(), undefined, false],
+				['in a stack that is being merged', tabbedPullRequest().stack(stackOfTwo()).stackMergeStatus('pending').build(), undefined, false],
+				['merged', tabbedPullRequest().state(GithubItemStateEnum.Merged).build(), undefined, false],
+				['mergeable without tabs', new PullRequestBuilder().build(), undefined, false],
+			];
+			for (const [description, pr, label, hasMethodMenu] of cases) {
+				const out = render(
+					<PullRequestContext.Provider value={new PRContext(pr)}>
+						<Overview {...pr} />
+					</PullRequestContext.Provider>,
+				);
+				assert.strictEqual(out.container.querySelector('.merge-now .split-left')?.textContent, label, description);
+				assert.strictEqual(!!out.container.querySelector('.merge-now .split-right'), hasMethodMenu, description);
+				cleanup();
+			}
+		});
+
+		it('merges a stack and adds to the merge queue from next to the tabs', async function () {
+			let mergeStack: SinonStub | undefined;
+			const stack = renderLiveOverview(new PullRequestBuilder().overviewTabs(true).defaultMergeMethod('squash').stack(stackOfTwo()).build(),
+				context => { mergeStack = sinon.stub(context, 'mergeStack').resolves({ status: 'merged', state: GithubItemStateEnum.Merged }); });
+			assert.strictEqual(stack.mergeNow()?.title, 'Merge Stack (2 Pull Requests) using Squash and Merge');
+			fireEvent.click(stack.mergeNow()!);
+			await wait(() => assert.strictEqual(stack.mergeNow(), null));
+			assert.deepStrictEqual(mergeStack?.args, [['squash']]);
+			cleanup();
+
+			let enqueue: SinonStub | undefined;
+			const queue = renderLiveOverview(new PullRequestBuilder().overviewTabs(true).mergeQueueMethod('squash').build(),
+				context => { enqueue = sinon.stub(context, 'enqueue').resolves(); });
+			fireEvent.click(queue.mergeNow()!);
+			assert.strictEqual(queue.mergeNow()?.textContent, 'Adding to Merge Queue...');
+			await wait(() => assert.strictEqual(queue.mergeNow()?.textContent, 'Add to Merge Queue'));
+			assert(enqueue?.calledOnce);
+		});
 	});
 
 	it('splits the overview into tabs according to the experimental setting and the window', function () {

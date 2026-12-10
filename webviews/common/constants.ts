@@ -22,3 +22,8 @@ export const REVEAL_TIMELINE_EVENT = 'revealTimeline';
  * Emitted with a merge method when it is chosen from the merge button's menu, which VS Code shows outside of the page.
  */
 export const SELECT_MERGE_METHOD_EVENT = 'selectMergeMethod';
+
+/**
+ * Emitted with a merge method when it is chosen from the menu of the button that merges right away, next to the overview's tabs.
+ */
+export const MERGE_NOW_EVENT = 'mergeNow';
