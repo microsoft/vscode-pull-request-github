@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { default as assert } from 'assert';
+import * as vscode from 'vscode';
 
 import { MockRepository } from '../mocks/mockRepository';
 import { PullRequestGitHelper } from '../../github/pullRequestGitHelper';
@@ -21,6 +22,7 @@ import { RefType } from '../../api/api1';
 import { RepositoryBuilder } from '../builders/rest/repoBuilder';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { GitHubServerType } from '../../common/authentication';
+import { mockCheckoutBranchTitle } from '../mocks/mockCheckoutBranchTitle';
 
 describe('PullRequestGitHelper', function () {
 	let sinon: SinonSandbox;
@@ -261,6 +263,60 @@ describe('PullRequestGitHelper', function () {
 			assert.strictEqual(uniqueBranch.commit, 'remote-commit-hash', 'Unique branch should have remote commit');
 			assert.strictEqual(repository.state.HEAD?.name, 'pr/me/100', 'Should check out the unique branch');
 		});
+
+		describe('new branch for a same-repository pull request', function () {
+			async function createSameRepositoryPullRequest() {
+				const url = 'git@github.com:owner/name.git';
+				const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+				const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+				const prItem = convertRESTPullRequestToRawPullRequest(
+					new PullRequestBuilder()
+						.number(100)
+						.user(u => u.login('me'))
+						.base(b => {
+							(b.repo)(r => (<RepositoryBuilder>r).clone_url('git@github.com:owner/name.git'));
+						})
+						.head(h => {
+							h.repo(r => (<RepositoryBuilder>r).clone_url('git@github.com:owner/name.git'));
+							h.ref('my-branch');
+						})
+						.build(),
+					gitHubRepository,
+				);
+
+				await repository.createBranch('refs/remotes/origin/my-branch', false, 'remote-commit-hash');
+				// Like `git fetch origin my-branch`, only update the remote-tracking branch; MockRepository.fetch would also create a local branch.
+				const fetch = sinon.stub(repository, 'fetch').resolves();
+				return { remote, fetch, pullRequest: new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem) };
+			}
+
+			it('creates the branch with the configured checkout branch name', async function () {
+				const { remote, fetch, pullRequest } = await createSameRepositoryPullRequest();
+				mockCheckoutBranchTitle(sinon, 'review/${number}', repository.rootUri);
+
+				await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+
+				const branch = await repository.getBranch('review/100');
+				assert.deepStrictEqual(
+					{ fetches: fetch.args, head: repository.state.HEAD?.name, commit: branch.commit, upstream: branch.upstream, prMetadata: await repository.getConfig('branch.review/100.github-pr-owner-number') },
+					{ fetches: [['origin', 'my-branch']], head: 'review/100', commit: 'remote-commit-hash', upstream: { remote: 'origin', name: 'my-branch' }, prMetadata: 'owner#name#100' },
+				);
+				await assert.rejects(repository.getBranch('my-branch'), 'Should not create a branch named after the PR head');
+			});
+
+			it('keeps the pull request branch name when no checkout branch name is configured', async function () {
+				const { remote, fetch, pullRequest } = await createSameRepositoryPullRequest();
+
+				await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+
+				const branch = await repository.getBranch('my-branch');
+				assert.deepStrictEqual(
+					{ fetches: fetch.args, head: repository.state.HEAD?.name, commit: branch.commit, upstream: branch.upstream, prMetadata: await repository.getConfig('branch.my-branch.github-pr-owner-number') },
+					{ fetches: [['origin', 'my-branch']], head: 'my-branch', commit: 'remote-commit-hash', upstream: { remote: 'origin', name: 'my-branch' }, prMetadata: 'owner#name#100' },
+				);
+			});
+		});
 	});
 
 	describe('checkoutFromFork', function () {
@@ -313,6 +369,152 @@ describe('PullRequestGitHelper', function () {
 				},
 			});
 			assert.strictEqual(await repository.getConfig('branch.pr/me/100.github-pr-owner-number'), 'owner#name#100');
+		});
+	});
+
+	describe('calculateUniqueBranchNameForPR', function () {
+		it('uses default template to create branch name', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Add new feature')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'pr/testuser/42', 'Should use default template');
+		});
+
+		it('uses custom template with ${owner} and ${number}', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Add new feature')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+
+			// Set custom template
+			const configStub = sinon.stub().returns('feature/${owner}-${number}');
+			sinon.stub(vscode.workspace, 'getConfiguration').returns({
+				get: configStub,
+			} as any);
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'feature/testuser-42', 'Should use custom template with ${owner} and ${number}');
+		});
+
+		it('uses custom template with ${title}', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Add new feature')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+
+			// Set custom template
+			const configStub = sinon.stub().returns('pr-${number}-${title}');
+			sinon.stub(vscode.workspace, 'getConfiguration').returns({
+				get: configStub,
+			} as any);
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'pr-42-Add-new-feature', 'Should use custom template with sanitized title');
+		});
+
+		it('uses the template of the repository folder and drops characters git rejects from the title', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Support Result<T> | Option<T>')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+			mockCheckoutBranchTitle(sinon, 'review/${number}/${title}', repository.rootUri);
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'review/42/Support-ResultT-OptionT');
+		});
+
+		for (const { template, title, expected } of [
+			{ template: '${title}', title: '- Update dependencies', expected: 'Update-dependencies' },
+			{ template: '${sanitizedLowercaseTitle}', title: '-- Update Dependencies', expected: 'update-dependencies' },
+			{ template: 'review/${number}/${title}', title: '???', expected: 'review/42/42' },
+			{ template: '${sanitizedLowercaseTitle}', title: '- ?', expected: '42' },
+		]) {
+			it(`creates a branch name git accepts from template '${template}' and title '${title}'`, async function () {
+				const url = 'git@github.com:owner/name.git';
+				const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+				const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+				const prItem = convertRESTPullRequestToRawPullRequest(
+					new PullRequestBuilder()
+						.number(42)
+						.user(u => u.login('testuser'))
+						.title(title)
+						.build(),
+					gitHubRepository,
+				);
+
+				const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+				mockCheckoutBranchTitle(sinon, template, repository.rootUri);
+
+				const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+				assert.strictEqual(branchName, expected);
+			});
+		}
+
+		it('creates unique branch name when branch already exists', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Add new feature')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+
+			// Create existing branch with the same name
+			await repository.createBranch('pr/testuser/42', false, 'some-commit-hash');
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'pr/testuser/42-1', 'Should append -1 when branch exists');
 		});
 	});
 
