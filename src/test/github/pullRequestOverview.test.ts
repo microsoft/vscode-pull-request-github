@@ -1052,6 +1052,26 @@ describe('PullRequestOverview', function () {
 			});
 		});
 
+		describe('whether the pull request is from another repository', function () {
+			const isCrossRepository = () => messages.find(message => message.command === 'pr.initialize')?.pullrequest?.isCrossRepository;
+
+			it('is not for a branch in the same repository', async function () {
+				await openPanel();
+
+				assert.strictEqual(isCrossRepository(), false);
+			});
+
+			it('is for a fork', async function () {
+				prModel.update(convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1000)
+					.head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/contributor/reponame.git')))
+					.build(), repo));
+
+				await openPanel();
+
+				assert.strictEqual(isCrossRepository(), true);
+			});
+		});
+
 		it('loads the stack while the rest of the page loads, and shows it after the page', async function () {
 			const getStack = sinon.stub(prModel, 'getStack').resolves(undefined);
 			let releaseAccess!: () => void;

@@ -282,13 +282,13 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				}
 			}),
 			vscode.commands.registerCommand('pr.mergeMenuMerge', (ctx: MergeMethodMenuContext) => {
-				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('merge');
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('merge', !!ctx.mergeNow);
 			}),
 			vscode.commands.registerCommand('pr.mergeMenuSquash', (ctx: MergeMethodMenuContext) => {
-				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('squash');
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('squash', !!ctx.mergeNow);
 			}),
 			vscode.commands.registerCommand('pr.mergeMenuRebase', (ctx: MergeMethodMenuContext) => {
-				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('rebase');
+				return PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number)?.selectMergeMethod('rebase', !!ctx.mergeNow);
 			}),
 			vscode.commands.registerCommand('review.approveDescription', (ctx: ReviewCommentContext) => {
 				const panel = PullRequestOverviewPanel.findPanel(ctx.owner, ctx.repo, ctx.number);
@@ -537,11 +537,13 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	protected override continueOnGitHub() {
-		const isCrossRepository: boolean =
-			!!this._item.base &&
-			!!this._item.head &&
-			!this._item.base.repositoryCloneUrl.equals(this._item.head.repositoryCloneUrl);
-		return super.continueOnGitHub() && isCrossRepository;
+		return super.continueOnGitHub() && this.isCrossRepository();
+	}
+
+	private isCrossRepository(pullRequest: PullRequestModel = this._item): boolean {
+		return !!pullRequest.base &&
+			!!pullRequest.head &&
+			!pullRequest.base.repositoryCloneUrl.equals(pullRequest.head.repositoryCloneUrl);
 	}
 
 	protected override updateItem(pullRequestModel: PullRequestModel): Promise<void> {
@@ -669,6 +671,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				isRemoteBaseDeleted: pullRequest.isRemoteBaseDeleted,
 				isRemoteHeadDeleted: pullRequest.isRemoteHeadDeleted,
 				isLocalHeadDeleted: false,
+				isCrossRepository: this.isCrossRepository(pullRequest),
 				...this.getBranchLabels(pullRequest),
 				qualifiedHead: pullRequest.head ? `${pullRequest.head.owner}/${pullRequest.remote.repositoryName}:${pullRequest.head.ref}` : '',
 				repositoryDefaultBranch: defaultBranch,
@@ -1706,9 +1709,9 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		await this.refreshTimeline();
 	}
 
-	/** Opens the merge confirmation for a method chosen from the merge button's menu. */
-	private async selectMergeMethod(method: MergeMethod): Promise<void> {
-		await this._postMessage({ command: 'pr.select-merge-method', method });
+	/** Merges with, or opens the merge confirmation for, a method chosen from a merge button's menu. */
+	private async selectMergeMethod(method: MergeMethod, mergeNow: boolean): Promise<void> {
+		await this._postMessage({ command: 'pr.select-merge-method', method, mergeNow });
 	}
 
 	private async checkoutDefaultBranch(message: IRequestMessage<string>): Promise<void> {

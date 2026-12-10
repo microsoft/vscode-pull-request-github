@@ -14,7 +14,7 @@ import { commands, contexts } from '../common/executeCommands';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { Remote } from '../common/remote';
-import { AUTO_REFRESH_QUERIES, FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, QUERIES, REMOTES, SHOW_PULL_REQUEST_NUMBER_IN_TREE, URI, URIS } from '../common/settingKeys';
+import { AUTO_REFRESH_QUERIES, FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, QUERIES, REMOTES, SCM, SHOW_PULL_REQUEST_NUMBER_IN_TREE, STRUCTURAL_DIFF_ENABLED, URI, URIS } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
 import { formatError } from '../common/utils';
@@ -248,7 +248,8 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 				|| e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${SHOW_PULL_REQUEST_NUMBER_IN_TREE}`)
 				|| e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${PULL_REQUEST_AVATAR_DISPLAY}`)
 				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URIS}`)
-				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URI}`)) {
+				|| e.affectsConfiguration(`${GITHUB_ENTERPRISE}.${URI}`)
+				|| e.affectsConfiguration(`${SCM}.${STRUCTURAL_DIFF_ENABLED}`)) {
 				this.refreshAll();
 			}
 		}));
