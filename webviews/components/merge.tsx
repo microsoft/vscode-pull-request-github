@@ -29,11 +29,12 @@ import {
 	PullRequestCheckStatus,
 	PullRequestMergeability,
 	PullRequestReviewRequirement,
+	PullRequestStack,
 	reviewerId,
 	ReviewState,
 } from '../../src/github/interface';
-import { MergeMethodMenuContext, PullRequest, ReadyForReviewAndMergeContext, ReadyForReviewContext } from '../../src/github/views';
-import { SELECT_MERGE_METHOD_EVENT } from '../common/constants';
+import { MergeMethodMenuContext, PullRequest, ReadyForReviewAndMergeContext, ReadyForReviewContext, StackMergeResult } from '../../src/github/views';
+import { MERGE_NOW_EVENT, SELECT_MERGE_METHOD_EVENT } from '../common/constants';
 import PullRequestContext from '../common/context';
 import emitter from '../common/events';
 import { useBusyAction, usePendingAction } from '../common/hooks';
@@ -793,6 +794,29 @@ const EnqueueButton = () => {
 	return <button onClick={() => run(enqueue)} disabled={isBusy}>{isBusy ? 'Adding to Merge Queue...' : 'Add to Merge Queue'}</button>;
 };
 
+function getAvailableMergeMethods(pr: PullRequest): MergeMethod[] {
+	return MERGE_METHOD_ORDER.filter(method => pr.mergeMethodsAvailability[method]);
+}
+
+/** The repository's default merge method, or the first one that it allows when it doesn't allow its default. */
+function getDefaultMergeMethod(pr: PullRequest): MergeMethod {
+	return pr.mergeMethodsAvailability[pr.defaultMergeMethod] ? pr.defaultMergeMethod : getAvailableMergeMethods(pr)[0] ?? pr.defaultMergeMethod;
+}
+
+function getMergeMethodMenuContext(pr: PullRequest, mergeNow: boolean): string {
+	return JSON.stringify({
+		'preventDefaultContextMenuItems': true,
+		'github:mergeMenu': true,
+		'github:mergeMenuMerge': !!pr.mergeMethodsAvailability.merge,
+		'github:mergeMenuSquash': !!pr.mergeMethodsAvailability.squash,
+		'github:mergeMenuRebase': !!pr.mergeMethodsAvailability.rebase,
+		owner: pr.owner,
+		repo: pr.repo,
+		number: pr.number,
+		mergeNow,
+	} satisfies MergeMethodMenuContext);
+}
+
 export const Merge = (pr: PullRequest) => {
 	const [selectedMethod, selectMethod] = useState<MergeMethod | null>(null);
 
@@ -816,26 +840,93 @@ export const Merge = (pr: PullRequest) => {
 		return <ConfirmMerge pr={pr} method={selectedMethod} cancel={() => selectMethod(null)} />;
 	}
 
-	const availableMethods = MERGE_METHOD_ORDER.filter(method => pr.mergeMethodsAvailability[method]);
-	const defaultMethod = pr.mergeMethodsAvailability[pr.defaultMergeMethod] ? pr.defaultMergeMethod : availableMethods[0] ?? pr.defaultMergeMethod;
+	const defaultMethod = getDefaultMergeMethod(pr);
 	return (
 		<div className="automerge-section merge-actions">
 			<ContextDropdown
-				optionsContext={() => JSON.stringify({
-					'preventDefaultContextMenuItems': true,
-					'github:mergeMenu': true,
-					'github:mergeMenuMerge': !!pr.mergeMethodsAvailability.merge,
-					'github:mergeMenuSquash': !!pr.mergeMethodsAvailability.squash,
-					'github:mergeMenuRebase': !!pr.mergeMethodsAvailability.rebase,
-					owner: pr.owner,
-					repo: pr.repo,
-					number: pr.number,
-				} satisfies MergeMethodMenuContext)}
+				optionsContext={() => getMergeMethodMenuContext(pr, false)}
 				defaultAction={() => selectMethod(defaultMethod)}
 				defaultOptionLabel={() => MERGE_BUTTON_LABELS[defaultMethod]}
 				defaultOptionValue={() => defaultMethod}
 				optionsTitle='Choose Merge Method'
-				hasSingleAction={availableMethods.length < 2}
+				hasSingleAction={getAvailableMergeMethods(pr).length < 2}
+				spreadable={false}
+			/>
+		</div>
+	);
+};
+
+/** Whether the user can merge the pull request, or add it to the merge queue, right away. */
+function canMergeNow(pr: PullRequest): boolean {
+	return getMergeReadiness(pr) === 'ready' && pr.hasWritePermission && !pr.mergeQueueEntry && !pr.stackMergeStatus;
+}
+
+/**
+ * Merges a pull request that is ready right away, with the default commit message of the method that is chosen, from
+ * right after the tabs of the overview. The merge actions in the checks tab are the ones that ask to confirm the commit message.
+ */
+export const MergeNow = ({ pr }: { pr: PullRequest }) => {
+	const { merge, mergeStack, enqueue, updatePR } = useContext(PullRequestContext);
+	const [busy, run] = useBusyAction();
+	const queue = !!pr.mergeQueueMethod;
+
+	const mergeWith = (method: MergeMethod) => {
+		// The menu can still be open when the pull request stops being ready to merge.
+		if (!canMergeNow(pr)) {
+			return;
+		}
+		run(async () => {
+			if (pr.stack) {
+				const result = await mergeStack(method);
+				if (result.status !== 'cancelled') {
+					updatePR(getStackMergeChange(pr, result));
+				}
+			} else if (queue) {
+				await enqueue();
+			} else {
+				updatePR(await merge({
+					title: getDefaultTitleText(method, pr),
+					description: getDefaultDescriptionText(method, pr),
+					method,
+					email: pr.emailForCommit,
+				}));
+			}
+		}).catch(() => {
+			// The extension shows why the merge failed.
+		});
+	};
+
+	useEffect(() => {
+		emitter.addListener(MERGE_NOW_EVENT, mergeWith);
+		return () => {
+			emitter.removeListener(MERGE_NOW_EVENT, mergeWith);
+		};
+	});
+
+	if (!canMergeNow(pr)) {
+		return null;
+	}
+
+	const method = getDefaultMergeMethod(pr);
+	const stack = pr.stack && getStackMergeScope(pr.stack, queue);
+	const label = stack?.label ?? (queue ? 'Add to Merge Queue' : MERGE_BUTTON_LABELS[method]);
+	const progress = stack?.progress ?? (queue ? 'Adding to Merge Queue...' : 'Merging...');
+	return (
+		<div className="merge-now">
+			<ContextDropdown
+				optionsContext={() => getMergeMethodMenuContext(pr, true)}
+				defaultAction={() => mergeWith(method)}
+				defaultOptionLabel={() => <>
+					{busy ? <span className="loading-button">{loadingIcon}</span> : gitMergeIcon}
+					<span className="merge-now-label">{busy ? progress : label}</span>
+				</>}
+				// The label of a stack's merge doesn't say which method it uses.
+				defaultOptionTitle={stack && !queue ? `${label} using ${MERGE_METHODS[method]}` : label}
+				defaultOptionValue={() => method}
+				optionsTitle='Choose Merge Method'
+				disabled={busy}
+				// A merge queue merges with its own method.
+				hasSingleAction={queue || getAvailableMergeMethods(pr).length < 2}
 				spreadable={false}
 			/>
 		</div>
@@ -960,6 +1051,31 @@ export function getMergeReadiness(pr: PullRequest): MergeReadiness | undefined {
 	return pr.reviewRequirement?.state === CheckState.Pending ? 'changes-requested' : 'blocked';
 }
 
+/**
+ * Merging a stack from a pull request merges it and the open pull requests below it, which is only part of the stack
+ * while there are open pull requests above it.
+ */
+function getStackMergeScope(stack: PullRequestStack, queue: boolean) {
+	const open = stack.pullRequests.filter(entry => entry.state === GithubItemStateEnum.Open);
+	const count = 1 + open.filter(entry => entry.position < stack.position).length;
+	const stackName = count < open.length ? 'Partial Stack' : 'Stack';
+	return {
+		open,
+		count,
+		label: queue ? `Add ${stackName} to Merge Queue` : `Merge ${stackName} (${pluralize(count, 'Pull Request')})`,
+		progress: queue ? `Adding ${stackName} to Merge Queue...` : `Merging ${stackName}...`,
+	};
+}
+
+/** How the pull request changes once a merge of its stack is done rather than cancelled. */
+function getStackMergeChange(pr: PullRequest, result: StackMergeResult): Partial<PullRequest> {
+	return {
+		state: result.state ?? pr.state,
+		revertable: result.status === 'merged',
+		stackMergeStatus: result.status === 'pending' || result.status === 'enqueued' ? result.status : undefined,
+	};
+}
+
 export const MergeStack = ({ pr }: { pr: PullRequest }) => {
 	const { mergeStack, updatePR } = useContext(PullRequestContext);
 	const [method, setMethod] = useState<MergeMethod>(pr.defaultMergeMethod);
@@ -970,20 +1086,18 @@ export const MergeStack = ({ pr }: { pr: PullRequest }) => {
 		throw new Error('A pull request stack is required for stack merge actions.');
 	}
 	const queue = !!pr.mergeQueueMethod;
-	const open = pr.stack.pullRequests.filter(entry => entry.state === GithubItemStateEnum.Open);
-	const count = 1 + open.filter(entry => entry.position < pr.stack!.position).length;
+	const { open, count, label, progress } = getStackMergeScope(pr.stack, queue);
 	const downstack = count - 1;
-	const stackName = count < open.length ? 'Partial Stack' : 'Stack';
 	const downstackDescription = `${downstack} open pull request${downstack === 1 ? '' : 's'} below it`;
 	// Merging the pull request at the top of the stack also merges every open pull request below it.
 	const top = getStackMergeAllTarget(pr.stack, pr.number);
 	const actions = {
 		stack: {
-			label: queue ? `Add ${stackName} to Merge Queue` : `Merge ${stackName} (${count} Pull Request${count === 1 ? '' : 's'})`,
+			label,
 			prompt: queue
 				? downstack ? `Add this pull request and ${downstackDescription} to the merge queue?` : 'Add this pull request to the merge queue?'
 				: downstack ? `Merge this pull request and ${downstackDescription}?` : 'Merge this pull request?',
-			progress: queue ? `Adding ${stackName} to Merge Queue...` : `Merging ${stackName}...`,
+			progress,
 			upTo: undefined,
 		},
 		all: top && {
@@ -1008,11 +1122,7 @@ export const MergeStack = ({ pr }: { pr: PullRequest }) => {
 			setError(undefined);
 			const result = await (confirmed?.upTo === undefined ? mergeStack(method) : mergeStack(method, confirmed.upTo));
 			if (result.status !== 'cancelled') {
-				updatePR({
-					state: result.state ?? pr.state,
-					revertable: result.status === 'merged',
-					stackMergeStatus: result.status === 'pending' || result.status === 'enqueued' ? result.status : undefined,
-				});
+				updatePR(getStackMergeChange(pr, result));
 			}
 			setConfirming(undefined);
 		} catch (mergeError) {

@@ -55,7 +55,7 @@ html {
 	border-bottom: none;
 }
 
-/* The tabs, with the action of the selected tab on their right. */
+/* The tabs, with the merge button right after them and the action of the selected tab at the end of the bar. */
 .overview-tab-bar {
 	display: flex;
 	align-items: center;
@@ -63,7 +63,7 @@ html {
 	margin-bottom: 24px;
 }
 
-/* The line under the tabs stops at the last tab rather than continuing under the action. The selected tab's underline covers it. */
+/* The line under the tabs stops at the last tab rather than continuing under the buttons. The selected tab's underline covers it. */
 .overview-tab-list {
 	display: flex;
 	flex-shrink: 0;
@@ -177,6 +177,59 @@ html {
 	max-width: 100%;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+/* A pull request that is ready is merged from right after the tabs, with a button that stands out from them without making the bar taller. */
+#overview-tabs .merge-now {
+	display: flex;
+	min-width: 0;
+}
+
+#overview-tabs .merge-now .primary-split-button {
+	max-width: 100%;
+}
+
+#overview-tabs .merge-now button.split-left {
+	align-items: center;
+	gap: 6px;
+	padding: 4px 12px;
+	font-weight: 600;
+}
+
+#overview-tabs .merge-now button.split-left > :is(.icon, .loading-button) {
+	flex-shrink: 0;
+}
+
+/* Like the chevron, the icons are the color of the label. */
+#overview-tabs .merge-now button.split-left .icon svg path {
+	fill: unset;
+}
+
+#overview-tabs .merge-now button.split-left .loading-button {
+	margin-right: 0;
+}
+
+/* Narrow overviews shorten the label rather than wrap the bar; the title has the full label. */
+#overview-tabs .merge-now-label {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* The chevron is as far from the separator as from the end of the button. */
+#overview-tabs .merge-now button.split-right {
+	width: 32px;
+}
+
+#overview-tabs .merge-now button.split-right .icon {
+	top: 50%;
+	right: 50%;
+	transform: translate(50%, -50%);
+}
+
+/* Only keyboard focus is outlined, since the outline of a half that was clicked would stick out above and below the separator. */
+#overview-tabs .merge-now button:focus:not(:focus-visible) {
+	outline: none;
 }
 
 #project a {

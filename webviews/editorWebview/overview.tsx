@@ -14,7 +14,7 @@ import emitter from '../common/events';
 import { AddComment, CommentPreview, CommentView } from '../components/comment';
 import { Header, HeaderPreview } from '../components/header';
 import { checkIcon, closeIcon, loadingIcon, warningIcon } from '../components/icon';
-import { getMergeReadiness, MergeReadiness, StatusChecksSection } from '../components/merge';
+import { getMergeReadiness, MergeNow, MergeReadiness, StatusChecksSection } from '../components/merge';
 import Sidebar, { CollapsibleSidebar, SidebarPreview } from '../components/sidebar';
 import { StackRecommendationBanner } from '../components/stackRecommendation';
 import { StickyHeader, useStickyHeader } from '../components/stickyHeader';
@@ -229,6 +229,8 @@ const OverviewTabs = (pr: PullRequest) => {
 					</button>
 				)}
 			</div>
+			{/* Not in the tab list, which only has tabs. */}
+			<MergeNow pr={pr} />
 			{/* Like the panels, the actions of the other tabs stay rendered, so that one that is running stays disabled. */}
 			{overviewTabs.map(tab => {
 				const action = sessionActions[tab.id];
