@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- Customizable PR checkout branch names with the `githubPullRequests.pullRequestCheckoutBranchTitle` setting. This allows you to configure the branch name pattern when checking out pull requests, similar to the existing `githubIssues.issueBranchTitle` setting for issues. Supported variables include `${owner}`, `${number}`, `${title}`, and `${sanitizedLowercaseTitle}`. When the setting is not set, pull requests from the same repository keep their branch name, and `pr/${owner}/${number}` is used for pull requests from forks and when a local branch with the pull request's branch name already exists.
+
 ## 0.186.0
 
 ### Changes

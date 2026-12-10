@@ -8,11 +8,12 @@
  */
 import * as vscode from 'vscode';
 import { IResolvedPullRequestModel, PullRequestModel } from './pullRequestModel';
+import { sanitizeIssueTitle } from './utils';
 import { Branch, Repository } from '../api/api';
 import Logger from '../common/logger';
 import { Protocol } from '../common/protocol';
 import { parseRepositoryRemotesAsync, Remote } from '../common/remote';
-import { PR_SETTINGS_NAMESPACE, PULL_PR_BRANCH_BEFORE_CHECKOUT, PullPRBranchVariants } from '../common/settingKeys';
+import { PR_SETTINGS_NAMESPACE, PULL_PR_BRANCH_BEFORE_CHECKOUT, PULL_REQUEST_CHECKOUT_BRANCH_TITLE, PullPRBranchVariants } from '../common/settingKeys';
 
 const PullRequestRemoteMetadataKey = 'github-pr-remote';
 export const PullRequestMetadataKey = 'github-pr-owner-number';
@@ -162,6 +163,9 @@ export class PullRequestGitHelper {
 			}
 		} catch (err) {
 			// there is no local branch with the same name, so we are good to create and checkout the remote branch.
+			if (PullRequestGitHelper.isCheckoutBranchTitleConfigured()) {
+				localBranchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			}
 			Logger.appendLine(
 				`Branch ${localBranchName} doesn't exist on local disk yet. Creating from remote.`,
 				PullRequestGitHelper.ID,
@@ -442,11 +446,54 @@ export class PullRequestGitHelper {
 		}
 	}
 
+	/**
+	 * Performs variable substitution for PR checkout branch names.
+	 * Note: This is separate from the variableSubstitution in utils.ts because
+	 * the semantics differ - ${owner} refers to the PR author, not the repo owner.
+	 */
+	private static prBranchNameVariableSubstitution(
+		template: string,
+		pullRequest: PullRequestModel,
+	): string {
+		const VARIABLE_PATTERN = /\$\{([^-]*?)(-.*?)?\}/g;
+		return template.replace(VARIABLE_PATTERN, (match: string, variable: string) => {
+			switch (variable) {
+				case 'owner':
+					return pullRequest.author.login;
+				case 'number':
+					return `${pullRequest.number}`;
+				case 'title':
+					return sanitizeIssueTitle(pullRequest.title);
+				case 'sanitizedLowercaseTitle':
+					return sanitizeIssueTitle(pullRequest.title).toLowerCase();
+				default:
+					return match;
+			}
+		});
+	}
+
+	/**
+	 * Whether the user set the checkout branch name template themselves. Pull requests from the same
+	 * repository keep their head branch name unless the template is configured.
+	 */
+	private static isCheckoutBranchTitleConfigured(): boolean {
+		const inspected = vscode.workspace
+			.getConfiguration(PR_SETTINGS_NAMESPACE)
+			.inspect<string>(PULL_REQUEST_CHECKOUT_BRANCH_TITLE);
+		return inspected?.globalValue !== undefined
+			|| inspected?.workspaceValue !== undefined
+			|| inspected?.workspaceFolderValue !== undefined;
+	}
+
 	static async calculateUniqueBranchNameForPR(
 		repository: Repository,
 		pullRequest: PullRequestModel,
 	): Promise<string> {
-		const branchName = `pr/${pullRequest.author.login}/${pullRequest.number}`;
+		const template = vscode.workspace
+			.getConfiguration(PR_SETTINGS_NAMESPACE)
+			.get<string>(PULL_REQUEST_CHECKOUT_BRANCH_TITLE)!;
+
+		const branchName = PullRequestGitHelper.prBranchNameVariableSubstitution(template, pullRequest);
 		let result = branchName;
 		let number = 1;
 
