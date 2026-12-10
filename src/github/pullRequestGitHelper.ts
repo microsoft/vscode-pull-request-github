@@ -463,9 +463,11 @@ export class PullRequestGitHelper {
 				case 'number':
 					return `${pullRequest.number}`;
 				case 'title':
-					return sanitizeIssueTitle(pullRequest.title);
-				case 'sanitizedLowercaseTitle':
-					return sanitizeIssueTitle(pullRequest.title).toLowerCase();
+				case 'sanitizedLowercaseTitle': {
+					// Git rejects branch names that start with a dash or have an empty path segment.
+					const title = sanitizeIssueTitle(pullRequest.title).replace(/^-+/, '') || `${pullRequest.number}`;
+					return variable === 'title' ? title : title.toLowerCase();
+				}
 				default:
 					return match;
 			}

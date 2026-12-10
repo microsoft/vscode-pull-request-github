@@ -466,6 +466,34 @@ describe('PullRequestGitHelper', function () {
 			assert.strictEqual(branchName, 'review/42/Support-ResultT-OptionT');
 		});
 
+		for (const { template, title, expected } of [
+			{ template: '${title}', title: '- Update dependencies', expected: 'Update-dependencies' },
+			{ template: '${sanitizedLowercaseTitle}', title: '-- Update Dependencies', expected: 'update-dependencies' },
+			{ template: 'review/${number}/${title}', title: '???', expected: 'review/42/42' },
+			{ template: '${sanitizedLowercaseTitle}', title: '- ?', expected: '42' },
+		]) {
+			it(`creates a branch name git accepts from template '${template}' and title '${title}'`, async function () {
+				const url = 'git@github.com:owner/name.git';
+				const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+				const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+				const prItem = convertRESTPullRequestToRawPullRequest(
+					new PullRequestBuilder()
+						.number(42)
+						.user(u => u.login('testuser'))
+						.title(title)
+						.build(),
+					gitHubRepository,
+				);
+
+				const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+				mockCheckoutBranchTitle(sinon, template, repository.rootUri);
+
+				const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+				assert.strictEqual(branchName, expected);
+			});
+		}
+
 		it('creates unique branch name when branch already exists', async function () {
 			const url = 'git@github.com:owner/name.git';
 			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
