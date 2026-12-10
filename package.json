@@ -141,7 +141,8 @@
 				"githubPullRequests.pullRequestCheckoutBranchTitle": {
 					"type": "string",
 					"default": "pr/${owner}/${number}",
-					"markdownDescription": "%githubPullRequests.pullRequestCheckoutBranchTitle.markdownDescription%"
+					"markdownDescription": "%githubPullRequests.pullRequestCheckoutBranchTitle.markdownDescription%",
+					"scope": "resource"
 				},
 				"githubPullRequests.defaultCreateOption": {
 					"type": "string",

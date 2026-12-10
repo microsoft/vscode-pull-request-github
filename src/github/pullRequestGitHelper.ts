@@ -163,7 +163,7 @@ export class PullRequestGitHelper {
 			}
 		} catch (err) {
 			// there is no local branch with the same name, so we are good to create and checkout the remote branch.
-			if (PullRequestGitHelper.isCheckoutBranchTitleConfigured()) {
+			if (PullRequestGitHelper.isCheckoutBranchTitleConfigured(repository)) {
 				localBranchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
 			}
 			Logger.appendLine(
@@ -476,9 +476,9 @@ export class PullRequestGitHelper {
 	 * Whether the user set the checkout branch name template themselves. Pull requests from the same
 	 * repository keep their head branch name unless the template is configured.
 	 */
-	private static isCheckoutBranchTitleConfigured(): boolean {
+	static isCheckoutBranchTitleConfigured(repository: Repository): boolean {
 		const inspected = vscode.workspace
-			.getConfiguration(PR_SETTINGS_NAMESPACE)
+			.getConfiguration(PR_SETTINGS_NAMESPACE, repository.rootUri)
 			.inspect<string>(PULL_REQUEST_CHECKOUT_BRANCH_TITLE);
 		return inspected?.globalValue !== undefined
 			|| inspected?.workspaceValue !== undefined
@@ -490,7 +490,7 @@ export class PullRequestGitHelper {
 		pullRequest: PullRequestModel,
 	): Promise<string> {
 		const template = vscode.workspace
-			.getConfiguration(PR_SETTINGS_NAMESPACE)
+			.getConfiguration(PR_SETTINGS_NAMESPACE, repository.rootUri)
 			.get<string>(PULL_REQUEST_CHECKOUT_BRANCH_TITLE)!;
 
 		const branchName = PullRequestGitHelper.prBranchNameVariableSubstitution(template, pullRequest);

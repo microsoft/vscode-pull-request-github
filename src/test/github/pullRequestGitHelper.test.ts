@@ -22,7 +22,7 @@ import { RefType } from '../../api/api1';
 import { RepositoryBuilder } from '../builders/rest/repoBuilder';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { GitHubServerType } from '../../common/authentication';
-import { PR_SETTINGS_NAMESPACE, PULL_REQUEST_CHECKOUT_BRANCH_TITLE } from '../../common/settingKeys';
+import { mockCheckoutBranchTitle } from '../mocks/mockCheckoutBranchTitle';
 
 describe('PullRequestGitHelper', function () {
 	let sinon: SinonSandbox;
@@ -291,26 +291,9 @@ describe('PullRequestGitHelper', function () {
 				return { remote, fetch, pullRequest: new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem) };
 			}
 
-			function configureCheckoutBranchTitle(template: string) {
-				const getConfiguration = vscode.workspace.getConfiguration;
-				sinon.stub(vscode.workspace, 'getConfiguration').callsFake((section?: string, scope?: vscode.ConfigurationScope | null) => {
-					const configuration = getConfiguration(section, scope);
-					if (section !== PR_SETTINGS_NAMESPACE) {
-						return configuration;
-					}
-					return {
-						...configuration,
-						get: <T>(key: string, defaultValue?: T) => key === PULL_REQUEST_CHECKOUT_BRANCH_TITLE ? template : configuration.get(key, defaultValue),
-						inspect: <T>(key: string) => key === PULL_REQUEST_CHECKOUT_BRANCH_TITLE
-							? { key: `${PR_SETTINGS_NAMESPACE}.${key}`, defaultValue: 'pr/${owner}/${number}', globalValue: template }
-							: configuration.inspect<T>(key),
-					} as vscode.WorkspaceConfiguration;
-				});
-			}
-
 			it('creates the branch with the configured checkout branch name', async function () {
 				const { remote, fetch, pullRequest } = await createSameRepositoryPullRequest();
-				configureCheckoutBranchTitle('review/${number}');
+				mockCheckoutBranchTitle(sinon, 'review/${number}', repository.rootUri);
 
 				await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
 
@@ -460,6 +443,27 @@ describe('PullRequestGitHelper', function () {
 
 			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
 			assert.strictEqual(branchName, 'pr-42-Add-new-feature', 'Should use custom template with sanitized title');
+		});
+
+		it('uses the template of the repository folder and drops characters git rejects from the title', async function () {
+			const url = 'git@github.com:owner/name.git';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+
+			const prItem = convertRESTPullRequestToRawPullRequest(
+				new PullRequestBuilder()
+					.number(42)
+					.user(u => u.login('testuser'))
+					.title('Support Result<T> | Option<T>')
+					.build(),
+				gitHubRepository,
+			);
+
+			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
+			mockCheckoutBranchTitle(sinon, 'review/${number}/${title}', repository.rootUri);
+
+			const branchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
+			assert.strictEqual(branchName, 'review/42/Support-ResultT-OptionT');
 		});
 
 		it('creates unique branch name when branch already exists', async function () {
