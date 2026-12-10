@@ -63,6 +63,23 @@ describe('Overview', function () {
 		assert.strictEqual(sidebar.nextElementSibling, out.container.querySelector('#main'));
 	});
 
+	it('keeps the full title available when the heading is truncated', function () {
+		const title = 'A long pull request title with formatted text that does not fit in a narrow viewport';
+		const pr = new PullRequestBuilder().title(title).titleHTML('A long pull request title with <code>formatted text</code> that does not fit in a narrow viewport').build();
+		const out = render(
+			<PullRequestContext.Provider value={new PRContext(pr)}>
+				<Overview {...pr} />
+			</PullRequestContext.Provider>,
+		);
+
+		const titleText = out.container.querySelector('.overview-title-text');
+		assert(titleText);
+		assert.strictEqual(titleText.textContent, title);
+		assert.strictEqual(titleText.getAttribute('title'), title);
+		assert.strictEqual(titleText.querySelector('code')?.textContent, 'formatted text');
+		assert.strictEqual(titleText.nextElementSibling?.textContent, `#${pr.number}`);
+	});
+
 	[false, true].forEach(isIssue => {
 		it(`shows and edits projects on an Enterprise ${isIssue ? 'issue' : 'pull request'}`, async function () {
 			const project = { id: 'item-1', project: { id: 'project-1', title: 'Enterprise roadmap' } };
