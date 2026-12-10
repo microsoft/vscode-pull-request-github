@@ -924,7 +924,7 @@ body button .icon {
 }
 
 .overview-title h2 {
-	font-size: 28px;
+	font-size: 20px;
 	margin-right: 6px;
 }
 
@@ -2439,6 +2439,26 @@ body .comment-container.review-comment .review-comment-body>.diff-container>.res
 	/* Hides bottom borders on bottom two sections */
 	.section:nth-last-child(-n + 2) {
 		border-bottom: none;
+	}
+}
+
+@media (max-width: 600px) {
+	.overview-title h2 {
+		display: flex;
+		align-items: baseline;
+		gap: 0.25em;
+		min-width: 0;
+	}
+
+	.overview-title-text {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.overview-title h2 > a,
+	.overview-title > .icon-button {
+		flex-shrink: 0;
 	}
 }
 
