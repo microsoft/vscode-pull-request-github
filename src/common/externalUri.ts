@@ -10,9 +10,12 @@ export interface GitHubIssueOrPullRequestUri {
 	owner: string;
 	repo: string;
 	number: number;
+	/** The comment, review comment, or review that the link points to, such as `issuecomment-1`. */
+	commentAnchor?: string;
 }
 
 const GITHUB_PATH_PART = /^[A-Za-z0-9_.-]+$/;
+const GITHUB_COMMENT_ANCHOR = /^(?:issuecomment-|discussion_r|pullrequestreview-)[1-9][0-9]*$/;
 
 export function parseGitHubIssueOrPullRequestUri(uri: vscode.Uri): GitHubIssueOrPullRequestUri | undefined {
 	if ((uri.scheme !== 'http' && uri.scheme !== 'https') || uri.authority.toLowerCase() !== 'github.com') {
@@ -43,6 +46,7 @@ export function parseGitHubIssueOrPullRequestUri(uri: vscode.Uri): GitHubIssueOr
 		owner: pathParts[0],
 		repo: pathParts[1],
 		number,
+		...(GITHUB_COMMENT_ANCHOR.test(uri.fragment) ? { commentAnchor: uri.fragment } : {}),
 	};
 }
 

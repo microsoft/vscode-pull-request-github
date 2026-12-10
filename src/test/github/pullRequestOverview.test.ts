@@ -918,7 +918,7 @@ describe('PullRequestOverview', function () {
 	describe('deferred assignable users', function () {
 		let prModel: PullRequestModel;
 		let webviewPanel: vscode.WebviewPanel;
-		let messages: { command: string; pullrequest?: Partial<PullRequest> }[];
+		let messages: { command: string; pullrequest?: Partial<PullRequest>; anchor?: string }[];
 		let onDidReceiveMessage: vscode.EventEmitter<{ command: string; args?: { url: string } }>;
 		let onDidChangeViewState: vscode.EventEmitter<vscode.WebviewPanelOnDidChangeViewStateEvent>;
 		let pollInterval: number;
@@ -981,9 +981,9 @@ describe('PullRequestOverview', function () {
 			});
 		});
 
-		async function openPanel(model: PullRequestModel | Promise<PullRequestModel> = prModel): Promise<void> {
+		async function openPanel(model: PullRequestModel | Promise<PullRequestModel> = prModel, commentAnchor?: string): Promise<void> {
 			const identity = { owner: remote.owner, repo: remote.repositoryName, number: prModel.number };
-			const opening = PullRequestOverviewPanel.createOrShow(telemetry, EXTENSION_URI, pullRequestManager, identity, model, false, true, webviewPanel);
+			const opening = PullRequestOverviewPanel.createOrShow(telemetry, EXTENSION_URI, pullRequestManager, identity, model, false, true, webviewPanel, commentAnchor);
 			onDidReceiveMessage.fire({ command: 'ready' });
 			await opening;
 			await new Promise(resolve => setImmediate(resolve));
@@ -1506,12 +1506,30 @@ describe('PullRequestOverview', function () {
 
 			assert.deepStrictEqual(messages, []);
 		});
+
+		it('scrolls to the comment that a link points to once the timeline that has it is shown', async function () {
+			await openPanel(prModel, 'discussion_r1');
+
+			const scrolls = messages.filter(message => message.command === 'pr.scrollToComment');
+			assert.deepStrictEqual(scrolls, [{ command: 'pr.scrollToComment', anchor: 'discussion_r1' }]);
+			const timeline = messages.findIndex(message => message.command === 'pr.update' && message.pullrequest?.events);
+			assert.ok(timeline >= 0);
+			assert.ok(messages.indexOf(scrolls[0]) > timeline);
+		});
+
+		it('only scrolls to a comment when opened from a link to it', async function () {
+			await openPanel(prModel, 'discussion_r1');
+			messages.length = 0;
+			await openPanel();
+			assert.ok(messages.some(message => message.command === 'pr.update' && message.pullrequest?.events));
+			assert.strictEqual(messages.some(message => message.command === 'pr.scrollToComment'), false);
+		});
 	});
 
 	describe('issue preview loading', function () {
 		let issueModel: IssueModel;
 		let webviewPanel: vscode.WebviewPanel;
-		let messages: { command: string; pullrequest?: Partial<Issue> }[];
+		let messages: { command: string; pullrequest?: Partial<Issue>; anchor?: string }[];
 		let onDidReceiveMessage: vscode.EventEmitter<WebviewRequest>;
 		let getPreview: SinonStub<[number], Promise<IssuePreview>>;
 		let getRepository: SinonStub<Parameters<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>, ReturnType<FolderRepositoryManager['createGitHubRepositoryFromOwnerName']>>;
@@ -1561,9 +1579,9 @@ describe('PullRequestOverview', function () {
 			sinon.assert.notCalled(showError);
 		});
 
-		async function openPanel(model: IssueModel | Promise<IssueModel> = issueModel): Promise<void> {
+		async function openPanel(model: IssueModel | Promise<IssueModel> = issueModel, commentAnchor?: string): Promise<void> {
 			const identity = { owner: remote.owner, repo: remote.repositoryName, number: issueModel.number };
-			const opening = IssueOverviewPanel.createOrShow(telemetry, EXTENSION_URI, pullRequestManager, identity, model, false, true, webviewPanel);
+			const opening = IssueOverviewPanel.createOrShow(telemetry, EXTENSION_URI, pullRequestManager, identity, model, false, true, webviewPanel, commentAnchor);
 			onDidReceiveMessage.fire({ command: 'ready' });
 			await opening;
 			await new Promise(resolve => setImmediate(resolve));
@@ -1655,6 +1673,21 @@ describe('PullRequestOverview', function () {
 			await new Promise(resolve => setImmediate(resolve));
 			await openPanel();
 			assert.strictEqual(initialized()?.isDescriptionCollapsed, true);
+		});
+
+		it('scrolls to the comment that a link points to once the timeline that has it is shown', async function () {
+			await openPanel(issueModel, 'issuecomment-1');
+
+			const scrolls = messages.filter(message => message.command === 'pr.scrollToComment');
+			assert.deepStrictEqual(scrolls, [{ command: 'pr.scrollToComment', anchor: 'issuecomment-1' }]);
+			const timeline = messages.findIndex(message => message.command === 'pr.initialize' && message.pullrequest?.events);
+			assert.ok(timeline >= 0);
+			assert.ok(messages.indexOf(scrolls[0]) > timeline);
+
+			messages.length = 0;
+			await openPanel();
+			assert.ok(messages.some(message => message.command === 'pr.initialize'));
+			assert.strictEqual(messages.some(message => message.command === 'pr.scrollToComment'), false);
 		});
 
 		previewLoadingTests(() => ({ model: issueModel, preview, getPreview, getRepository, getRepositoryAccess, getAssignableUsers, openPanel, messages, webviewPanel }));

@@ -217,6 +217,21 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 				sandbox.assert.notCalled(openExternal);
 			});
 
+			it('opens the tab at the comment that the link points to', async () => {
+				const createOrShow = sandbox.spy(panel, 'createOrShow');
+				const anchored = uri.with({ fragment: 'issuecomment-1' });
+				const opening = opener.openExternalUri(anchored, { sourceUri: anchored }, cancellation.token);
+				try {
+					sandbox.assert.calledOnce(createOrShow);
+					assert.strictEqual(createOrShow.firstCall.args[8], 'issuecomment-1');
+				} finally {
+					cancellation.cancel();
+					resolveModel(undefined);
+					await opening;
+				}
+				sandbox.assert.notCalled(openExternal);
+			});
+
 			it('reveals an existing tab beside the active editor when requested', async () => {
 				const createWebviewPanel = sandbox.spy(vscode.window, 'createWebviewPanel');
 				const openings = [opener.openExternalUri(uri, { sourceUri: uri }, cancellation.token)];

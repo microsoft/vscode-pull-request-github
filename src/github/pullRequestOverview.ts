@@ -154,7 +154,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		issue?: PullRequestModel | Promise<PullRequestModel>,
 		toTheSide: boolean = false,
 		preserveFocus: boolean = true,
-		existingPanel?: vscode.WebviewPanel
+		existingPanel?: vscode.WebviewPanel,
+		commentAnchor?: string,
 	) {
 
 		const key = panelKey(identity.owner, identity.repo, identity.number);
@@ -181,6 +182,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 			this._panels.set(key, panel);
 		}
 
+		panel._commentAnchor = commentAnchor;
 		await panel.updateWithIdentity(identity, issue);
 		if (!panel.isDisposed && panel._item) {
 			/* __GDPR__
@@ -825,6 +827,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 						currentUserReviewState: this.getCurrentUserReviewState(reviewers, currentUser),
 					} satisfies Partial<PullRequest>,
 				});
+				this.scrollToComment();
 				Logger.debug(`Deferred timeline loaded in ${Math.round(performance.now() - timelineStart)}ms`, PullRequestOverviewPanel.ID);
 			}, error => {
 				Logger.error(`Failed to update deferred timeline: ${formatError(error)}`, PullRequestOverviewPanel.ID);
