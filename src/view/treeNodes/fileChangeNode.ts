@@ -432,9 +432,13 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 
 		// Show the file change in a diff view.
 		const { path: filePath, ref, commit, rootPath } = fromReviewUri(this.changeModel.filePath.query);
+		// For a renamed file the base side lives at the previous path.
+		const previousFilePath = this.changeModel.parentFilePath.scheme === Schemes.Review
+			? (fromReviewUri(this.changeModel.parentFilePath.query).path ?? filePath)
+			: filePath;
 		const previousCommit = `${commit}^`;
 		const query: ReviewUriParams = {
-			path: filePath,
+			path: previousFilePath,
 			ref: ref,
 			commit: previousCommit,
 			base: true,
@@ -446,7 +450,7 @@ export class GitFileChangeNode extends FileChangeNode implements vscode.TreeItem
 		// If the commit is the most recent/current commit, then we just use the current file for the right.
 		// This is so that comments display properly.
 		if (this.isCurrent) {
-			currentFilePath = this.pullRequestManager.repository.rootUri.with({ path: path.posix.join(query.rootPath, query.path) });
+			currentFilePath = this.pullRequestManager.repository.rootUri.with({ path: path.posix.join(query.rootPath, filePath) });
 		}
 
 		const options: vscode.TextDocumentShowOptions = {};
