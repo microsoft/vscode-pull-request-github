@@ -387,6 +387,11 @@
 					"default": "ask",
 					"description": "%githubPullRequests.createOnPublishBranch.description%"
 				},
+				"githubPullRequests.createInBrowser": {
+					"type": "boolean",
+					"default": false,
+					"description": "%githubPullRequests.createInBrowser.description%"
+				},
 				"githubPullRequests.commentExpandState": {
 					"type": "string",
 					"enum": [

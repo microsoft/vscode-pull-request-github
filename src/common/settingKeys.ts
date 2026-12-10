@@ -48,6 +48,7 @@ export type PullPRBranchVariants = 'never' | 'pull' | 'pullAndMergeBase' | 'pull
 export const UPSTREAM_REMOTE = 'upstreamRemote';
 export const DEFAULT_CREATE_OPTION = 'defaultCreateOption';
 export const CREATE_BASE_BRANCH = 'createDefaultBaseBranch';
+export const CREATE_IN_BROWSER = 'createInBrowser';
 export const AUTO_REPO_DETECTION = 'autoRepositoryDetection';
 export type AutoRepoDetectionVariants = 'workspace' | true;
 

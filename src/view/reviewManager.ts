@@ -24,6 +24,7 @@ import Logger from '../common/logger';
 import { parseRepositoryRemotes, Remote } from '../common/remote';
 import {
 	COMMENTS,
+	CREATE_IN_BROWSER,
 	FOCUSED_MODE,
 	IGNORE_PR_BRANCHES,
 	NEVER_IGNORE_DEFAULT_BRANCH,
@@ -37,7 +38,7 @@ import {
 import { getReviewMode } from '../common/settingsUtils';
 import { ITelemetry } from '../common/telemetry';
 import { fromPRUri, fromReviewUri, KnownMediaExtensions, PRUriParams, Schemes, toReviewUri } from '../common/uri';
-import { formatError, groupBy, onceEvent } from '../common/utils';
+import { compareIgnoreCase, formatError, groupBy, onceEvent } from '../common/utils';
 import { FOCUS_REVIEW_MODE } from '../constants';
 import { GitHubCreatePullRequestLinkProvider } from '../github/createPRLinkProvider';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
@@ -47,6 +48,30 @@ import { PullRequestGitHelper, PullRequestMetadata } from '../github/pullRequest
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
 import { GitFileChangeNode, gitFileChangeNodeFilter, RemoteFileChangeNode } from './treeNodes/fileChangeNode';
 import { WebviewViewCoordinator } from './webviewViewCoordinator';
+
+interface BranchLocation {
+	owner: string;
+	repo: string;
+	branch: string;
+}
+
+function encodeRef(ref: string): string {
+	return encodeURIComponent(ref).replace(/%2F/g, '/');
+}
+
+/**
+ * Returns the URL of the page on which GitHub creates a pull request from `head` into `base`.
+ * A head in another repository is qualified with its owner, and with its repository too when the fork was renamed.
+ */
+export function getCreatePullRequestInBrowserUrl(host: string, base: BranchLocation, head: BranchLocation): string {
+	const sameOwner = compareIgnoreCase(base.owner, head.owner) === 0;
+	const sameRepo = compareIgnoreCase(base.repo, head.repo) === 0;
+	let headRef = encodeRef(head.branch);
+	if (!sameOwner || !sameRepo) {
+		headRef = sameRepo ? `${head.owner}:${headRef}` : `${head.owner}:${head.repo}:${headRef}`;
+	}
+	return `${host}/${base.owner}/${base.repo}/compare/${encodeRef(base.branch)}...${headRef}`;
+}
 
 export class ReviewManager extends Disposable {
 	public static ID = 'Review';
@@ -1468,6 +1493,15 @@ export class ReviewManager extends Disposable {
 	}
 
 	public async createPullRequest(compareBranch?: string): Promise<void> {
+		// Check if user wants to create PR in browser
+		const createInBrowser = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(CREATE_IN_BROWSER, false);
+
+		if (createInBrowser) {
+			// Open browser to create PR instead of showing the create view
+			await this.openCreatePullRequestInBrowser(compareBranch);
+			return;
+		}
+
 		const postCreate = async (createdPR: PullRequestModel | undefined) => {
 			if (!createdPR) {
 				return;
@@ -1504,6 +1538,39 @@ export class ReviewManager extends Disposable {
 		};
 
 		return this._createPullRequestHelper.create(this._telemetry, this._context.extensionUri, this._folderRepoManager, compareBranch, postCreate);
+	}
+
+	private async openCreatePullRequestInBrowser(compareBranch?: string): Promise<void> {
+		try {
+			const branch = compareBranch
+				? await this._folderRepoManager.repository.getBranch(compareBranch)
+				: this._folderRepoManager.repository.state.HEAD;
+
+			if (!branch?.name) {
+				vscode.window.showErrorMessage(vscode.l10n.t('Unable to determine the current branch.'));
+				return;
+			}
+
+			const pullRequestDefaults = await this._folderRepoManager.getPullRequestDefaults(branch);
+			const compareOrigin = await this._folderRepoManager.getOrigin(branch);
+			const baseRepo = this._folderRepoManager.findRepo(repo =>
+				compareIgnoreCase(repo.remote.owner, pullRequestDefaults.owner) === 0 &&
+				compareIgnoreCase(repo.remote.repositoryName, pullRequestDefaults.repo) === 0
+			);
+			// The head of the pull request is the branch on the remote, which can have another name than the local branch.
+			const headBranch = branch.upstream && branch.upstream.remote !== '.' ? branch.upstream.name : branch.name;
+
+			const url = getCreatePullRequestInBrowserUrl(
+				(baseRepo ?? compareOrigin).remote.normalizedHost,
+				{ owner: pullRequestDefaults.owner, repo: pullRequestDefaults.repo, branch: pullRequestDefaults.base },
+				{ owner: compareOrigin.remote.owner, repo: compareOrigin.remote.repositoryName, branch: headBranch }
+			);
+
+			await vscode.env.openExternal(vscode.Uri.parse(url));
+		} catch (error) {
+			Logger.error(`Failed to open create pull request in browser: ${error}`, 'ReviewManager');
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to open create pull request in browser: {0}', formatError(error)));
+		}
 	}
 
 	public async openDescription(): Promise<void> {

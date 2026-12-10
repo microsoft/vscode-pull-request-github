@@ -429,6 +429,93 @@ describe('ReviewManager polling', function () {
 		});
 	});
 
+	describe('creating a pull request in the browser', function () {
+		let githubRepositories: MockGitHubRepository[];
+		let openExternal: SinonStub;
+		let showErrorMessage: SinonStub;
+
+		beforeEach(function () {
+			githubRepositories = [];
+			const configuration = vscode.workspace.getConfiguration('githubPullRequests');
+			sinon.stub(vscode.workspace, 'getConfiguration').callThrough().withArgs('githubPullRequests').returns({
+				...configuration,
+				get: <T>(key: string, defaultValue?: T) => key === 'createInBrowser' ? true : configuration.get(key, defaultValue),
+			} as vscode.WorkspaceConfiguration);
+			openExternal = sinon.stub(vscode.env, 'openExternal').resolves(true);
+			showErrorMessage = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+		});
+
+		afterEach(function () {
+			githubRepositories.forEach(repo => repo.dispose());
+		});
+
+		async function createInBrowser(remotes: { [name: string]: string }, defaults: { owner: string; repo: string; base: string }, branch: string, upstream: string) {
+			githubRepositories = Object.entries(remotes).map(([name, url]) => {
+				const remote = new GitHubRemote(name, url, new Protocol(url), GitHubServerType.GitHubDotCom);
+				return new MockGitHubRepository(remote, manager.credentialStore, new MockTelemetry(), sinon);
+			});
+			manager['_githubRepositories'] = githubRepositories;
+			sinon.stub(manager, 'getPullRequestDefaults').resolves(defaults);
+			await repository.createBranch(branch, true);
+			await repository.setBranchUpstream(branch, upstream);
+
+			await reviewManager.createPullRequest();
+
+			return {
+				opened: openExternal.args.map(args => (args[0] as vscode.Uri).toString(true)),
+				errors: showErrorMessage.args.map(args => args[0]),
+			};
+		}
+
+		it('compares a branch of the same repository', async function () {
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: 'https://github.com/octocat/reponame' },
+				{ owner: 'octocat', repo: 'reponame', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://github.com/octocat/reponame/compare/main...feature'],
+				errors: [],
+			});
+		});
+
+		it('qualifies a fork branch with its owner', async function () {
+			assert.deepStrictEqual(await createInBrowser(
+				{ upstream: 'https://github.com/upstream/project', origin: 'https://github.com/me/project' },
+				{ owner: 'upstream', repo: 'project', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://github.com/upstream/project/compare/main...me:feature'],
+				errors: [],
+			});
+		});
+
+		it('qualifies a branch of a renamed fork with its owner and repository', async function () {
+			assert.deepStrictEqual(await createInBrowser(
+				{ upstream: 'https://github.com/upstream/project', origin: 'https://github.com/me/project-fork' },
+				{ owner: 'upstream', repo: 'project', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://github.com/upstream/project/compare/main...me:project-fork:feature'],
+				errors: [],
+			});
+		});
+
+		it('compares the remote branch that the local branch tracks', async function () {
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: 'https://github.com/octocat/reponame' },
+				{ owner: 'octocat', repo: 'reponame', base: 'release/1.0' },
+				'local-feature',
+				'refs/remotes/origin/user/feature',
+			), {
+				opened: ['https://github.com/octocat/reponame/compare/release/1.0...user/feature'],
+				errors: [],
+			});
+		});
+	});
+
 	it('caps backoff at the maximum interval', async function () {
 		sinon.stub(reviewManager, 'updateState').resolves();
 
