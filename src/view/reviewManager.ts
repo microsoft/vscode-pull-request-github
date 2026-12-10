@@ -23,6 +23,7 @@ import { Disposable, disposeAll, toDisposable } from '../common/lifecycle';
 import Logger from '../common/logger';
 import { parseRepositoryRemotes, Remote } from '../common/remote';
 import {
+	AUTO_STASH_ON_CHECKOUT,
 	COMMENTS,
 	FOCUSED_MODE,
 	IGNORE_PR_BRANCHES,
@@ -1396,6 +1397,27 @@ export class ReviewManager extends Disposable {
 		this.switchingToReviewMode = true;
 		this._switchedToPullRequest = pr;
 		this._switchedToPullRequestBranch = undefined;
+
+		const autoStashEnabled = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(AUTO_STASH_ON_CHECKOUT, false);
+		this._folderRepoManager.stashedOnCheckout = false;
+		if (autoStashEnabled) {
+			const workingTreeChanges = this._repository.state.workingTreeChanges;
+			const indexChanges = this._repository.state.indexChanges;
+			if (workingTreeChanges.length > 0 || indexChanges.length > 0) {
+				try {
+					Logger.appendLine('Auto-stashing changes before PR checkout', this.id);
+					if (workingTreeChanges.length > 0) {
+						await this._repository.add(workingTreeChanges.map(change => change.uri.fsPath));
+					}
+					await vscode.commands.executeCommand('git.stash', this._repository);
+					this._folderRepoManager.stashedOnCheckout = true;
+					Logger.appendLine('Changes stashed successfully', this.id);
+				} catch (stashError) {
+					Logger.error(`Failed to auto-stash changes: ${formatError(stashError)}`, this.id);
+					void vscode.window.showWarningMessage(vscode.l10n.t('Failed to auto-stash changes: {0}', formatError(stashError)));
+				}
+			}
+		}
 
 		try {
 			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, async (progress) => {

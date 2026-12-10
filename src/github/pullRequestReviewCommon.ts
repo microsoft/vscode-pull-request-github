@@ -213,6 +213,17 @@ export namespace PullRequestReviewCommon {
 		try {
 			const prBranch = ctx.folderRepositoryManager.repository.state.HEAD?.name;
 			await ctx.folderRepositoryManager.checkoutDefaultBranch(message.args, ctx.item);
+			if (ctx.folderRepositoryManager.stashedOnCheckout) {
+				try {
+					Logger.appendLine('Popping stash after returning to default branch', 'PullRequestReviewCommon');
+					await vscode.commands.executeCommand('git.stashPop', ctx.folderRepositoryManager.repository);
+					ctx.folderRepositoryManager.stashedOnCheckout = false;
+					Logger.appendLine('Stash popped successfully', 'PullRequestReviewCommon');
+				} catch (popError) {
+					Logger.error(`Failed to pop stash: ${formatError(popError)}`, 'PullRequestReviewCommon');
+					void vscode.window.showWarningMessage(vscode.l10n.t('Failed to restore stashed changes: {0}', formatError(popError)));
+				}
+			}
 			if (prBranch) {
 				await ctx.folderRepositoryManager.cleanupAfterPullRequest(prBranch, ctx.item);
 			}

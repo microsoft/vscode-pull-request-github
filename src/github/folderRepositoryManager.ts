@@ -195,6 +195,7 @@ export class FolderRepositoryManager extends Disposable {
 	private _state: ReposManagerState = ReposManagerState.Initializing;
 	private _activePullRequest?: PullRequestModel;
 	private _activeIssue?: IssueModel;
+	private _stashedOnCheckout: boolean = false;
 	private _githubRepositories: GitHubRepository[];
 	private _allGitHubRemotes: GitHubRemote[] = [];
 	private _unrecognizedRemotes: Remote[] = [];
@@ -392,6 +393,14 @@ export class FolderRepositoryManager extends Disposable {
 
 		this._activePullRequest = pullRequest;
 		this._onDidChangeActivePullRequest.fire({ old: oldPR, new: pullRequest });
+	}
+
+	get stashedOnCheckout(): boolean {
+		return this._stashedOnCheckout;
+	}
+
+	set stashedOnCheckout(value: boolean) {
+		this._stashedOnCheckout = value;
 	}
 
 	get repository(): Repository {
