@@ -39,6 +39,7 @@ import { ITelemetry } from '../common/telemetry';
 import { fromPRUri, fromReviewUri, KnownMediaExtensions, PRUriParams, Schemes, toReviewUri } from '../common/uri';
 import { formatError, groupBy, onceEvent } from '../common/utils';
 import { FOCUS_REVIEW_MODE } from '../constants';
+import { restoreAutoStashes } from '../github/autoStash';
 import { GitHubCreatePullRequestLinkProvider } from '../github/createPRLinkProvider';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { GitHubRepository } from '../github/githubRepository';
@@ -177,6 +178,11 @@ export class ReviewManager extends Disposable {
 			if (!oldHead && !newHead) {
 				// both oldHead and newHead are undefined
 				return;
+			}
+
+			if (newHead?.name && oldHead?.name !== newHead.name) {
+				// Restore the changes that were auto-stashed when a pull request was checked out from this branch.
+				void restoreAutoStashes(this._repository, newHead.name);
 			}
 
 			let sameUpstream: boolean | undefined;
