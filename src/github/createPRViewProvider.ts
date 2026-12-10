@@ -16,18 +16,17 @@ import { BaseBranchMetadata, PullRequestGitHelper } from './pullRequestGitHelper
 import { PullRequestModel } from './pullRequestModel';
 import { getDefaultMergeMethod } from './pullRequestOverview';
 import { chooseStackAutoMerge, enableAutoMergeForStack, stackWithoutAutoMerge } from './pullRequestStack';
+import { getUnpushedCommitCount, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from './pushHelpers';
 import { branchPicks, cachedBranchPicks, getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick, reviewersQuickPick } from './quickPicks';
 import { ISSUE_EXPRESSION, parseIssueExpressionOutput, variableSubstitution } from './utils';
 import { ChangeTemplateReply, DisplayLabel, PreReviewState } from './views';
 import { RemoteInfo } from '../../common/types';
 import { CancelCreatePullRequestNew, ChooseBaseRemoteAndBranchResult, ChooseCompareRemoteAndBranchResult, ChooseRemoteAndBranchArgs, CreateParamsNew, CreatePullRequestNew, StackCandidate, TitleAndDescriptionArgs } from '../../common/views';
-import type { Branch, UpstreamRef } from '../api/api';
+import type { Branch } from '../api/api';
 import { debounce } from '../common/async';
-import { GitHubServerType } from '../common/authentication';
 import { emojify, ensureEmojis } from '../common/emoji';
 import { commands, contexts } from '../common/executeCommands';
 import Logger from '../common/logger';
-import { Protocol } from '../common/protocol';
 import { GitHubRemote } from '../common/remote';
 import {
 	ASSIGN_TO,
@@ -36,7 +35,6 @@ import {
 	PR_SETTINGS_NAMESPACE,
 	PULL_REQUEST_DESCRIPTION,
 	PULL_REQUEST_LABELS,
-	PUSH_BRANCH,
 	SHOW_CREATE_PULL_REQUEST_CANCEL_CONFIRMATION
 } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
@@ -1504,77 +1502,6 @@ Don't forget to commit your template file to the repository so that it can be us
 		}
 	}
 
-	private async pushUpstream(compareOwner: string, compareRepositoryName: string, compareBranchName: string): Promise<{ compareUpstream: GitHubRemote, repo: GitHubRepository | undefined } | undefined> {
-		let createdPushRemote: GitHubRemote | undefined;
-		const pushRemote = this._folderRepositoryManager.repository.state.remotes.find(localRemote => {
-			if (!localRemote.pushUrl) {
-				return false;
-			}
-			const testRemote = new GitHubRemote(localRemote.name, localRemote.pushUrl, new Protocol(localRemote.pushUrl), GitHubServerType.GitHubDotCom);
-			if ((testRemote.owner.toLowerCase() === compareOwner.toLowerCase()) && (testRemote.repositoryName.toLowerCase() === compareRepositoryName.toLowerCase())) {
-				createdPushRemote = testRemote;
-				return true;
-			}
-			return false;
-		});
-
-		if (pushRemote && createdPushRemote) {
-			Logger.appendLine(`Found push remote ${pushRemote.name} for ${compareOwner}/${compareRepositoryName} and branch ${compareBranchName}`, CreatePullRequestViewProvider.ID);
-			const actualPushRemote = await this._folderRepositoryManager.publishBranch(createdPushRemote, compareBranchName);
-			if (!actualPushRemote) {
-				return undefined;
-			}
-			return { compareUpstream: actualPushRemote, repo: this._folderRepositoryManager.findRepo(byRemoteName(actualPushRemote.remoteName)) };
-		}
-	}
-
-	/**
-	 * Pushes the commits of the compare branch to the remote it tracks. Without permission to push to that remote,
-	 * the user is offered to fork the repository, and the commits are pushed to the fork instead.
-	 * @returns The repository that the commits were pushed to when it isn't the one the branch tracks, such as a fork,
-	 * or undefined if the commits weren't pushed.
-	 */
-	private async pushCommits(remoteName: string, compareBranchName: string): Promise<{ headRemote?: GitHubRemote } | undefined> {
-		const trackedRemote = this._folderRepositoryManager.findRepo(byRemoteName(remoteName))?.remote;
-		const pushRemote = trackedRemote ? await this._folderRepositoryManager.getPushRemote(trackedRemote) : undefined;
-		if (!trackedRemote || !pushRemote) {
-			await this._folderRepositoryManager.repository.push(remoteName, compareBranchName);
-			return {};
-		}
-
-		const pushedTo = await this._folderRepositoryManager.publishBranch(pushRemote, compareBranchName);
-		if (!pushedTo) {
-			return undefined;
-		}
-		const isTrackedRepository = (compareIgnoreCase(pushedTo.owner, trackedRemote.owner) === 0) && (compareIgnoreCase(pushedTo.repositoryName, trackedRemote.repositoryName) === 0);
-		return { headRemote: isTrackedRepository ? undefined : pushedTo };
-	}
-
-	/**
-	 * The ahead count of a branch is relative to its upstream, but the branch is pushed to the remote branch with the same name.
-	 * When the upstream is a different branch (ex. the branch was created with `git switch -c feature origin/main`),
-	 * the unpushed commits are the ones that aren't on the remote branch with the same name.
-	 */
-	private async getUnpushedCommitCount(branchName: string, branch: Branch, upstream: UpstreamRef): Promise<number> {
-		if (upstream.name === branchName) {
-			return branch.ahead ?? 0;
-		}
-		const repository = this._folderRepositoryManager.repository;
-		const remoteBranchRef = `refs/remotes/${upstream.remote}/${branchName}`;
-		try {
-			await repository.fetch(upstream.remote, branchName);
-			const remoteBranch = await repository.getBranch(remoteBranchRef);
-			if (remoteBranch.commit === branch.commit) {
-				return 0;
-			}
-			return (await repository.log({ range: `${remoteBranchRef}..refs/heads/${branchName}` })).length;
-		} catch (e) {
-			// The branch hasn't been pushed yet, so all the commits that are ahead of the upstream are unpushed.
-			Logger.debug(`Unable to compare ${branchName} with ${remoteBranchRef}: ${formatError(e)}`, CreatePullRequestViewProvider.ID);
-			return branch.ahead ?? 0;
-		}
-	}
-
 	private checkGeneratedTitleAndDescription(title: string, description: string) {
 		if (!this.lastGeneratedTitleAndDescription) {
 			return;
@@ -1678,24 +1605,13 @@ Don't forget to commit your template file to the repository so that it can be us
 					}
 
 					// Check for unpushed commits when there's an upstream
-					const commitCount = compareBranch.upstream ? await this.getUnpushedCommitCount(compareBranchName, compareBranch, compareBranch.upstream) : 0;
+					const commitCount = compareBranch.upstream ? await getUnpushedCommitCount(this._folderRepositoryManager, compareBranchName, compareBranch, compareBranch.upstream) : 0;
 					if (compareBranch.upstream && commitCount > 0) {
-						const pushCommits = vscode.l10n.t('Push Commits');
-						const continueWithoutPushing = vscode.l10n.t('Continue Without Pushing');
-						const messageResult = await vscode.window.showInformationMessage(
-							vscode.l10n.t({
-								message: 'You have {0} unpushed commit(s) on \'{1}\'.\n\nDo you want to push them before creating the pull request?',
-								comment: ['{0} is the number of commits, {1} is the branch name'],
-								args: [commitCount, compareBranchName]
-							}),
-							{ modal: true },
-							pushCommits,
-							continueWithoutPushing
-						);
-						if (messageResult === pushCommits) {
+						const messageResult = await promptToPushCommits(commitCount, compareBranchName);
+						if (messageResult === 'push') {
 							progress.report({ message: vscode.l10n.t('Pushing commits'), increment: 10 });
 							totalIncrement += 10;
-							const pushResult = await this.pushCommits(compareBranch.upstream.remote, compareBranchName);
+							const pushResult = await pushCommits(this._folderRepositoryManager, compareBranch.upstream.remote, compareBranchName);
 							if (!pushResult) {
 								progress.report({ message: vscode.l10n.t('Pull request cancelled'), increment: 100 - totalIncrement });
 								return;
@@ -1714,7 +1630,7 @@ Don't forget to commit your template file to the repository so that it can be us
 									await this._postMessage({ command: 'pr.initialize', params: { compareRemote: serializeRemoteInfo(pushResult.headRemote) } });
 								}
 							}
-						} else if (messageResult !== continueWithoutPushing) {
+						} else if (messageResult !== 'continue') {
 							// User cancelled (clicked X or pressed Escape)
 							progress.report({ message: vscode.l10n.t('Pull request cancelled'), increment: 100 - totalIncrement });
 							return;
@@ -1732,26 +1648,11 @@ Don't forget to commit your template file to the repository so that it can be us
 						|| (existingCompareUpstream.repositoryName !== compareRepositoryName)) {
 
 						// We assume this happens only when the compare branch is based on the current branch.
-						const alwaysPublish = vscode.l10n.t('Always Publish Branch');
-						const publish = vscode.l10n.t('Publish Branch');
-						const pushBranchSetting =
-							vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get(PUSH_BRANCH) === 'always';
-						const messageResult = !pushBranchSetting ? await vscode.window.showInformationMessage(
-							vscode.l10n.t('There is no remote branch on {0}/{1} for \'{2}\'.\n\nDo you want to publish it and then create the pull request?', compareOwner, compareRepositoryName, compareBranchName),
-							{ modal: true },
-							publish,
-							alwaysPublish)
-							: publish;
-						if (messageResult === alwaysPublish) {
-							await vscode.workspace
-								.getConfiguration(PR_SETTINGS_NAMESPACE)
-								.update(PUSH_BRANCH, 'always', vscode.ConfigurationTarget.Global);
-						}
-						if ((messageResult === alwaysPublish) || (messageResult === publish)) {
+						if (await promptToPublishBranch(compareOwner, compareRepositoryName, compareBranchName)) {
 							progress.report({ message: vscode.l10n.t('Pushing branch'), increment: 10 });
 							totalIncrement += 10;
 
-							const pushResult = await this.pushUpstream(compareOwner, compareRepositoryName, compareBranchName);
+							const pushResult = await pushUpstream(this._folderRepositoryManager, compareOwner, compareRepositoryName, compareBranchName);
 							if (pushResult) {
 								existingCompareUpstream = pushResult.compareUpstream;
 								headRepo = pushResult.repo;

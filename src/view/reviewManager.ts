@@ -46,6 +46,7 @@ import { GitHubRepository } from '../github/githubRepository';
 import { GithubItemStateEnum } from '../github/interface';
 import { PullRequestGitHelper, PullRequestMetadata } from '../github/pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
+import { getUnpushedCommitCount, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from '../github/pushHelpers';
 import { GitFileChangeNode, gitFileChangeNodeFilter, RemoteFileChangeNode } from './treeNodes/fileChangeNode';
 import { WebviewViewCoordinator } from './webviewViewCoordinator';
 
@@ -1542,13 +1543,26 @@ export class ReviewManager extends Disposable {
 
 	private async openCreatePullRequestInBrowser(compareBranch?: string): Promise<void> {
 		try {
-			const branch = compareBranch
-				? await this._folderRepoManager.repository.getBranch(compareBranch)
-				: this._folderRepoManager.repository.state.HEAD;
+			// Without signing in, the GitHub repositories of the remotes aren't known yet.
+			await this._folderRepoManager.loginAndUpdate();
+			const repository = this._folderRepoManager.repository;
+			let branch = compareBranch
+				? await repository.getBranch(compareBranch)
+				: repository.state.HEAD;
 
 			if (!branch?.name) {
 				vscode.window.showErrorMessage(vscode.l10n.t('Unable to determine the current branch.'));
 				return;
+			}
+			const branchName = branch.name;
+
+			// A remote of "." means the branch tracks another local branch, which isn't on GitHub.
+			let upstream = branch.upstream && branch.upstream.remote !== '.' ? branch.upstream : undefined;
+			if (upstream) {
+				// Fetch the upstream to get an accurate ahead count.
+				await repository.fetch(upstream.remote, upstream.name);
+				branch = await repository.getBranch(branchName);
+				upstream = branch.upstream ?? upstream;
 			}
 
 			const pullRequestDefaults = await this._folderRepoManager.getPullRequestDefaults(branch);
@@ -1557,19 +1571,70 @@ export class ReviewManager extends Disposable {
 				compareIgnoreCase(repo.remote.owner, pullRequestDefaults.owner) === 0 &&
 				compareIgnoreCase(repo.remote.repositoryName, pullRequestDefaults.repo) === 0
 			);
-			// The head of the pull request is the branch on the remote, which can have another name than the local branch.
-			const headBranch = branch.upstream && branch.upstream.remote !== '.' ? branch.upstream.name : branch.name;
+			let headOwner = compareOrigin.remote.owner;
+			let headRepositoryName = compareOrigin.remote.repositoryName;
+			let headBranch: string;
+
+			if (upstream) {
+				// Push the commits that GitHub doesn't have yet, or the comparison is missing them.
+				let pushed = false;
+				const commitCount = await getUnpushedCommitCount(this._folderRepoManager, branchName, branch, upstream);
+				if (commitCount > 0) {
+					const pushChoice = await promptToPushCommits(commitCount, branchName);
+					if (!pushChoice) {
+						return;
+					}
+					if (pushChoice === 'push') {
+						const pushResult = await pushCommits(this._folderRepoManager, upstream.remote, branchName);
+						if (!pushResult) {
+							return;
+						}
+						if (pushResult.headRemote) {
+							// The commits went to another repository than the one the branch tracks, such as a fork.
+							headOwner = pushResult.headRemote.owner;
+							headRepositoryName = pushResult.headRemote.repositoryName;
+						}
+						pushed = true;
+					}
+				}
+				// Commits are pushed to the remote branch with the name of the local branch, which can differ from the
+				// branch it tracks (ex. a branch created with `git switch -c feature origin/main` and then published).
+				headBranch = upstream.name === branchName || pushed || await this.hasRemoteBranch(upstream.remote, branchName)
+					? branchName
+					: upstream.name;
+			} else {
+				if (!(await promptToPublishBranch(headOwner, headRepositoryName, branchName))) {
+					return;
+				}
+				const pushResult = await pushUpstream(this._folderRepoManager, headOwner, headRepositoryName, branchName);
+				if (!pushResult) {
+					vscode.window.showErrorMessage(vscode.l10n.t('The current repository does not have a push remote for {0}', `${headOwner}/${headRepositoryName}`));
+					return;
+				}
+				headOwner = pushResult.compareUpstream.owner;
+				headRepositoryName = pushResult.compareUpstream.repositoryName;
+				headBranch = branchName;
+			}
 
 			const url = getCreatePullRequestInBrowserUrl(
 				(baseRepo ?? compareOrigin).remote.normalizedHost,
 				{ owner: pullRequestDefaults.owner, repo: pullRequestDefaults.repo, branch: pullRequestDefaults.base },
-				{ owner: compareOrigin.remote.owner, repo: compareOrigin.remote.repositoryName, branch: headBranch }
+				{ owner: headOwner, repo: headRepositoryName, branch: headBranch }
 			);
 
 			await vscode.env.openExternal(vscode.Uri.parse(url));
 		} catch (error) {
 			Logger.error(`Failed to open create pull request in browser: ${error}`, 'ReviewManager');
 			vscode.window.showErrorMessage(vscode.l10n.t('Failed to open create pull request in browser: {0}', formatError(error)));
+		}
+	}
+
+	private async hasRemoteBranch(remoteName: string, branchName: string): Promise<boolean> {
+		try {
+			await this._folderRepoManager.repository.getBranch(`refs/remotes/${remoteName}/${branchName}`);
+			return true;
+		} catch {
+			return false;
 		}
 	}
 
