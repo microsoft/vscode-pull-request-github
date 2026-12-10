@@ -28,6 +28,7 @@ describe('externalUri', () => {
 				owner: 'microsoft',
 				repo: 'vscode',
 				number: 123,
+				commentAnchor: 'discussion_r1',
 			});
 		});
 
@@ -39,8 +40,28 @@ describe('externalUri', () => {
 				owner: 'microsoft',
 				repo: 'vscode',
 				number: 456,
+				commentAnchor: 'issuecomment-1',
 			});
 		});
+
+		it('parses a link to a review', () => {
+			const result = parseGitHubIssueOrPullRequestUri(vscode.Uri.parse('https://github.com/microsoft/vscode/pull/123#pullrequestreview-789'));
+
+			assert.strictEqual(result?.commentAnchor, 'pullrequestreview-789');
+		});
+
+		for (const fragment of ['', 'diff-0123abcd', 'issuecomment-', 'issuecomment-0', 'issuecomment-1abc', 'discussion_r1-2', 'r1', 'event-1']) {
+			it(`does not parse #${fragment} as a link to a comment`, () => {
+				const result = parseGitHubIssueOrPullRequestUri(vscode.Uri.parse(`https://github.com/microsoft/vscode/pull/123#${fragment}`));
+
+				assert.deepStrictEqual(result, {
+					kind: 'pullRequest',
+					owner: 'microsoft',
+					repo: 'vscode',
+					number: 123,
+				});
+			});
+		}
 
 		it('supports HTTP and case-insensitive GitHub hosts', () => {
 			const result = parseGitHubIssueOrPullRequestUri(vscode.Uri.parse('http://GitHub.com/owner/repo_name/pull/1'));

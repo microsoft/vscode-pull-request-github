@@ -3,8 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import React, { useContext, useEffect, useRef, useState } from 'react';
-import { CommentView } from './comment';
+import React, { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { commentAnchor, CommentView } from './comment';
 import { CommitVerificationBadge } from './commitVerification';
 import Diff from './diff';
 import { addIcon, checkIcon, circleFilledIcon, closeIcon, commentIcon, errorIcon, gitCommitIcon, gitMergeIcon, loadingIcon, tasklistIcon, threeBars } from './icon';
@@ -45,7 +45,9 @@ import {
 import { gitHubLabelColor, groupBy, UnreachableCaseError } from '../../src/common/utils';
 import { IAccount, IActor, isITeam, ITeam, reviewerId } from '../../src/github/interface';
 import { DisplayLabel, ReviewType } from '../../src/github/views';
+import { REVEAL_COMMENT_EVENT } from '../common/constants';
 import PullRequestContext from '../common/context';
+import emitter from '../common/events';
 import { useBusyAction, usePendingAction } from '../common/hooks';
 
 const CONSOLIDATION_WINDOW_MS = 1000 * 60 * 10;
@@ -155,10 +157,26 @@ function consolidateEvents(events: TimelineEvent[]): DisplayedTimelineEvent[] {
 	return consolidated;
 }
 
+/**
+ * The comment that is being scrolled to, whose conversation is expanded even when it is resolved.
+ * It is a new object each time, so that opening a link to a conversation that was collapsed again expands it again.
+ */
+const RevealedCommentContext = React.createContext<{ anchor: string } | undefined>(undefined);
+
 export const Timeline = ({ events, isIssue }: { events: TimelineEvent[], isIssue: boolean }) => {
 	const consolidatedEvents = consolidateEvents(events);
+	const [revealedComment, setRevealedComment] = useState<{ anchor: string }>();
 
-	return <>{consolidatedEvents.map(event => {
+	// Layout effects run as the timeline is rendered, so a comment can be revealed as soon as the timeline has it.
+	useLayoutEffect(() => {
+		const revealComment = (anchor: string) => setRevealedComment({ anchor });
+		emitter.addListener(REVEAL_COMMENT_EVENT, revealComment);
+		return () => {
+			emitter.removeListener(REVEAL_COMMENT_EVENT, revealComment);
+		};
+	}, []);
+
+	return <RevealedCommentContext.Provider value={revealedComment}>{consolidatedEvents.map(event => {
 		switch (event.event) {
 			case EventType.Committed:
 				return <CommitEventView key={`commit${event.id}`} {...event} />;
@@ -221,7 +239,7 @@ export const Timeline = ({ events, isIssue }: { events: TimelineEvent[], isIssue
 			default:
 				throw new UnreachableCaseError(event);
 		}
-	})}</>;
+	})}</RevealedCommentContext.Provider>;
 };
 
 export default Timeline;
@@ -364,6 +382,13 @@ function CommentThread({ thread, event }: { thread: IComment[]; event: ReviewEve
 	useEffect(() => {
 		setRevealed(!resolved);
 	}, [resolved]);
+	// Opening a link to one of its comments expands it too, before the page scrolls to the comment.
+	const revealedComment = useContext(RevealedCommentContext);
+	useLayoutEffect(() => {
+		if (revealedComment && thread.some(c => commentAnchor(c.htmlUrl) === revealedComment.anchor)) {
+			setRevealed(true);
+		}
+	}, [revealedComment]);
 	// Look up this group's own review thread info. A single ReviewEvent can
 	// have comments on multiple threads, so resolve actions must target the
 	// thread that owns this group's comments - looked up by `comment.threadId`.

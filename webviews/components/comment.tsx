@@ -251,6 +251,13 @@ const DESCRIPTORS: { [state in ReviewStateValue]: string } = {
 const reviewDescriptor = ({ state, stateBeforeDismissal }: ReviewEvent) =>
 	state === 'DISMISSED' ? `previously ${DESCRIPTORS[stateBeforeDismissal ?? state]}` : DESCRIPTORS[state];
 
+/**
+ * The anchor of a comment or review on GitHub, such as `issuecomment-1`, which is also the id of its element.
+ */
+export function commentAnchor(htmlUrl: string | undefined): string | undefined {
+	return htmlUrl?.split('#')[1] || undefined;
+}
+
 function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collapsed, collapseToggle, children }: CommentBoxProps) {
 	const asNotPullRequest = comment as Partial<IComment | ReviewEvent | CommentEvent>;
 	const htmlUrl = asNotPullRequest.htmlUrl ?? (comment as PullRequest).url;
@@ -260,7 +267,7 @@ function CommentBox({ for: comment, onFocus, onMouseEnter, onMouseLeave, collaps
 	const createdAt = (comment as IComment | CommentEvent | PullRequest).createdAt ?? (comment as ReviewEvent).submittedAt;
 
 	return (
-		<div className="comment-container comment review-comment" {...{ onFocus, onMouseEnter, onMouseLeave }}>
+		<div id={commentAnchor(htmlUrl)} className="comment-container comment review-comment" {...{ onFocus, onMouseEnter, onMouseLeave }}>
 			<div className="review-comment-container">
 				<h3 className={`review-comment-header${(isReviewEvent(comment) && comment.comments.length > 0) ? '' : ' no-details'}${isEmptyReview ? ' empty-review' : ''}${collapsed ? ' collapsed' : ''}`}>
 					<Spaced>

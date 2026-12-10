@@ -19,6 +19,11 @@ export const EDIT_TITLE_BUTTON_ID = 'edit-title-button';
 export const REVEAL_TIMELINE_EVENT = 'revealTimeline';
 
 /**
+ * Emitted with the anchor of a comment, such as `issuecomment-1`, before scrolling to it, so that the conversation that has it is shown.
+ */
+export const REVEAL_COMMENT_EVENT = 'revealComment';
+
+/**
  * Emitted with a merge method when it is chosen from the merge button's menu, which VS Code shows outside of the page.
  */
 export const SELECT_MERGE_METHOD_EVENT = 'selectMergeMethod';

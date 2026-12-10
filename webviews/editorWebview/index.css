@@ -434,6 +434,11 @@ body .comment-container.review {
 	background-color: var(--vscode-editor-background);
 }
 
+/* A comment that a link points to is scrolled to below the sticky header. */
+body .comment-container[id] {
+	scroll-margin-top: 64px;
+}
+
 .review-comment-container {
 	width: 100%;
 	display: flex;

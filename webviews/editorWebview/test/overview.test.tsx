@@ -14,7 +14,7 @@ import { AccountBuilder } from './builder/account';
 import { PullRequestBuilder } from './builder/pullRequest';
 import { IComment } from '../../../src/common/comment';
 import { COPILOT_REVIEWER, COPILOT_REVIEWER_ID } from '../../../src/common/copilot';
-import { EventType, ReviewEvent, ReviewStateValue, TimelineEvent } from '../../../src/common/timelineEvent';
+import { CommentEvent, EventType, ReviewEvent, ReviewStateValue, TimelineEvent } from '../../../src/common/timelineEvent';
 import { AccountType, CheckState, GithubItemStateEnum, MergeQueueEntry, MergeQueueState, PullRequestCheckStatus, PullRequestMergeability, PullRequestStack } from '../../../src/github/interface';
 import { DeleteCommentReply, PullRequest, SubmitReviewReply } from '../../../src/github/views';
 import { Root as ActivityBarRoot } from '../../activityBarView/app';
@@ -1976,6 +1976,59 @@ describe('Overview', function () {
 			assert.strictEqual(selectedTab(), 'Timeline');
 			assert(scrollIntoView.calledOn(textarea));
 			assert.strictEqual(document.activeElement, textarea);
+		});
+
+		/** Handles a message from the extension as the page does, outside of act(), and returns the elements that were scrolled to. */
+		function scrolledToBy(context: PRContext, message: { command: string, anchor: string }): Element[] {
+			const scrollIntoView = sinon.spy();
+			HTMLElement.prototype.scrollIntoView = scrollIntoView;
+			try {
+				context.handleMessage(message);
+			} finally {
+				Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+			}
+			return scrollIntoView.thisValues;
+		}
+
+		it('shows the timeline and scrolls to the comment that a link points to', function () {
+			const comment: CommentEvent = {
+				id: 5, graphNodeId: 'comment-5', event: EventType.Commented, body: 'Looks good', bodyHTML: '<p>Looks good</p>', createdAt: '',
+				htmlUrl: 'https://github.com/owner/name/pull/1234#issuecomment-5', user: new AccountBuilder().build(),
+			};
+			const { context, out, tabs, selectedTab } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).events([comment]).build());
+			fireEvent.click(tabs[1]);
+
+			const scrolledTo = scrolledToBy(context, { command: 'pr.scrollToComment', anchor: 'issuecomment-5' });
+
+			assert.strictEqual(selectedTab(), 'Timeline');
+			assert.deepStrictEqual(scrolledTo, [out.container.querySelector('#issuecomment-5')]);
+			assert(scrolledTo[0]?.textContent?.includes('Looks good'));
+		});
+
+		it('expands a resolved conversation to scroll to a comment in it', function () {
+			const event = review(1, 'COMMENTED', { a: true, b: true });
+			event.comments = event.comments.map(comment => ({
+				...comment, isResolved: true, htmlUrl: `https://github.com/owner/name/pull/1234#discussion_r${comment.id}`,
+			}));
+			const { context, out } = renderTabbedOverview(new PullRequestBuilder().overviewTabs(true).events([event]).build());
+			const threadShowing = (id: number) => !!out.container.querySelector(`#discussion_r${id}`);
+			assert(!threadShowing(100));
+			assert(!threadShowing(101));
+
+			const scrolledTo = scrolledToBy(context, { command: 'pr.scrollToComment', anchor: 'discussion_r101' });
+
+			assert.deepStrictEqual(scrolledTo, [out.container.querySelector('#discussion_r101')]);
+			assert(!threadShowing(100));
+		});
+
+		it('shows the timeline when the comment that a link points to is not in it', function () {
+			const { context, tabs, selectedTab } = renderTabbedOverview();
+			fireEvent.click(tabs[1]);
+
+			const scrolledTo = scrolledToBy(context, { command: 'pr.scrollToComment', anchor: 'issuecomment-404' });
+
+			assert.strictEqual(selectedTab(), 'Timeline');
+			assert.deepStrictEqual(scrolledTo, []);
 		});
 
 		it('shows the stack from the header badge before the link scrolls to it', function () {

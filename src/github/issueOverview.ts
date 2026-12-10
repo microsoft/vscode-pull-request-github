@@ -49,6 +49,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 	protected readonly _initialFolderRepositoryManager: FolderRepositoryManager;
 	protected _localFolderRepositoryManager: FolderRepositoryManager | undefined;
 	protected _scrollPosition = { x: 0, y: 0 };
+	/** The comment to scroll to once the timeline that has it is shown, such as `issuecomment-1`. */
+	protected _commentAnchor: string | undefined;
 	private _identityUpdateSequence = 0;
 	protected readonly previewLog = { label: 'Issue', id: IssueOverviewPanel.ID };
 	/** Where whether descriptions are collapsed is remembered, separately for issues and pull requests. */
@@ -108,7 +110,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		issue?: IssueModel | Promise<IssueModel>,
 		toTheSide: boolean = false,
 		_preserveFocus: boolean = true,
-		existingPanel?: vscode.WebviewPanel
+		existingPanel?: vscode.WebviewPanel,
+		commentAnchor?: string,
 	) {
 		const key = panelKey(identity.owner, identity.repo, identity.number);
 		let panel = this._panels.get(key);
@@ -135,6 +138,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			this._panels.set(key, panel);
 		}
 
+		panel._commentAnchor = commentAnchor;
 		await panel.updateWithIdentity(identity, issue);
 	}
 
@@ -432,9 +436,21 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				command: 'pr.initialize',
 				pullrequest: context,
 			});
+			this.scrollToComment();
 
 		} catch (e) {
 			vscode.window.showErrorMessage(`Error updating issue description: ${formatError(e)}`);
+		}
+	}
+
+	/**
+	 * Scroll the webview to the comment that the panel was opened for, once the timeline that has it has been sent.
+	 */
+	protected scrollToComment(): void {
+		const anchor = this._commentAnchor;
+		if (anchor) {
+			this._commentAnchor = undefined;
+			this._postMessage({ command: 'pr.scrollToComment', anchor });
 		}
 	}
 

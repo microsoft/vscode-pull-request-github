@@ -69,6 +69,9 @@ class GitHubIssueOrPullRequestExternalUriOpener extends Disposable implements vs
 					identity,
 					pullRequest,
 					toTheSide,
+					undefined,
+					undefined,
+					identity.commentAnchor,
 				);
 			} else {
 				const issue = folderRepositoryManager.resolveIssue(identity.owner, identity.repo, identity.number, true, true).then(requireModel);
@@ -79,6 +82,9 @@ class GitHubIssueOrPullRequestExternalUriOpener extends Disposable implements vs
 					identity,
 					issue,
 					toTheSide,
+					undefined,
+					undefined,
+					identity.commentAnchor,
 				);
 			}
 		} catch (error) {

@@ -5,7 +5,7 @@
 
 import { createContext } from 'react';
 import { getState, setState, updateState } from './cache';
-import { COMMENT_TEXTAREA_ID, REVEAL_TIMELINE_EVENT, SELECT_MERGE_METHOD_EVENT } from './constants';
+import { COMMENT_TEXTAREA_ID, REVEAL_COMMENT_EVENT, REVEAL_TIMELINE_EVENT, SELECT_MERGE_METHOD_EVENT } from './constants';
 import emitter from './events';
 import { getMessageHandler, MessageHandler } from './message';
 import { CloseResult, DescriptionResult, OpenCommitChangesArgs, OpenLocalFileArgs } from '../../common/views';
@@ -648,6 +648,11 @@ export class PRContext {
 					pendingReview.scrollIntoView();
 					pendingReview.focus();
 				}
+				return;
+			case 'pr.scrollToComment':
+				emitter.emit(REVEAL_TIMELINE_EVENT);
+				emitter.emit(REVEAL_COMMENT_EVENT, message.anchor);
+				document.getElementById(message.anchor)?.scrollIntoView();
 				return;
 			case 'pr.submitting-review':
 				this._submittingReview = this.pr && { url: this.pr.url, type: message.lastReviewType };
