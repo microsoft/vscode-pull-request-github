@@ -7,7 +7,7 @@ import { default as assert } from 'assert';
 import { SinonFakeTimers, SinonSandbox, SinonStub, createSandbox } from 'sinon';
 import * as vscode from 'vscode';
 import type { Branch } from '../../api/api';
-import { GitApiImpl } from '../../api/api1';
+import { GitApiImpl, RefType } from '../../api/api1';
 import { GitHubServerType } from '../../common/authentication';
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
@@ -436,13 +436,15 @@ describe('ReviewManager polling', function () {
 		let showInformationMessage: SinonStub;
 		let loginAndUpdate: SinonStub;
 		let publishBranch: SinonStub;
+		let settings: { [key: string]: unknown };
 
 		beforeEach(function () {
 			githubRepositories = [];
+			settings = { createInBrowser: true };
 			const configuration = vscode.workspace.getConfiguration('githubPullRequests');
 			sinon.stub(vscode.workspace, 'getConfiguration').callThrough().withArgs('githubPullRequests').returns({
 				...configuration,
-				get: <T>(key: string, defaultValue?: T) => key === 'createInBrowser' ? true : configuration.get(key, defaultValue),
+				get: <T>(key: string, defaultValue?: T) => key in settings ? settings[key] as T : configuration.get(key, defaultValue),
 			} as vscode.WorkspaceConfiguration);
 			openExternal = sinon.stub(vscode.env, 'openExternal').resolves(true);
 			showErrorMessage = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
@@ -456,7 +458,7 @@ describe('ReviewManager polling', function () {
 		});
 
 		async function createInBrowser(
-			remotes: { [name: string]: string },
+			remotes: { [name: string]: string | { url: string; pushUrl?: string; serverType?: GitHubServerType } },
 			defaults: { owner: string; repo: string; base: string },
 			branch: string,
 			upstream: string | undefined,
@@ -465,9 +467,10 @@ describe('ReviewManager polling', function () {
 			const commit = '1111111111111111111111111111111111111111';
 			await repository.removeRemote('origin');
 			githubRepositories = [];
-			for (const [name, url] of Object.entries(remotes)) {
-				await repository.addRemote(name, url);
-				const remote = new GitHubRemote(name, url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			for (const [name, value] of Object.entries(remotes)) {
+				const { url, pushUrl, serverType } = typeof value === 'string' ? { url: value } : value;
+				await repository.addRemote(name, url, pushUrl);
+				const remote = new GitHubRemote(name, url, new Protocol(url), serverType ?? GitHubServerType.GitHubDotCom);
 				githubRepositories.push(new MockGitHubRepository(remote, manager.credentialStore, new MockTelemetry(), sinon));
 			}
 			if (options.signedOut) {
@@ -567,6 +570,48 @@ describe('ReviewManager polling', function () {
 			});
 		});
 
+		it('compares with the branch that the branch was created from', async function () {
+			sinon.stub(repository, 'getBranchBase').resolves({ name: 'develop', remote: 'origin', type: RefType.Head });
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: 'https://github.com/octocat/reponame' },
+				{ owner: 'octocat', repo: 'reponame', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://github.com/octocat/reponame/compare/develop...feature'],
+				errors: [],
+				published: [],
+			});
+		});
+
+		it('compares with the default branch when the setting asks for the repository default', async function () {
+			settings['createDefaultBaseBranch'] = 'repositoryDefault';
+			sinon.stub(repository, 'getBranchBase').resolves({ name: 'develop', remote: 'origin', type: RefType.Head });
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: 'https://github.com/octocat/reponame' },
+				{ owner: 'octocat', repo: 'reponame', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://github.com/octocat/reponame/compare/main...feature'],
+				errors: [],
+				published: [],
+			});
+		});
+
+		it('compares on the server of the branch when another server has a repository with the same name', async function () {
+			assert.deepStrictEqual(await createInBrowser(
+				{ github: 'https://github.com/octocat/project', origin: { url: 'https://ghe.example.com/octocat/project', serverType: GitHubServerType.Enterprise } },
+				{ owner: 'octocat', repo: 'project', base: 'main' },
+				'feature',
+				'refs/remotes/origin/feature',
+			), {
+				opened: ['https://ghe.example.com/octocat/project/compare/main...feature'],
+				errors: [],
+				published: [],
+			});
+		});
+
 		it('signs in before looking up the repositories', async function () {
 			assert.deepStrictEqual(await createInBrowser(
 				{ origin: 'https://github.com/octocat/reponame' },
@@ -590,6 +635,20 @@ describe('ReviewManager polling', function () {
 				undefined,
 			), {
 				opened: ['https://github.com/octocat/reponame/compare/main...feature'],
+				errors: [],
+				published: ['origin:feature'],
+			});
+		});
+
+		it('publishes a branch to the repository that the remote pushes to', async function () {
+			showInformationMessage.resolves('Publish Branch' as never);
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: { url: 'https://github.com/upstream/project', pushUrl: 'https://github.com/me/project' } },
+				{ owner: 'upstream', repo: 'project', base: 'main' },
+				'feature',
+				undefined,
+			), {
+				opened: ['https://github.com/upstream/project/compare/main...me:feature'],
 				errors: [],
 				published: ['origin:feature'],
 			});

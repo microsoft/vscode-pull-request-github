@@ -46,7 +46,7 @@ import { GitHubRepository } from '../github/githubRepository';
 import { GithubItemStateEnum } from '../github/interface';
 import { PullRequestGitHelper, PullRequestMetadata } from '../github/pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
-import { getUnpushedCommitCount, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from '../github/pushHelpers';
+import { detectCreatedFromBase, getUnpushedCommitCount, isOnSameServer, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from '../github/pushHelpers';
 import { GitFileChangeNode, gitFileChangeNodeFilter, RemoteFileChangeNode } from './treeNodes/fileChangeNode';
 import { WebviewViewCoordinator } from './webviewViewCoordinator';
 
@@ -1567,9 +1567,16 @@ export class ReviewManager extends Disposable {
 
 			const pullRequestDefaults = await this._folderRepoManager.getPullRequestDefaults(branch);
 			const compareOrigin = await this._folderRepoManager.getOrigin(branch);
+			// Like the create view, compare with the branch that the branch was created from when the `createDefaultBaseBranch` setting allows it.
+			const createdFrom = await detectCreatedFromBase(this._folderRepoManager, branchName, compareOrigin.remote.owner, compareOrigin.remote.repositoryName);
+			const base = createdFrom
+				? { owner: createdFrom.owner, repo: createdFrom.repositoryName, branch: createdFrom.branch }
+				: { owner: pullRequestDefaults.owner, repo: pullRequestDefaults.repo, branch: pullRequestDefaults.base };
+			// Repositories on other servers, such as GitHub Enterprise, can have the same owner and name.
 			const baseRepo = this._folderRepoManager.findRepo(repo =>
-				compareIgnoreCase(repo.remote.owner, pullRequestDefaults.owner) === 0 &&
-				compareIgnoreCase(repo.remote.repositoryName, pullRequestDefaults.repo) === 0
+				compareIgnoreCase(repo.remote.owner, base.owner) === 0 &&
+				compareIgnoreCase(repo.remote.repositoryName, base.repo) === 0 &&
+				isOnSameServer(repo.remote, compareOrigin.remote)
 			);
 			let headOwner = compareOrigin.remote.owner;
 			let headRepositoryName = compareOrigin.remote.repositoryName;
@@ -1603,6 +1610,10 @@ export class ReviewManager extends Disposable {
 					? branchName
 					: upstream.name;
 			} else {
+				// The branch is published to the repository that the remote pushes to, which can be a fork of the one it fetches from.
+				const pushRemote = await this._folderRepoManager.getPushRemote(compareOrigin.remote) ?? compareOrigin.remote;
+				headOwner = pushRemote.owner;
+				headRepositoryName = pushRemote.repositoryName;
 				if (!(await promptToPublishBranch(headOwner, headRepositoryName, branchName))) {
 					return;
 				}
@@ -1618,7 +1629,7 @@ export class ReviewManager extends Disposable {
 
 			const url = getCreatePullRequestInBrowserUrl(
 				(baseRepo ?? compareOrigin).remote.normalizedHost,
-				{ owner: pullRequestDefaults.owner, repo: pullRequestDefaults.repo, branch: pullRequestDefaults.base },
+				base,
 				{ owner: headOwner, repo: headRepositoryName, branch: headBranch }
 			);
 

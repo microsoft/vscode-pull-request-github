@@ -16,7 +16,7 @@ import { BaseBranchMetadata, PullRequestGitHelper } from './pullRequestGitHelper
 import { PullRequestModel } from './pullRequestModel';
 import { getDefaultMergeMethod } from './pullRequestOverview';
 import { chooseStackAutoMerge, enableAutoMergeForStack, stackWithoutAutoMerge } from './pullRequestStack';
-import { getUnpushedCommitCount, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from './pushHelpers';
+import { detectCreatedFromBase, getUnpushedCommitCount, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from './pushHelpers';
 import { branchPicks, cachedBranchPicks, getAssigneesQuickPickItems, getLabelOptions, getMilestoneFromQuickPick, getProjectFromQuickPick, reviewersQuickPick } from './quickPicks';
 import { ISSUE_EXPRESSION, parseIssueExpressionOutput, variableSubstitution } from './utils';
 import { ChangeTemplateReply, DisplayLabel, PreReviewState } from './views';
@@ -30,7 +30,6 @@ import Logger from '../common/logger';
 import { GitHubRemote } from '../common/remote';
 import {
 	ASSIGN_TO,
-	CREATE_BASE_BRANCH,
 	DEFAULT_CREATE_OPTION,
 	PR_SETTINGS_NAMESPACE,
 	PULL_REQUEST_DESCRIPTION,
@@ -1089,34 +1088,7 @@ Don't forget to commit your template file to the repository so that it can be us
 	}
 
 	protected async detectBaseMetadata(defaultCompareBranch: Branch): Promise<BaseBranchMetadata | undefined> {
-		const owner = this.model.compareOwner;
-		const repositoryName = this.model.compareRepositoryName;
-		const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'repositoryDefault' | 'createdFromBranch' | 'auto'>(CREATE_BASE_BRANCH);
-		if (!defaultCompareBranch.name || settingValue === 'repositoryDefault') {
-			return undefined;
-		}
-		const githubRepo = this._folderRepositoryManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, owner) === 0 && compareIgnoreCase(repo.remote.repositoryName, repositoryName) === 0);
-		if (settingValue === 'auto' && (await githubRepo?.getMetadata())?.fork) {
-			return undefined;
-		}
-
-		try {
-			const baseFromProvider = await this._folderRepositoryManager.repository.getBranchBase(defaultCompareBranch.name);
-			if (baseFromProvider?.name) {
-				const repo = this._folderRepositoryManager.findRepo(repo => repo.remote.remoteName === baseFromProvider.remote);
-				if (repo) {
-					return {
-						// A branch created from `<remote>/HEAD` is based on the branch that the remote's HEAD points to, which is the default branch.
-						branch: baseFromProvider.name === 'HEAD' ? await repo.getDefaultBranch() : baseFromProvider.name,
-						owner: repo.remote.owner,
-						repositoryName: repo.remote.repositoryName
-					};
-				}
-			}
-		} catch (e) {
-			// Not all providers will support `getBranchBase`
-			return undefined;
-		}
+		return detectCreatedFromBase(this._folderRepositoryManager, defaultCompareBranch.name, this.model.compareOwner, this.model.compareRepositoryName);
 	}
 
 	protected override onBaseBranchDetected(baseRemote: RemoteInfo, baseBranch: string): void {

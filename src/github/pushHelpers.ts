@@ -6,15 +6,58 @@
 import * as vscode from 'vscode';
 import { byRemoteName, FolderRepositoryManager } from './folderRepositoryManager';
 import { GitHubRepository } from './githubRepository';
+import type { BaseBranchMetadata } from './pullRequestGitHelper';
 import type { Branch, UpstreamRef } from '../api/api';
 import { GitHubServerType } from '../common/authentication';
 import Logger from '../common/logger';
 import { Protocol } from '../common/protocol';
-import { GitHubRemote } from '../common/remote';
-import { PR_SETTINGS_NAMESPACE, PUSH_BRANCH } from '../common/settingKeys';
+import { GitHubRemote, Remote } from '../common/remote';
+import { CREATE_BASE_BRANCH, PR_SETTINGS_NAMESPACE, PUSH_BRANCH } from '../common/settingKeys';
 import { compareIgnoreCase, formatError } from '../common/utils';
 
 const ID = 'PushHelpers';
+
+/** Whether `remote` is on the GitHub server of `githubRemote`. */
+export function isOnSameServer(remote: Remote, githubRemote: GitHubRemote): boolean {
+	const serverUri = githubRemote.githubServerType === GitHubServerType.GitHubDotCom ? 'https://github.com' : githubRemote.normalizedHost;
+	return remote.matchesServerUri(vscode.Uri.parse(serverUri));
+}
+
+/**
+ * Finds the branch that a branch was created from, which is the base of its pull request unless the `createDefaultBaseBranch`
+ * setting asks for the default branch of the repository. In `auto` mode, branches of forks use the default branch.
+ * @param compareOwner The owner of the repository that the pull request is created from.
+ * @param compareRepositoryName The name of the repository that the pull request is created from.
+ * @returns The branch and its repository, or undefined if the default branch should be used or the branch it was created from is unknown.
+ */
+export async function detectCreatedFromBase(folderManager: FolderRepositoryManager, branchName: string | undefined, compareOwner: string, compareRepositoryName: string): Promise<BaseBranchMetadata | undefined> {
+	const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'repositoryDefault' | 'createdFromBranch' | 'auto'>(CREATE_BASE_BRANCH);
+	if (!branchName || settingValue === 'repositoryDefault') {
+		return undefined;
+	}
+	const githubRepo = folderManager.findRepo(repo => compareIgnoreCase(repo.remote.owner, compareOwner) === 0 && compareIgnoreCase(repo.remote.repositoryName, compareRepositoryName) === 0);
+	if (settingValue === 'auto' && (await githubRepo?.getMetadata())?.fork) {
+		return undefined;
+	}
+
+	try {
+		const baseFromProvider = await folderManager.repository.getBranchBase(branchName);
+		if (baseFromProvider?.name) {
+			const repo = folderManager.findRepo(repo => repo.remote.remoteName === baseFromProvider.remote);
+			if (repo) {
+				return {
+					// A branch created from `<remote>/HEAD` is based on the branch that the remote's HEAD points to, which is the default branch.
+					branch: baseFromProvider.name === 'HEAD' ? await repo.getDefaultBranch() : baseFromProvider.name,
+					owner: repo.remote.owner,
+					repositoryName: repo.remote.repositoryName
+				};
+			}
+		}
+	} catch (e) {
+		// Not all providers will support `getBranchBase`
+	}
+	return undefined;
+}
 
 /**
  * Publishes a branch that has no remote branch yet to the Git remote that pushes to `owner/repositoryName`. Without
