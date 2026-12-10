@@ -13,7 +13,7 @@ import { GitChangeType, SlimFileChange } from '../../common/file';
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
 import { MARK_AS_VIEWED_ON_OPEN } from '../../common/settingKeys';
-import { toPRUri } from '../../common/uri';
+import { toPRUri, toReviewUri } from '../../common/uri';
 import { CredentialStore } from '../../github/credentials';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRequestModel';
@@ -31,6 +31,7 @@ import { MockTelemetry } from '../mocks/mockTelemetry';
 
 const telemetry = new MockTelemetry();
 const remote = new GitHubRemote('test', 'github/test', new Protocol('https://github.com/github/test.git'), GitHubServerType.GitHubDotCom);
+const upstreamRemote = new GitHubRemote('upstream', 'upstream/test', new Protocol('https://github.com/upstream/test.git'), GitHubServerType.GitHubDotCom);
 
 describe('Mark files as viewed on open', function () {
 	let sinon: SinonSandbox;
@@ -144,6 +145,69 @@ describe('Mark files as viewed on open', function () {
 		];
 
 		assert.deepStrictEqual({ marked, mutations: mutate.callCount }, { marked: [false, false, false, false, false], mutations: 0 });
+	});
+
+	it('marks the file in the pull request of the remote that the document belongs to', async function () {
+		const upstreamRepo = new MockGitHubRepository(upstreamRemote, credentials, telemetry, sinon);
+		const upstreamMutate = sinon.stub(upstreamRepo, 'mutate').resolves({ data: {} });
+		const upstreamPullRequest = new PullRequestModel(credentials, telemetry, upstreamRepo, upstreamRemote, convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(794).build(), upstreamRepo));
+		upstreamPullRequest.fileChanges.set('src/a.ts', new SlimFileChange('base', 'blob', GitChangeType.MODIFY, 'src/a.ts', undefined));
+		sinon.stub(upstreamRepo, 'getExistingPullRequestModel').callsFake(number => number === upstreamPullRequest.number ? upstreamPullRequest : undefined);
+		manager.gitHubRepositories.push(upstreamRepo);
+
+		try {
+			const uri = toPRUri(vscode.Uri.file('/repo/src/a.ts'), upstreamPullRequest, 'base', upstreamPullRequest.head!.sha, 'src/a.ts', false, GitChangeType.MODIFY);
+			const marked = await markFileViewedOnOpen(uri, reposManager);
+
+			assert.deepStrictEqual({
+				marked,
+				upstreamMutations: upstreamMutate.callCount,
+				upstreamViewedState: upstreamPullRequest.fileChangeViewedState['src/a.ts'],
+				originMutations: mutate.callCount,
+				originViewedState: pullRequest.fileChangeViewedState['src/a.ts'],
+			}, {
+				marked: true,
+				upstreamMutations: 1,
+				upstreamViewedState: ViewedState.VIEWED,
+				originMutations: 0,
+				originViewedState: undefined,
+			});
+		} finally {
+			upstreamRepo.dispose();
+		}
+	});
+
+	it('leaves a file alone when its tab shows an older head commit of the pull request', async function () {
+		const staleUri = toPRUri(vscode.Uri.file('/repo/src/a.ts'), pullRequest, 'base', 'stale-head-sha', 'src/a.ts', false, GitChangeType.MODIFY);
+
+		const marked = await markFileViewedOnOpen(staleUri, reposManager);
+
+		assert.deepStrictEqual({ marked, mutations: mutate.callCount, viewedState: pullRequest.fileChangeViewedState['src/a.ts'] }, { marked: false, mutations: 0, viewedState: undefined });
+	});
+
+	it('marks a file deleted in the checked out pull request, but not the base or an outdated version of a file', async function () {
+		pullRequest.fileChanges.set('src/deleted.ts', new SlimFileChange('base', 'blob', GitChangeType.DELETE, 'src/deleted.ts', undefined));
+		const rootUri = vscode.Uri.file('/repo');
+		const fileUri = vscode.Uri.file('/repo/src/a.ts');
+		const outdatedUri = vscode.Uri.file('/repo/commit~abcdef12/src/a.ts');
+
+		const marked = {
+			base: await markFileViewedOnOpen(toReviewUri(fileUri, 'src/a.ts', undefined, 'merge-base', false, { base: true }, rootUri), reposManager),
+			outdated: await markFileViewedOnOpen(toReviewUri(outdatedUri, 'src/a.ts', undefined, 'abcdef12', true, { base: false }, rootUri), reposManager),
+			deleted: await markFileViewedOnOpen(toReviewUri(vscode.Uri.file('/repo/src/deleted.ts'), undefined, undefined, '', false, { base: false }, rootUri), reposManager),
+		};
+
+		assert.deepStrictEqual({
+			marked,
+			mutations: mutate.callCount,
+			deletedViewedState: pullRequest.fileChangeViewedState['src/deleted.ts'],
+			otherViewedState: pullRequest.fileChangeViewedState['src/a.ts'],
+		}, {
+			marked: { base: false, outdated: false, deleted: true },
+			mutations: 1,
+			deletedViewedState: ViewedState.VIEWED,
+			otherViewedState: undefined,
+		});
 	});
 
 	it('does nothing while the setting is off', async function () {

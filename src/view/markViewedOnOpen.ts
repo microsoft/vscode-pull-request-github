@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { ViewedState } from '../common/comment';
 import Logger from '../common/logger';
 import { MARK_AS_VIEWED_ON_OPEN, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
-import { fromPRUri, Schemes } from '../common/uri';
+import { fromPRUri, fromReviewUri, ReviewUriParams, Schemes } from '../common/uri';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { PullRequestModel } from '../github/pullRequestModel';
 import { RepositoriesManager } from '../github/repositoriesManager';
@@ -23,7 +23,8 @@ interface PullRequestFile {
 
 /**
  * Finds the pull request file that a document shows: a file of a pull request that is not checked out,
- * or a file of the workspace when its pull request is checked out.
+ * at the pull request's current head, or a file of the workspace when its pull request is checked out,
+ * including the modified side of a file that the pull request deletes.
  */
 function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager): PullRequestFile | undefined {
 	if (uri.scheme === Schemes.Pr) {
@@ -32,32 +33,48 @@ function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager):
 			return undefined;
 		}
 		const manager = reposManager.getManagerForFile(uri);
-		if (!manager) {
+		// Pull requests of different remotes, such as a fork and its upstream, can have the same number.
+		const githubRepository = manager?.gitHubRepositories.find(repository => repository.remote.remoteName === params.remoteName);
+		const pullRequest = githubRepository?.getExistingPullRequestModel(Number(params.prNumber));
+		// A tab can stay open after the pull request gets new commits: it then shows an older version of the file.
+		if (!manager || !pullRequest || params.headCommit !== pullRequest.head?.sha) {
 			return undefined;
 		}
-		for (const githubRepository of manager.gitHubRepositories) {
-			const pullRequest = githubRepository.getExistingPullRequestModel(Number(params.prNumber));
-			if (pullRequest) {
-				return { manager, pullRequest, fileName: params.fileName };
-			}
+		return { manager, pullRequest, fileName: params.fileName };
+	}
+
+	if (uri.scheme === Schemes.Review) {
+		// The diff of a file that the checked out pull request deletes has a review URI on its modified side, with the path of the workspace file.
+		let params: ReviewUriParams;
+		try {
+			params = fromReviewUri(uri.query);
+		} catch {
+			return undefined;
 		}
-		return undefined;
+		if (params.base || params.isOutdated) {
+			return undefined;
+		}
+		return getWorkspaceFile(uri, reposManager);
 	}
 
 	if (uri.scheme === Schemes.File) {
-		const manager = reposManager.getManagerForFile(uri);
-		const pullRequest = manager?.activePullRequest;
-		if (!manager || !pullRequest) {
-			return undefined;
-		}
-		const fileName = manager.gitRelativeRootPath(uri.path);
-		if (!fileName || fileName.startsWith('..')) {
-			return undefined;
-		}
-		return { manager, pullRequest, fileName };
+		return getWorkspaceFile(uri, reposManager);
 	}
 
 	return undefined;
+}
+
+function getWorkspaceFile(uri: vscode.Uri, reposManager: RepositoriesManager): PullRequestFile | undefined {
+	const manager = reposManager.getManagerForFile(uri);
+	const pullRequest = manager?.activePullRequest;
+	if (!manager || !pullRequest) {
+		return undefined;
+	}
+	const fileName = manager.gitRelativeRootPath(uri.path);
+	if (!fileName || fileName.startsWith('..')) {
+		return undefined;
+	}
+	return { manager, pullRequest, fileName };
 }
 
 /**
