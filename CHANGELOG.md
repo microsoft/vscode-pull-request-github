@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- The `githubPullRequests.createInBrowser` setting makes the **Create Pull Request** command open GitHub's compare page in the browser instead of the create view. Branches from forks, including renamed forks, are compared from their own repository, and the remote branch that the local branch tracks is used.
+
 ## 0.186.0
 
 ### Changes
