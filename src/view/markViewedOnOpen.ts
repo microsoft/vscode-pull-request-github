@@ -58,11 +58,12 @@ function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager):
 }
 
 function getPullRequestFileOfPRUri(uri: vscode.Uri, params: PRUriParams, reposManager: RepositoriesManager): PullRequestFile | undefined {
-	// The path of a pr: URI is the path of the file in its repository's folder. Look in that repository first:
+	// The path of a pr: URI is the path of the file in its repository's folder. When a repository holds that path, look only in it:
 	// getManagerForFile finds the manager of a pr: URI by remote name only, and repositories of a multi-root workspace can share a remote name.
+	// Otherwise, look in the repositories that have the URI's remote.
+	const pathManager = reposManager.getManagerForFile(uri.with({ scheme: Schemes.File, query: '' }));
 	const candidates = new Set<FolderRepositoryManager>();
-	for (const manager of [
-		reposManager.getManagerForFile(uri.with({ scheme: Schemes.File, query: '' })),
+	for (const manager of pathManager ? [pathManager] : [
 		reposManager.getManagerForFile(uri),
 		...(reposManager.folderManagers ?? []),
 	]) {

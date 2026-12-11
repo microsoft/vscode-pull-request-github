@@ -235,6 +235,45 @@ describe('Mark files as viewed on open', function () {
 		assert.deepStrictEqual({ marked, mutations: mutate.callCount, viewedState: pullRequest.fileChangeViewedState['src/a.ts'] }, { marked: false, mutations: 0, viewedState: undefined });
 	});
 
+	it('leaves a file alone when its tab shows an older head commit, even when another repository has a pull request at that commit', async function () {
+		const staleHead = '1111111111111111111111111111111111111111';
+		const otherRemote = new GitHubRemote(remote.remoteName, 'other/test', new Protocol('https://github.com/other/test.git'), GitHubServerType.GitHubDotCom);
+		const otherRepo = new MockGitHubRepository(otherRemote, credentials, telemetry, sinon);
+		const otherMutate = sinon.stub(otherRepo, 'mutate').resolves({ data: {} });
+		const otherPullRequest = new PullRequestModel(credentials, telemetry, otherRepo, otherRemote, convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(794).head(head => head.sha(staleHead)).build(), otherRepo));
+		otherPullRequest.fileChanges.set('src/a.ts', new SlimFileChange('base', 'blob', GitChangeType.MODIFY, 'src/a.ts', undefined));
+		sinon.stub(otherRepo, 'getExistingPullRequestModel').callsFake(number => number === otherPullRequest.number ? otherPullRequest : undefined);
+		const otherManager = {
+			gitHubRepositories: [otherRepo],
+			activePullRequest: undefined,
+			gitRelativeRootPath: (filePath: string) => path.posix.relative('/other', filePath),
+			setFileViewedContext: sinon.spy(),
+		} as unknown as FolderRepositoryManager;
+		reposManager = {
+			folderManagers: [manager, otherManager],
+			getManagerForFile: (uri: vscode.Uri) => uri.scheme === 'pr' || uri.path.startsWith('/repo/') ? manager : uri.path.startsWith('/other/') ? otherManager : undefined,
+		} as unknown as RepositoriesManager;
+
+		try {
+			const staleUri = toPRUri(vscode.Uri.file('/repo/src/a.ts'), pullRequest, 'base', staleHead, 'src/a.ts', false, GitChangeType.MODIFY);
+			const marked = await markFileViewedOnOpen(staleUri, reposManager);
+
+			assert.deepStrictEqual({
+				marked,
+				mutations: mutate.callCount,
+				otherMutations: otherMutate.callCount,
+				otherViewedState: otherPullRequest.fileChangeViewedState['src/a.ts'],
+			}, {
+				marked: false,
+				mutations: 0,
+				otherMutations: 0,
+				otherViewedState: undefined,
+			});
+		} finally {
+			otherRepo.dispose();
+		}
+	});
+
 	it('leaves workspace files alone while the checked out branch is not at the head commit of the pull request', async function () {
 		pullRequest.fileChanges.set('src/b.ts', new SlimFileChange('base', 'blob', GitChangeType.MODIFY, 'src/b.ts', undefined));
 		pullRequest.fileChanges.set('src/deleted.ts', new SlimFileChange('base', 'blob', GitChangeType.DELETE, 'src/deleted.ts', undefined));
