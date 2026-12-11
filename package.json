@@ -4490,7 +4490,7 @@
 		"eslint-plugin-rulesdir": "^0.2.2",
 		"event-stream": "^4.0.1",
 		"fork-ts-checker-webpack-plugin": "9.1.0",
-		"glob": "7.1.6",
+		"glob": "14.0.6",
 		"globals": "^16.4.0",
 		"graphql": "15.5.0",
 		"graphql-tag": "2.11.0",
