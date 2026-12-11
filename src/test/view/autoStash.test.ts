@@ -442,4 +442,75 @@ describe('Auto-stash on checkout', function () {
 			tracked: [],
 		});
 	});
+
+	it('restores the branch Git has checked out when the checkout ends, even if the cached HEAD is stale', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		let gitHead = 'pr-a';
+		(repository.getBranch as SinonStub).withArgs('HEAD').callsFake(async () => ({ ...repository.state.HEAD!, name: gitHead }));
+
+		await deferAutoStashRestore(repository, async () => {
+			// Git is on `main`, but the repository state hasn't been refreshed yet.
+			gitHead = 'main';
+		});
+
+		assert.deepStrictEqual({
+			cachedHead: repository.state.HEAD?.name,
+			pops: popStash.callCount,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			cachedHead: 'pr-a',
+			pops: 1,
+			tracked: [],
+		});
+	});
+
+	it('finds the auto-stash when another stash is created right after it', async function () {
+		makeDirty();
+		createStash.callsFake(async (options?: { message?: string }) => {
+			stashList.unshift(`On main: ${options?.message}`);
+			makeClean();
+			// Another stash, such as one from a terminal, lands before the extension reads the stash list.
+			stashList.unshift('On main: WIP on main');
+		});
+
+		const result = await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		await repository.checkout('main');
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			result,
+			errorShown: showErrorMessage.called,
+			pops: popStash.args,
+			stashList,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			result: 'stashed',
+			errorShown: false,
+			pops: [[1]],
+			stashList: ['On main: WIP on main'],
+			tracked: [],
+		});
+	});
+
+	it('keeps the auto-stash and checks out when the stash list cannot be read after stashing', async function () {
+		makeDirty();
+		getCommit.rejects(new Error('Failed to execute git'));
+
+		const result = await autoStashBeforeCheckout(repository, 1);
+
+		assert.deepStrictEqual({
+			result,
+			errorShown: showErrorMessage.called,
+			stashes: stashList.length,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			result: 'stashed',
+			errorShown: false,
+			stashes: 1,
+			tracked: ['main'],
+		});
+	});
 });

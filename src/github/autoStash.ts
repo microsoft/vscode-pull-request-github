@@ -11,7 +11,7 @@ import { formatError } from '../common/utils';
 
 const LOG_ID = 'AutoStash';
 
-/** How many stash entries are searched for an auto-stash when restoring it. */
+/** How many stash entries are searched for an auto-stash, after creating it and when restoring it. */
 const MAX_STASH_SEARCH = 50;
 
 export type AutoStashResult = 'stashed' | 'nothing' | 'failed' | 'unsupported';
@@ -73,7 +73,9 @@ export async function deferAutoStashRestore<T>(repository: Repository, operation
 			deferrals.set(key, remaining);
 		} else {
 			deferrals.delete(key);
-			const branch = repository.state.HEAD?.name;
+			// Git is asked, since the repository state can lag behind the checkout and pull that just ended.
+			// A checkout that starts while HEAD is read defers the restore again.
+			const branch = await readHead(repository);
 			if (branch) {
 				await restoreAutoStashes(repository, branch);
 			}
@@ -119,7 +121,9 @@ export async function autoStashBeforeCheckout(repository: Repository, prNumber: 
 			throw new Error(vscode.l10n.t('The repository is not on a branch.'));
 		}
 		await repository.createStash({ message });
-		if (!(await isStashAt(repository, 0, message))) {
+		// Searched by its message rather than expected at `stash@{0}`, since another stash can be created meanwhile.
+		// When the stash list can't be read, the stash is tracked anyway: it was created, and restoring looks for it again.
+		if ((await findStash(repository, message)) === 'absent') {
 			throw new Error(vscode.l10n.t('The stash could not be found after it was created.'));
 		}
 	} catch (e) {
@@ -172,16 +176,24 @@ async function findStash(repository: Repository, message: string): Promise<{ rea
 }
 
 /**
- * Reads which branch is checked out from Git, since another checkout can complete while the stash list is read.
+ * Reads which branch is checked out from Git rather than from the repository state, which can lag behind a checkout.
+ * @returns `undefined` when HEAD is detached or Git can't tell, so that nothing is restored.
+ */
+async function readHead(repository: Repository): Promise<string | undefined> {
+	try {
+		return (await repository.getBranch('HEAD')).name;
+	} catch (e) {
+		Logger.warn(`Failed to read HEAD, not restoring auto-stashes: ${formatError(e)}`, LOG_ID);
+		return undefined;
+	}
+}
+
+/**
+ * Checks with Git that `branch` is still checked out, since another checkout can complete while the stash list is read.
  * When Git can't tell, the repository is treated as not being on `branch`, so that nothing is popped onto another branch.
  */
 async function isOnBranch(repository: Repository, branch: string): Promise<boolean> {
-	try {
-		return (await repository.getBranch('HEAD')).name === branch;
-	} catch (e) {
-		Logger.warn(`Failed to read HEAD, not restoring auto-stashes: ${formatError(e)}`, LOG_ID);
-		return false;
-	}
+	return (await readHead(repository)) === branch;
 }
 
 /**
