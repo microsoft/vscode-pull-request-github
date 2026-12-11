@@ -234,6 +234,22 @@
 							"query": {
 								"type": "string",
 								"description": "%githubPullRequests.queries.query.description%"
+							},
+							"groupBy": {
+								"type": "array",
+								"uniqueItems": true,
+								"markdownDescription": "%githubPullRequests.queries.groupBy%",
+								"items": {
+									"type": "string",
+									"enum": [
+										"repository",
+										"milestone"
+									],
+									"enumDescriptions": [
+										"%githubPullRequests.queries.groupBy.repository%",
+										"%githubPullRequests.queries.groupBy.milestone%"
+									]
+								}
 							}
 						},
 						"default": {

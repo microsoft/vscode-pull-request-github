@@ -433,6 +433,36 @@ describe('GitHubRepository', function () {
 
 			assert.strictEqual(pullRequest.item.stack, newer);
 		});
+
+		it('does not report a milestone confirmation when a delayed stack response arrives', async function () {
+			const [pullRequest] = listedModels(1347);
+			assert.ok(pullRequest.item.milestone);
+			const changes = sinon.spy();
+			repo.onDidChangePullRequests(changes);
+			let respond!: () => void;
+			const requested = new Promise<void>(started => {
+				sinon.stub(repo, 'query').callsFake(() => new Promise(resolve => {
+					respond = () => resolve({
+						data: {
+							nodes: [
+								{ stackEntry: { position: 1 }, stack: { size: 2, baseRefName: 'main', entries: { nodes: [stackEntry(1, 1347), stackEntry(2, 1349)] } } },
+							],
+						},
+						loading: false, stale: false, networkStatus: NetworkStatus.ready,
+					});
+					started();
+				}));
+			});
+
+			const loading = repo.loadStackSummaries([pullRequest]);
+			await requested;
+			respond();
+			await loading;
+
+			assert.deepStrictEqual(pullRequest.item.stack?.pullRequests.map(entry => entry.number), [1347, 1349]);
+			assert.ok(!changes.args.some(([events]) => events.some((change: { event: { milestoneConfirmed?: boolean } }) => change.event.milestoneConfirmed)),
+				'a stack update that reuses the milestone must not confirm the milestone title');
+		});
 	});
 
 	describe('isGitHubDotCom', function () {
