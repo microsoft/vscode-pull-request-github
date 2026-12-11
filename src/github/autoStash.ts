@@ -30,10 +30,19 @@ type StashingRepository = Repository & Required<Pick<Repository, 'createStash' |
 
 /** Outstanding auto-stashes per repository root, oldest first. They survive checkouts of other pull requests. */
 const autoStashes = new Map<string, AutoStashEntry[]>();
-const restoring = new Set<string>();
+/** Restores in progress per repository root. */
+const restoring = new Map<string, Promise<void>>();
 
 export function getAutoStashes(repository: Repository): AutoStashEntry[] {
 	return [...(autoStashes.get(repository.rootUri.toString()) ?? [])];
+}
+
+/**
+ * Resolves when no auto-stash of the repository is being restored. Checkouts wait for it, so that they don't move HEAD
+ * while restored changes are popped.
+ */
+export async function waitForAutoStashRestore(repository: Repository): Promise<void> {
+	await restoring.get(repository.rootUri.toString());
 }
 
 export function resetAutoStashForTesting(): void {
@@ -57,6 +66,8 @@ function hasChangesToStash(repository: Repository): boolean {
  * programmatically, `failed` when stashing failed (the checkout must not continue), and `stashed` otherwise.
  */
 export async function autoStashBeforeCheckout(repository: Repository, prNumber: number): Promise<AutoStashResult> {
+	// Changes that are being restored are stashed again with the others.
+	await waitForAutoStashRestore(repository);
 	if (!hasChangesToStash(repository)) {
 		return 'nothing';
 	}
@@ -91,21 +102,46 @@ async function isStashAt(repository: Repository, index: number, message: string)
 	return commit.message.includes(message);
 }
 
+/** Git's error when a stash reference is past the end of the stash list. The Git extension runs Git with English messages. */
+const END_OF_STASH_LIST = /fatal: (log for 'stash' only has \d+ entries|bad revision 'stash@\{\d+\}')/;
+
+function isEndOfStashList(e: unknown): boolean {
+	const stderr = (e as { stderr?: unknown } | undefined)?.stderr;
+	return typeof stderr === 'string' && END_OF_STASH_LIST.test(stderr);
+}
+
 /**
- * Finds the index of the stash created with `message`, or `undefined` when it is no longer in the stash list.
+ * Searches the stash list for the stash created with `message`. The result is `absent` only when the whole stash list
+ * was read without finding it, and `unknown` when the stash list couldn't be read or has more entries than are searched.
  */
-async function findStash(repository: Repository, message: string): Promise<number | undefined> {
+async function findStash(repository: Repository, message: string): Promise<{ readonly index: number } | 'absent' | 'unknown'> {
 	for (let index = 0; index < MAX_STASH_SEARCH; index++) {
+		let found: boolean;
 		try {
-			if (await isStashAt(repository, index, message)) {
-				return index;
+			found = await isStashAt(repository, index, message);
+		} catch (e) {
+			if (isEndOfStashList(e)) {
+				return 'absent';
 			}
-		} catch {
-			// There are no more stash entries.
-			return undefined;
+			Logger.error(`Failed to read stash@{${index}}: ${formatError(e)}`, LOG_ID);
+			return 'unknown';
+		}
+		if (found) {
+			return { index };
 		}
 	}
-	return undefined;
+	Logger.warn(`Auto-stash "${message}" is not among the newest ${MAX_STASH_SEARCH} stashes`, LOG_ID);
+	return 'unknown';
+}
+
+/** Reads which branch is checked out from Git, since another checkout can complete while the stash list is read. */
+async function isOnBranch(repository: Repository, branch: string): Promise<boolean> {
+	try {
+		return (await repository.getBranch('HEAD')).name === branch;
+	} catch (e) {
+		Logger.warn(`Failed to read HEAD: ${formatError(e)}`, LOG_ID);
+		return repository.state.HEAD?.name === branch;
+	}
 }
 
 /**
@@ -122,28 +158,42 @@ export async function restoreAutoStashes(repository: Repository, branch: string)
 		return;
 	}
 
-	restoring.add(key);
+	const restore = popAutoStashes(repository, key, branch, entries);
+	restoring.set(key, restore);
 	try {
-		for (const entry of entries) {
-			const index = await findStash(repository, entry.message);
-			if (index === undefined) {
-				// The stash was popped or dropped outside of the extension.
-				Logger.appendLine(`Auto-stash "${entry.message}" is no longer in the stash list`, LOG_ID);
-				untrack(key, entry);
-				continue;
-			}
-			try {
-				await repository.popStash(index);
-			} catch (e) {
-				Logger.error(`Failed to restore auto-stash "${entry.message}": ${formatError(e)}`, LOG_ID);
-				void vscode.window.showWarningMessage(vscode.l10n.t('Your changes that were stashed before checking out a pull request could not be restored: {0}. They are still in the stash list.', formatError(e)));
-				return;
-			}
-			untrack(key, entry);
-			Logger.appendLine(`Restored auto-stash "${entry.message}" on ${branch}`, LOG_ID);
-		}
+		await restore;
 	} finally {
 		restoring.delete(key);
+	}
+}
+
+async function popAutoStashes(repository: StashingRepository, key: string, branch: string, entries: AutoStashEntry[]): Promise<void> {
+	for (const entry of entries) {
+		const lookup = await findStash(repository, entry.message);
+		if (lookup === 'absent') {
+			// The stash was popped or dropped outside of the extension.
+			Logger.appendLine(`Auto-stash "${entry.message}" is no longer in the stash list`, LOG_ID);
+			untrack(key, entry);
+			continue;
+		}
+		if (lookup === 'unknown') {
+			void vscode.window.showWarningMessage(vscode.l10n.t('Your changes that were stashed before checking out a pull request were not restored because the stash that holds them could not be identified. Look for the stash "{0}" in the stash list.', entry.message));
+			return;
+		}
+		if (!(await isOnBranch(repository, branch))) {
+			// The stash stays tracked and is restored when the repository returns to the branch.
+			Logger.appendLine(`Not restoring auto-stash "${entry.message}": ${branch} is no longer checked out`, LOG_ID);
+			return;
+		}
+		try {
+			await repository.popStash(lookup.index);
+		} catch (e) {
+			Logger.error(`Failed to restore auto-stash "${entry.message}": ${formatError(e)}`, LOG_ID);
+			void vscode.window.showWarningMessage(vscode.l10n.t('Your changes that were stashed before checking out a pull request could not be restored: {0}. They are still in the stash list.', formatError(e)));
+			return;
+		}
+		untrack(key, entry);
+		Logger.appendLine(`Restored auto-stash "${entry.message}" on ${branch}`, LOG_ID);
 	}
 }
 

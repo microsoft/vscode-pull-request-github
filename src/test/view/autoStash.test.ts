@@ -9,6 +9,7 @@ import * as vscode from 'vscode';
 import { Status } from '../../api/api1';
 import * as PersistentState from '../../common/persistentState';
 import { autoStashBeforeCheckout, getAutoStashes, resetAutoStashForTesting, restoreAutoStashes } from '../../github/autoStash';
+import { ReviewManager } from '../../view/reviewManager';
 import { ReviewsManager } from '../../view/reviewsManager';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockRepository } from '../mocks/mockRepository';
@@ -21,6 +22,7 @@ describe('Auto-stash on checkout', function () {
 	let stashList: string[];
 	let createStash: SinonStub;
 	let popStash: SinonStub;
+	let getCommit: SinonStub;
 	let showInformationMessage: SinonStub;
 	let showWarningMessage: SinonStub;
 	let showErrorMessage: SinonStub;
@@ -42,6 +44,20 @@ describe('Auto-stash on checkout', function () {
 	async function checkout(branch: string) {
 		makeClean();
 		await repository.createBranch(branch, true);
+	}
+
+	/** Reads `stash@{n}` and fails past the end of the stash list as the built-in Git extension does. */
+	async function readStash(ref: string) {
+		const match = /^stash@\{(\d+)\}$/.exec(ref);
+		const message = match ? stashList[Number(match[1])] : undefined;
+		if (message === undefined) {
+			const error: Error & { stderr?: string } = new Error('Failed to execute git');
+			error.stderr = stashList.length === 0
+				? `fatal: bad revision '${ref}'\n`
+				: `fatal: log for 'stash' only has ${stashList.length} entries\n`;
+			throw error;
+		}
+		return { hash: `stash${match![1]}`, message, parents: [] };
 	}
 
 	beforeEach(async function () {
@@ -67,14 +83,10 @@ describe('Auto-stash on checkout', function () {
 		});
 		(repository as any).createStash = createStash;
 		(repository as any).popStash = popStash;
-		sinon.stub(repository, 'getCommit').callsFake(async (ref: string) => {
-			const match = /^stash@\{(\d+)\}$/.exec(ref);
-			const message = match ? stashList[Number(match[1])] : undefined;
-			if (message === undefined) {
-				throw new Error(`bad revision '${ref}'`);
-			}
-			return { hash: `stash${match![1]}`, message, parents: [] };
-		});
+		getCommit = sinon.stub(repository, 'getCommit').callsFake(readStash);
+		// Git reads HEAD again from the repository, not from its cached state.
+		sinon.stub(repository, 'getBranch').callThrough()
+			.withArgs('HEAD').callsFake(async () => repository.state.HEAD!);
 		sinon.stub(repository, 'add').resolves();
 
 		// The interactive commands of the built-in Git extension, as the user sees them: `git.stash`
@@ -195,5 +207,162 @@ describe('Auto-stash on checkout', function () {
 			stashCount: 1,
 			warningShown: 1,
 		});
+	});
+
+	it('keeps the stash when another branch is checked out while the stash is looked up', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		await repository.checkout('main');
+		// The pull request is checked out again while the stash list is read.
+		getCommit.callsFake(async (ref: string) => {
+			await repository.checkout('pr-a');
+			return readStash(ref);
+		});
+		await restoreAutoStashes(repository, 'main');
+		const whileMoved = { pops: popStash.args.length, tracked: getAutoStashes(repository).map(entry => entry.branch) };
+
+		getCommit.callsFake(readStash);
+		await repository.checkout('main');
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			whileMoved,
+			afterReturn: { pops: popStash.args, stashList, tracked: getAutoStashes(repository) },
+		}, {
+			whileMoved: { pops: 0, tracked: ['main'] },
+			afterReturn: { pops: [[0]], stashList: [], tracked: [] },
+		});
+	});
+
+	it('keeps the stash and warns when the stash list cannot be read', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		getCommit.rejects(new Error('spawn git EMFILE'));
+		await repository.checkout('main');
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			pops: popStash.callCount,
+			stashCount: stashList.length,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+			warningShown: showWarningMessage.callCount,
+		}, {
+			pops: 0,
+			stashCount: 1,
+			tracked: ['main'],
+			warningShown: 1,
+		});
+	});
+
+	it('keeps the stash and warns when it is not among the stashes searched', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		// More newer stashes than the restore searches.
+		stashList.unshift(...Array.from({ length: 50 }, (_, i) => `On pr-a: other work ${i}`));
+		await repository.checkout('main');
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			pops: popStash.callCount,
+			stashCount: stashList.length,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+			warningShown: showWarningMessage.callCount,
+		}, {
+			pops: 0,
+			stashCount: 51,
+			tracked: ['main'],
+			warningShown: 1,
+		});
+	});
+
+	it('stops tracking the stash when it was removed outside of the extension', async function () {
+		stashList.push('On main: my own work');
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		// The user pops the auto-stash themselves.
+		stashList.shift();
+		await repository.checkout('main');
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			pops: popStash.callCount,
+			stashList,
+			tracked: getAutoStashes(repository),
+			warningShown: showWarningMessage.callCount,
+		}, {
+			pops: 0,
+			stashList: ['On main: my own work'],
+			tracked: [],
+			warningShown: 0,
+		});
+	});
+
+	/** Returns to `main` with an auto-stash to restore, and holds the restore's stash lookup until `release` is called. */
+	async function holdRestoreLookup() {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		await repository.checkout('main');
+		// Popping puts the changes back into the working tree.
+		popStash.callsFake(async (index: number = 0) => {
+			stashList.splice(index, 1);
+			makeDirty();
+		});
+		let release!: () => void;
+		const released = new Promise<void>(resolve => release = resolve);
+		getCommit.callsFake(async (ref: string) => {
+			await released;
+			return readStash(ref);
+		});
+		return release;
+	}
+
+	it('stashes the restored changes again when a pull request is checked out during the restore', async function () {
+		const release = await holdRestoreLookup();
+		const restore = restoreAutoStashes(repository, 'main');
+		const stashed = autoStashBeforeCheckout(repository, 2);
+		release();
+		const [result] = await Promise.all([stashed, restore]);
+
+		assert.deepStrictEqual({
+			result,
+			pops: popStash.callCount,
+			stashList: stashList.map(message => message.replace(/\(\d+\)$/, '(time)')),
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			result: 'stashed',
+			pops: 1,
+			stashList: ['On main: vscode-pr: auto-stash before checking out #2 (time)'],
+			tracked: ['main'],
+		});
+	});
+
+	it('does not check out a pull request until the restore is done', async function () {
+		const release = await holdRestoreLookup();
+		let stashListAtCheckout: string[] | undefined;
+		const reviewManager = {
+			id: 'test',
+			statusBarItem: { hide: () => { } },
+			showStatusBarIfSelected: () => { },
+			_repository: repository,
+			_folderRepoManager: {
+				checkoutExistingPullRequestBranch: async () => {
+					stashListAtCheckout = [...stashList];
+					// Ends the switch, as when the user cancels it.
+					throw new Error('User aborted');
+				},
+			},
+		} as unknown as ReviewManager;
+
+		const restore = restoreAutoStashes(repository, 'main');
+		const switched = ReviewManager.prototype.switch.call(reviewManager, { number: 2 } as any);
+		release();
+		await Promise.all([switched, restore]);
+
+		assert.deepStrictEqual({ stashListAtCheckout, pops: popStash.callCount }, { stashListAtCheckout: [], pops: 1 });
 	});
 });

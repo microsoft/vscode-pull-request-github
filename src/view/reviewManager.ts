@@ -39,7 +39,7 @@ import { ITelemetry } from '../common/telemetry';
 import { fromPRUri, fromReviewUri, KnownMediaExtensions, PRUriParams, Schemes, toReviewUri } from '../common/uri';
 import { formatError, groupBy, onceEvent } from '../common/utils';
 import { FOCUS_REVIEW_MODE } from '../constants';
-import { restoreAutoStashes } from '../github/autoStash';
+import { restoreAutoStashes, waitForAutoStashRestore } from '../github/autoStash';
 import { GitHubCreatePullRequestLinkProvider } from '../github/createPRLinkProvider';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { GitHubRepository } from '../github/githubRepository';
@@ -1405,6 +1405,8 @@ export class ReviewManager extends Disposable {
 
 		try {
 			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, async (progress) => {
+				// Don't move HEAD while auto-stashed changes are restored onto the current branch.
+				await waitForAutoStashRestore(this._repository);
 				const didLocalCheckout = await this._folderRepoManager.checkoutExistingPullRequestBranch(pr, progress);
 
 				if (!didLocalCheckout) {
