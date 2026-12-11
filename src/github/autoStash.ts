@@ -30,8 +30,10 @@ type StashingRepository = Repository & Required<Pick<Repository, 'createStash' |
 
 /** Outstanding auto-stashes per repository root, oldest first. They survive checkouts of other pull requests. */
 const autoStashes = new Map<string, AutoStashEntry[]>();
-/** Restores in progress per repository root. */
+/** The restores in progress or queued per repository root, chained so that they run one after another. */
 const restoring = new Map<string, Promise<void>>();
+/** The number of checkouts in progress per repository root that restores wait for (see {@link deferAutoStashRestore}). */
+const deferrals = new Map<string, number>();
 
 export function getAutoStashes(repository: Repository): AutoStashEntry[] {
 	return [...(autoStashes.get(repository.rootUri.toString()) ?? [])];
@@ -42,12 +44,47 @@ export function getAutoStashes(repository: Repository): AutoStashEntry[] {
  * while restored changes are popped.
  */
 export async function waitForAutoStashRestore(repository: Repository): Promise<void> {
-	await restoring.get(repository.rootUri.toString());
+	const key = repository.rootUri.toString();
+	let restore: Promise<void> | undefined;
+	while ((restore = restoring.get(key))) {
+		await restore;
+	}
+}
+
+/**
+ * Runs a checkout, and whatever follows it such as a pull, without restoring auto-stashes in between: restored
+ * changes would get in the way of the pull. The operation starts once no restore is in progress, so that it doesn't
+ * move HEAD while changes are popped. When the last deferred operation of the repository ends, the auto-stashes of
+ * the branch it is then on are restored.
+ */
+export async function deferAutoStashRestore<T>(repository: Repository, operation: () => Promise<T>): Promise<T> {
+	const key = repository.rootUri.toString();
+	// Checked and counted without awaiting in between, so that no restore starts in the meantime.
+	let restore: Promise<void> | undefined;
+	while ((restore = restoring.get(key))) {
+		await restore;
+	}
+	deferrals.set(key, (deferrals.get(key) ?? 0) + 1);
+	try {
+		return await operation();
+	} finally {
+		const remaining = (deferrals.get(key) ?? 1) - 1;
+		if (remaining > 0) {
+			deferrals.set(key, remaining);
+		} else {
+			deferrals.delete(key);
+			const branch = repository.state.HEAD?.name;
+			if (branch) {
+				await restoreAutoStashes(repository, branch);
+			}
+		}
+	}
 }
 
 export function resetAutoStashForTesting(): void {
 	autoStashes.clear();
 	restoring.clear();
+	deferrals.clear();
 }
 
 function supportsStash(repository: Repository): repository is StashingRepository {
@@ -134,40 +171,50 @@ async function findStash(repository: Repository, message: string): Promise<{ rea
 	return 'unknown';
 }
 
-/** Reads which branch is checked out from Git, since another checkout can complete while the stash list is read. */
+/**
+ * Reads which branch is checked out from Git, since another checkout can complete while the stash list is read.
+ * When Git can't tell, the repository is treated as not being on `branch`, so that nothing is popped onto another branch.
+ */
 async function isOnBranch(repository: Repository, branch: string): Promise<boolean> {
 	try {
 		return (await repository.getBranch('HEAD')).name === branch;
 	} catch (e) {
-		Logger.warn(`Failed to read HEAD: ${formatError(e)}`, LOG_ID);
-		return repository.state.HEAD?.name === branch;
+		Logger.warn(`Failed to read HEAD, not restoring auto-stashes: ${formatError(e)}`, LOG_ID);
+		return false;
 	}
 }
 
 /**
  * Restores the changes that were auto-stashed on `branch`, newest first. Only stashes the extension created are popped.
  * A stash that can't be popped stays tracked, so it is tried again the next time the repository returns to `branch`.
+ * Restores of a repository run one after another, and none starts while a checkout defers them.
  */
 export async function restoreAutoStashes(repository: Repository, branch: string): Promise<void> {
 	const key = repository.rootUri.toString();
-	if (restoring.has(key) || !supportsStash(repository)) {
-		return;
-	}
-	const entries = (autoStashes.get(key) ?? []).filter(entry => entry.branch === branch).reverse();
-	if (entries.length === 0) {
+	if (!supportsStash(repository) || deferrals.has(key) || !hasAutoStashes(key, branch)) {
 		return;
 	}
 
-	const restore = popAutoStashes(repository, key, branch, entries);
+	const restore = (restoring.get(key) ?? Promise.resolve())
+		.then(() => popAutoStashes(repository, key, branch))
+		.catch(e => Logger.error(`Failed to restore auto-stashes: ${formatError(e)}`, LOG_ID));
 	restoring.set(key, restore);
 	try {
 		await restore;
 	} finally {
-		restoring.delete(key);
+		if (restoring.get(key) === restore) {
+			restoring.delete(key);
+		}
 	}
 }
 
-async function popAutoStashes(repository: StashingRepository, key: string, branch: string, entries: AutoStashEntry[]): Promise<void> {
+function hasAutoStashes(key: string, branch: string): boolean {
+	return (autoStashes.get(key) ?? []).some(entry => entry.branch === branch);
+}
+
+async function popAutoStashes(repository: StashingRepository, key: string, branch: string): Promise<void> {
+	// Read when the restore runs, after the restores queued before it.
+	const entries = (autoStashes.get(key) ?? []).filter(entry => entry.branch === branch).reverse();
 	for (const entry of entries) {
 		const lookup = await findStash(repository, entry.message);
 		if (lookup === 'absent') {

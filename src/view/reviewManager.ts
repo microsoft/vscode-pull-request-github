@@ -39,7 +39,7 @@ import { ITelemetry } from '../common/telemetry';
 import { fromPRUri, fromReviewUri, KnownMediaExtensions, PRUriParams, Schemes, toReviewUri } from '../common/uri';
 import { formatError, groupBy, onceEvent } from '../common/utils';
 import { FOCUS_REVIEW_MODE } from '../constants';
-import { restoreAutoStashes, waitForAutoStashRestore } from '../github/autoStash';
+import { deferAutoStashRestore, restoreAutoStashes } from '../github/autoStash';
 import { GitHubCreatePullRequestLinkProvider } from '../github/createPRLinkProvider';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { GitHubRepository } from '../github/githubRepository';
@@ -1404,19 +1404,20 @@ export class ReviewManager extends Disposable {
 		this._switchedToPullRequestBranch = undefined;
 
 		try {
-			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, async (progress) => {
-				// Don't move HEAD while auto-stashed changes are restored onto the current branch.
-				await waitForAutoStashRestore(this._repository);
-				const didLocalCheckout = await this._folderRepoManager.checkoutExistingPullRequestBranch(pr, progress);
+			// Auto-stashed changes are restored after the checkout and the pulls that follow it, not in between.
+			await deferAutoStashRestore(this._repository, async () => {
+				await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, async (progress) => {
+					const didLocalCheckout = await this._folderRepoManager.checkoutExistingPullRequestBranch(pr, progress);
 
-				if (!didLocalCheckout) {
-					await this._folderRepoManager.fetchAndCheckout(pr, progress);
+					if (!didLocalCheckout) {
+						await this._folderRepoManager.fetchAndCheckout(pr, progress);
+					}
+				});
+				const updateBaseSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
+				if (updateBaseSetting === 'pullAndMergeBase' || updateBaseSetting === 'pullAndUpdateBase') {
+					await this._folderRepoManager.tryMergeBaseIntoHead(pr, updateBaseSetting === 'pullAndUpdateBase');
 				}
 			});
-			const updateBaseSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
-			if (updateBaseSetting === 'pullAndMergeBase' || updateBaseSetting === 'pullAndUpdateBase') {
-				await this._folderRepoManager.tryMergeBaseIntoHead(pr, updateBaseSetting === 'pullAndUpdateBase');
-			}
 
 		} catch (e) {
 			Logger.error(`Checkout failed #${JSON.stringify(e)}`, this.id);
@@ -1495,14 +1496,14 @@ export class ReviewManager extends Disposable {
 				const defaultBranch = await this._folderRepoManager.getPullRequestRepositoryDefaultBranch(createdPR);
 				if (defaultBranch) {
 					if (postCreate === 'checkoutDefaultBranch') {
-						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined);
+						await deferAutoStashRestore(this._repository, () => this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined));
 					} if (postCreate === 'checkoutDefaultBranchAndShow') {
 						await commands.executeCommand('pr:github.focus');
-						await this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined);
+						await deferAutoStashRestore(this._repository, () => this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined));
 						await this._pullRequestsTree.expandPullRequest(createdPR);
 					} else if (postCreate === 'checkoutDefaultBranchAndCopy') {
 						await Promise.all([
-							this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined),
+							deferAutoStashRestore(this._repository, () => this._folderRepoManager.checkoutDefaultBranch(defaultBranch, undefined)),
 							vscode.env.clipboard.writeText(createdPR.html_url)
 						]);
 					}

@@ -8,7 +8,7 @@ import { SinonSandbox, SinonStub, createSandbox } from 'sinon';
 import * as vscode from 'vscode';
 import { Status } from '../../api/api1';
 import * as PersistentState from '../../common/persistentState';
-import { autoStashBeforeCheckout, getAutoStashes, resetAutoStashForTesting, restoreAutoStashes } from '../../github/autoStash';
+import { autoStashBeforeCheckout, deferAutoStashRestore, getAutoStashes, resetAutoStashForTesting, restoreAutoStashes } from '../../github/autoStash';
 import { ReviewManager } from '../../view/reviewManager';
 import { ReviewsManager } from '../../view/reviewsManager';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
@@ -364,5 +364,82 @@ describe('Auto-stash on checkout', function () {
 		await Promise.all([switched, restore]);
 
 		assert.deepStrictEqual({ stashListAtCheckout, pops: popStash.callCount }, { stashListAtCheckout: [], pops: 1 });
+	});
+
+	it('keeps the auto-stash when the current branch cannot be read before popping', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		await repository.checkout('main');
+		(repository.getBranch as SinonStub).withArgs('HEAD').rejects(new Error('Failed to execute git'));
+
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			pops: popStash.callCount,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			pops: 0,
+			tracked: ['main'],
+		});
+	});
+
+	it('restores the branch checked out while the restore of another branch is in progress', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		await checkout('work');
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 2);
+		await checkout('pr-b');
+		await repository.checkout('main');
+		let release!: () => void;
+		const released = new Promise<void>(resolve => release = resolve);
+		getCommit.callsFake(async (ref: string) => {
+			await released;
+			return readStash(ref);
+		});
+
+		// The restore of `main` waits in its stash lookup while the user checks out `work`.
+		const restoreMain = restoreAutoStashes(repository, 'main');
+		await repository.checkout('work');
+		const restoreWork = restoreAutoStashes(repository, 'work');
+		release();
+		await Promise.all([restoreMain, restoreWork]);
+
+		assert.deepStrictEqual({
+			pops: popStash.callCount,
+			stashList: stashList.map(message => message.replace(/\(\d+\)$/, '(time)')),
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			pops: 1,
+			stashList: ['On main: vscode-pr: auto-stash before checking out #1 (time)'],
+			tracked: ['main'],
+		});
+	});
+
+	it('waits for the checkout to finish, including its pull, before restoring', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		let stashListAtPull: string[] | undefined;
+
+		await deferAutoStashRestore(repository, async () => {
+			await repository.checkout('main');
+			// The HEAD change listener restores as soon as the checkout is done.
+			await restoreAutoStashes(repository, 'main');
+			// The pull that follows the checkout.
+			stashListAtPull = stashList.map(message => message.replace(/\(\d+\)$/, '(time)'));
+		});
+
+		assert.deepStrictEqual({
+			stashListAtPull,
+			pops: popStash.callCount,
+			tracked: getAutoStashes(repository).map(entry => entry.branch),
+		}, {
+			stashListAtPull: ['On main: vscode-pr: auto-stash before checking out #1 (time)'],
+			pops: 1,
+			tracked: [],
+		});
 	});
 });
