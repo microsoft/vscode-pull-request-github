@@ -320,6 +320,41 @@ export class GitHubRepository extends Disposable {
 	private _maxItemNumberCache: { value: number; fetchedAt: number } | undefined;
 	private _maxItemNumberPromise: Promise<number | undefined> | undefined;
 	get areQueriesLimited(): boolean { return this._areQueriesLimited; }
+
+	private _areSubIssuesUnsupported: boolean = false;
+	private _subIssuesNotFoundNumbers: Set<number> = new Set();
+	private _subIssuesKnownSupported: boolean = false;
+	/**
+	 * Set once the sub-issue REST endpoints have returned 404 for at least two distinct issues on a limited-schema
+	 * server, meaning the server predates sub-issues. Lives for the session, unless a sub-issue listing succeeds later.
+	 * One 404 is not enough, since it can be a single issue that was deleted, transferred, or is not accessible, and a
+	 * server that supports sub-issues must not lose them for every issue. Once any listing has succeeded, 404s are
+	 * treated as per-issue (deleted or inaccessible) and never disable sub-issues for the repo.
+	 */
+	get areSubIssuesUnsupported(): boolean { return this._areSubIssuesUnsupported; }
+	/**
+	 * Called when a sub-issue listing returns 404. Ignored once any listing has succeeded, since the server has then
+	 * proven it supports sub-issues and this 404 is per-issue (deleted or inaccessible), not a sign of an old server.
+	 */
+	recordSubIssuesNotFound(issueNumber: number): void {
+		if (this._subIssuesKnownSupported) {
+			return;
+		}
+		this._subIssuesNotFoundNumbers.add(issueNumber);
+		if (this._subIssuesNotFoundNumbers.size >= 2) {
+			this._areSubIssuesUnsupported = true;
+		}
+	}
+	/**
+	 * Called after any successful sub-issue listing, including one that was in flight when the flag was set. It clears
+	 * the 404 count and re-enables sub-issues, so a server that does support them is never left marked unsupported.
+	 * It also latches that the server supports sub-issues, so later 404s for individual issues never disable them.
+	 */
+	recordSubIssuesFound(): void {
+		this._subIssuesKnownSupported = true;
+		this._subIssuesNotFoundNumbers.clear();
+		this._areSubIssuesUnsupported = false;
+	}
 	get isInaccessible(): boolean { return this._isInaccessible; }
 
 	private _branchesCache: Map<string, string[]> = new Map();

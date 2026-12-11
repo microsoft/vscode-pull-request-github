@@ -22,6 +22,7 @@ import {
 	ReviewState,
 	StackAutoMerge,
 	StateReason,
+	SubIssueReference,
 } from './interface';
 import type { StackMergeOutcome } from './pullRequestModel';
 import { IComment } from '../common/comment';
@@ -80,6 +81,8 @@ export interface Issue {
 	 * and an open overview keeps its own state when it is reloaded.
 	 */
 	isDescriptionCollapsed?: boolean;
+	subIssues?: SubIssueReference[];
+	parentIssue?: SubIssueReference;
 }
 
 /** Read-only content shown during a cold load; never persisted as a complete issue. */

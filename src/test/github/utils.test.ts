@@ -6,7 +6,7 @@
 import { default as assert } from 'assert';
 import * as vscode from 'vscode';
 import { createSandbox, SinonSandbox } from 'sinon';
-import { AccountType, isITeam, reviewerLabel } from '../../github/interface';
+import { AccountType, GithubItemStateEnum, isITeam, reviewerLabel } from '../../github/interface';
 import { getPRFetchQuery, getPullRequestBranchLabels, insertNewCommitsSinceReview, parseGraphQLIssue, parseGraphQLComment, parseCombinedTimelineEvents, sanitizeIssueTitle, variableSubstitution } from '../../github/utils';
 import { IssueModel } from '../../github/issueModel';
 import { GitHubRef } from '../../common/githubRef';
@@ -52,35 +52,38 @@ describe('utils', () => {
 			sinon.restore();
 		});
 
-		it('does not add an extra quote to issue links', async () => {
-			const githubRepository = {
-				remote: {
-					gitProtocol: { url: { authority: 'github.com' } },
-					owner: 'owner',
-					repositoryName: 'repo',
-					isEnterprise: false,
-				}
-			} as any;
+		const githubRepository = {
+			remote: {
+				gitProtocol: { url: { authority: 'github.com' } },
+				owner: 'owner',
+				repositoryName: 'repo',
+				isEnterprise: false,
+			}
+		} as any;
 
-			const issue = {
-				databaseId: 1,
-				id: 'issue-id',
-				number: 42,
-				url: 'https://github.com/owner/repo/issues/42',
-				state: 'OPEN',
-				body: 'issue body',
-				bodyHTML: '<p><a href="https://github.com/owner/repo/issues/42">issue</a> <a href="https://github.com/owner/repo/pull/7">pull request</a></p>',
-				title: 'Issue',
-				titleHTML: 'Issue',
-				author: null,
-				comments: { nodes: [], totalCount: 0 },
-				createdAt: '2026-01-01T00:00:00Z',
-				updatedAt: '2026-01-01T00:00:00Z',
-				labels: { nodes: [] },
-				viewerCanUpdate: false,
-				reactions: { totalCount: 0 },
-				reactionGroups: [],
-			} as any;
+		const makeGraphQLIssue = (overrides: Record<string, unknown> = {}) => ({
+			databaseId: 1,
+			id: 'issue-id',
+			number: 42,
+			url: 'https://github.com/owner/repo/issues/42',
+			state: 'OPEN',
+			body: 'issue body',
+			bodyHTML: '<p><a href="https://github.com/owner/repo/issues/42">issue</a> <a href="https://github.com/owner/repo/pull/7">pull request</a></p>',
+			title: 'Issue',
+			titleHTML: 'Issue',
+			author: null,
+			comments: { nodes: [], totalCount: 0 },
+			createdAt: '2026-01-01T00:00:00Z',
+			updatedAt: '2026-01-01T00:00:00Z',
+			labels: { nodes: [] },
+			viewerCanUpdate: false,
+			reactions: { totalCount: 0 },
+			reactionGroups: [],
+			...overrides,
+		}) as any;
+
+		it('does not add an extra quote to issue links', async () => {
+			const issue = makeGraphQLIssue();
 
 			const result = await parseGraphQLIssue(issue, githubRepository);
 			assert.ok(result.bodyHTML !== undefined);
@@ -88,6 +91,40 @@ describe('utils', () => {
 
 			assert.strictEqual((bodyHTML.match(/href="/g) ?? []).length, 2);
 			assert.ok(!bodyHTML.includes('""'));
+		});
+
+		it('maps the GraphQL parent to parentIssue', async () => {
+			const issue = makeGraphQLIssue({
+				parent: {
+					databaseId: 5,
+					number: 42,
+					title: 'parent',
+					state: 'OPEN',
+					url: 'https://github.com/other/thing/issues/42',
+					repository: { name: 'thing', owner: { login: 'other' } },
+				},
+			});
+
+			const result = await parseGraphQLIssue(issue, githubRepository);
+
+			assert.deepStrictEqual(result.parentIssue, {
+				id: 5,
+				number: 42,
+				title: 'parent',
+				state: GithubItemStateEnum.Open,
+				url: 'https://github.com/other/thing/issues/42',
+				owner: 'other',
+				repo: 'thing',
+				assignees: [],
+			});
+		});
+
+		it('leaves parentIssue undefined when parent is null or absent', async () => {
+			const withNullParent = await parseGraphQLIssue(makeGraphQLIssue({ parent: null }), githubRepository);
+			const withoutParent = await parseGraphQLIssue(makeGraphQLIssue(), githubRepository);
+
+			assert.strictEqual(withNullParent.parentIssue, undefined);
+			assert.strictEqual(withoutParent.parentIssue, undefined);
 		});
 	});
 

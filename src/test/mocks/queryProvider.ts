@@ -73,11 +73,11 @@ export class QueryProvider {
 		}
 	}
 
-	expectOctokitRequest<R>(accessorPath: string[], args: any[], response: R, status?: number) {
+	expectOctokitRequest<R>(accessorPath: string[], args: any[], response: R, status?: number, headers?: Record<string, string>) {
 		this.getOctokitRequestStub(accessorPath).withArgs(...args).resolves({
 			data: response,
 			status,
-			headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4999' },
+			headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4999', ...headers },
 		});
 	}
 
