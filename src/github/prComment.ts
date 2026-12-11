@@ -391,7 +391,7 @@ ${args[3] ?? ''}
 		}
 
 		const repoName = escapeRegExp(githubRepository.remote.repositoryName);
-		const expression = new RegExp(`https://github.com/(.+)/${repoName}/blob/([0-9a-f]{40})/(.*)#L([0-9]+)(-L([0-9]+))?`, 'g');
+		const expression = new RegExp(`https://github.com/([^/\\s]+)/${repoName}/blob/([0-9a-f]{40})/([^#\\s]+)#L([0-9]+)(-L([0-9]+))?`, 'g');
 		return stringReplaceAsync(body, expression, async (match: string, owner: string, sha: string, file: string, start: string, _endGroup?: string, end?: string, index?: number) => {
 			if (index && (index > 0) && (body.charAt(index - 1) === '(')) {
 				return match;
