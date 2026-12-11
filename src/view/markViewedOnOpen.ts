@@ -23,7 +23,7 @@ interface PullRequestFile {
 
 /**
  * Finds the pull request file that a document shows: a file of a pull request that is not checked out,
- * at the pull request's current head, or a file of the workspace when its pull request is checked out,
+ * at the pull request's current head, or a file of the workspace when its pull request is checked out at its head commit,
  * including the modified side of a file that the pull request deletes.
  */
 function getPullRequestFile(uri: vscode.Uri, reposManager: RepositoriesManager): PullRequestFile | undefined {
@@ -86,6 +86,12 @@ function getWorkspaceFile(uri: vscode.Uri, reposManager: RepositoriesManager): P
 	const manager = reposManager.getManagerForFile(uri);
 	const pullRequest = manager?.activePullRequest;
 	if (!manager || !pullRequest) {
+		return undefined;
+	}
+	// The checked out branch can be behind the pull request, for example when pulling is off, and then the
+	// workspace file is not the version that GitHub marks as viewed.
+	if (!pullRequest.head || manager.repository.state.HEAD?.commit !== pullRequest.head.sha) {
+		Logger.debug(`Not marking ${uri.toString()} as viewed: the checked out branch is not at the head commit of pull request #${pullRequest.number}`, LOG_ID);
 		return undefined;
 	}
 	const fileName = manager.gitRelativeRootPath(uri.path);

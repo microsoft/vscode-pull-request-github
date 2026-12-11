@@ -59,6 +59,7 @@ describe('Mark files as viewed on open', function () {
 		manager = {
 			gitHubRepositories: [repo],
 			activePullRequest: pullRequest,
+			repository: { state: { HEAD: { commit: pullRequest.head.sha } } },
 			gitRelativeRootPath: (filePath: string) => path.posix.relative('/repo', filePath),
 			setFileViewedContext: sinon.spy(),
 		} as unknown as FolderRepositoryManager & { setFileViewedContext: SinonSpy };
@@ -232,6 +233,20 @@ describe('Mark files as viewed on open', function () {
 		const marked = await markFileViewedOnOpen(staleUri, reposManager);
 
 		assert.deepStrictEqual({ marked, mutations: mutate.callCount, viewedState: pullRequest.fileChangeViewedState['src/a.ts'] }, { marked: false, mutations: 0, viewedState: undefined });
+	});
+
+	it('leaves workspace files alone while the checked out branch is not at the head commit of the pull request', async function () {
+		pullRequest.fileChanges.set('src/b.ts', new SlimFileChange('base', 'blob', GitChangeType.MODIFY, 'src/b.ts', undefined));
+		pullRequest.fileChanges.set('src/deleted.ts', new SlimFileChange('base', 'blob', GitChangeType.DELETE, 'src/deleted.ts', undefined));
+		(manager.repository.state.HEAD as { commit: string }).commit = '2222222222222222222222222222222222222222';
+
+		const marked = [
+			await markFileViewedOnOpen(vscode.Uri.file('/repo/src/a.ts'), reposManager),
+			await markFileViewedOnOpen(vscode.Uri.from({ scheme: 'vscode-vfs', authority: 'github', path: '/repo/src/b.ts' }), reposManager),
+			await markFileViewedOnOpen(toReviewUri(vscode.Uri.file('/repo/src/deleted.ts'), undefined, undefined, '', false, { base: false }, vscode.Uri.file('/repo')), reposManager),
+		];
+
+		assert.deepStrictEqual({ marked, mutations: mutate.callCount, viewedState: pullRequest.fileChangeViewedState }, { marked: [false, false, false], mutations: 0, viewedState: {} });
 	});
 
 	it('marks a file deleted in the checked out pull request, but not the base or an outdated version of a file', async function () {
