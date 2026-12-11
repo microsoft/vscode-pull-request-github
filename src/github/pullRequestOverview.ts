@@ -9,6 +9,7 @@ import * as vscode from 'vscode';
 import { OpenCommitChangesArgs, OpenLocalFileArgs } from '../../common/views';
 import { openItemOnGitHub } from '../commands';
 import { addAttestationCommit, isAttestationCommitsEnabled } from './attestationCommit';
+import { deferAutoStashRestore } from './autoStash';
 import { getCopilotApi } from './copilotApi';
 import { SessionIdForPr } from './copilotRemoteAgent';
 import { FolderRepositoryManager } from './folderRepositoryManager';
@@ -1658,7 +1659,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 			};
 			this._replyMessage(message, mergeResult);
 			if (result.merged) {
-				const branchDeletionMessage = await PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, this._item);
+				const branchDeletionMessage = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, this._item));
 				if (branchDeletionMessage) {
 					this.refreshPanel();
 					this._postMessage(branchDeletionMessage);
@@ -1679,7 +1680,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async deleteBranch(message: IRequestMessage<any>) {
-		const result = await PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, this._item);
+		const result = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, this._item));
 		if (!result.isReply) {
 			this.refreshPanel();
 		}
@@ -1715,7 +1716,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async checkoutDefaultBranch(message: IRequestMessage<string>): Promise<void> {
-		return PullRequestReviewCommon.checkoutDefaultBranch(this.getReviewContext(), message);
+		return deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.checkoutDefaultBranch(this.getReviewContext(), message));
 	}
 
 	private async doReviewCommand(context: { body: string }, reviewType: ReviewType, action: (body: string) => Promise<ReviewEvent>, additionalEvents?: TimelineEvent[]) {
@@ -1903,7 +1904,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async enqueue(message: IRequestMessage<void>): Promise<void> {
-		await PullRequestReviewCommon.enqueue(this.getReviewContext(), message);
+		await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.enqueue(this.getReviewContext(), message));
 		await this.refreshTimeline();
 	}
 

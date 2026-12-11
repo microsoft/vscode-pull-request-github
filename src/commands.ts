@@ -19,6 +19,7 @@ import { asTempStorageURI, fromPRUri, fromReviewUri, Schemes } from './common/ur
 import { formatError } from './common/utils';
 import { EXTENSION_ID } from './constants';
 import { addAttestationCommit } from './github/attestationCommit';
+import { deferAutoStashRestore } from './github/autoStash';
 import { CrossChatSessionWithPR } from './github/copilotApi';
 import { CopilotRemoteAgentManager, SessionIdForPr } from './github/copilotRemoteAgent';
 import { guessExtensionFromMime, pickFilesForUpload, placeholdersForNames, runFileUploads, runPendingUploads } from './github/fileUpload';
@@ -1011,7 +1012,7 @@ export function registerCommands(
 					const manager = reposManager.getManagerForIssueModel(pullRequestModel);
 					if (manager) {
 						const prBranch = manager.repository.state.HEAD?.name;
-						await manager.checkoutDefaultBranch(branch, pullRequestModel);
+						await deferAutoStashRestore(manager.repository, () => manager.checkoutDefaultBranch(branch, pullRequestModel));
 						if (prBranch) {
 							await manager.cleanupAfterPullRequest(prBranch, pullRequestModel!);
 						}
