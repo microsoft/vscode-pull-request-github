@@ -320,6 +320,11 @@
 					"default": false,
 					"description": "%githubPullRequests.hideViewedFiles.description%"
 				},
+				"githubPullRequests.markAsViewedOnOpen": {
+					"type": "boolean",
+					"default": false,
+					"description": "%githubPullRequests.markAsViewedOnOpen.description%"
+				},
 				"githubPullRequests.fileAutoReveal": {
 					"type": "boolean",
 					"default": true,

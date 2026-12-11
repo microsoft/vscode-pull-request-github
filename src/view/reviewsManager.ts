@@ -5,6 +5,7 @@
 
 import * as vscode from 'vscode';
 import { GitContentFileSystemProvider } from './gitContentProvider';
+import { registerMarkViewedOnOpen } from './markViewedOnOpen';
 import { PullRequestChangesTreeDataProvider } from './prChangesTreeDataProvider';
 import { PullRequestsTreeDataProvider } from './prsTreeDataProvider';
 import { PrsTreeModel } from './prsTreeModel';
@@ -44,6 +45,7 @@ export class ReviewsManager extends Disposable {
 		gitContentProvider.registerTextDocumentContentFallback(this.provideTextDocumentContent.bind(this));
 		this._register(vscode.workspace.registerFileSystemProvider(Schemes.Review, gitContentProvider, { isReadonly: true }));
 		this.registerListeners();
+		this._register(registerMarkViewedOnOpen(this._reposManager));
 		this._register(this._prsTreeDataProvider);
 	}
 
