@@ -102,12 +102,12 @@ export function HeaderPreview(preview: OverviewItemPreview | PullRequest) {
 	</>;
 }
 
-function TitleText({ titleHTML, number, url, context, onOpen }: Pick<PullRequest, 'titleHTML' | 'number' | 'url'> & {
+function TitleText({ title, titleHTML, number, url, context, onOpen }: Pick<PullRequest, 'title' | 'titleHTML' | 'number' | 'url'> & {
 	context?: BaseContext;
 	onOpen?: () => void;
 }) {
 	return <h2>
-		<span dangerouslySetInnerHTML={{ __html: titleHTML }} />
+		<span className="overview-title-text" title={title} dangerouslySetInnerHTML={{ __html: titleHTML }} />
 		{' '}
 		<a
 			href={url}
@@ -182,7 +182,7 @@ function Title({ title, titleHTML, number, url, inEditMode, setEditMode, setCurr
 
 	const displayTitle = (
 		<div className="overview-title">
-			<TitleText {...{ titleHTML, number, url, context }} onOpen={openOnGitHub} />
+			<TitleText {...{ title, titleHTML, number, url, context }} onOpen={openOnGitHub} />
 			{canEdit ?
 				<button id={EDIT_TITLE_BUTTON_ID} title="Rename" onClick={() => setEditMode(true)} className="icon-button">
 					{editIcon}
