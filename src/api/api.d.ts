@@ -228,6 +228,8 @@ export interface Repository {
 	rebaseContinue?(): Promise<void>;
 	updateRef?(ref: string, newSha: string, oldSha: string): Promise<void>;
 	resetKeep?(ref: string): Promise<void>;
+	createStash?(options?: { message?: string; includeUntracked?: boolean; staged?: boolean }): Promise<void>;
+	popStash?(index?: number): Promise<void>;
 
 	createWorktree?(options?: { path?: string; commitish?: string; branch?: string }): Promise<string>;
 	deleteWorktree?(path: string, options?: { force?: boolean }): Promise<void>;
