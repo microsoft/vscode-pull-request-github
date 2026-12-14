@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.188.0
 
 ### Changes
 
 - Customizable PR checkout branch names with the `githubPullRequests.pullRequestCheckoutBranchTitle` setting. This allows you to configure the branch name pattern when checking out pull requests, similar to the existing `githubIssues.issueBranchTitle` setting for issues. Supported variables include `${owner}`, `${number}`, `${title}`, and `${sanitizedLowercaseTitle}`. When the setting is not set, pull requests from the same repository keep their branch name, and `pr/${owner}/${number}` is used for pull requests from forks and when a local branch with the pull request's branch name already exists. The setting also applies to checking out a pull request in a worktree, and can be set per workspace folder.
+- With `scm.structuralDiff.enabled` and a supported language, expand changed files in the Pull Requests views to see changed declarations, such as classes and functions. Select a declaration to jump to its first text change.
+- In the tabbed pull request overview, you can merge a ready pull request or add it to the merge queue without switching to the Checks/Merge tab.
+- Overview titles are smaller, and long titles truncate in narrow layouts to keep the item number and rename button visible.
+
+### Fixes
+
+- For pull requests from the same repository, including those created by Copilot, the overview offers "Approve on GitHub" when workflows are awaiting approval instead of an in-editor approval that cannot succeed. https://github.com/microsoft/vscode-pull-request-github/pull/9268
 
 ## 0.186.0
 
