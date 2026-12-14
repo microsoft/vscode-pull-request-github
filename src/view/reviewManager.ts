@@ -46,7 +46,7 @@ import { GitHubRepository } from '../github/githubRepository';
 import { GithubItemStateEnum } from '../github/interface';
 import { PullRequestGitHelper, PullRequestMetadata } from '../github/pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
-import { detectCreatedFromBase, getUnpushedCommitCount, isOnSameServer, promptToPublishBranch, promptToPushCommits, pushCommits, pushUpstream } from '../github/pushHelpers';
+import { detectCreatedFromBase, getUnpushedCommitCount, isOnSameServer, promptToPublishBranch, promptToPushCommits, pushCommits } from '../github/pushHelpers';
 import { GitFileChangeNode, gitFileChangeNodeFilter, RemoteFileChangeNode } from './treeNodes/fileChangeNode';
 import { WebviewViewCoordinator } from './webviewViewCoordinator';
 
@@ -1617,13 +1617,13 @@ export class ReviewManager extends Disposable {
 				if (!(await promptToPublishBranch(headOwner, headRepositoryName, branchName))) {
 					return;
 				}
-				const pushResult = await pushUpstream(this._folderRepoManager, headOwner, headRepositoryName, branchName);
-				if (!pushResult) {
-					vscode.window.showErrorMessage(vscode.l10n.t('The current repository does not have a push remote for {0}', `${headOwner}/${headRepositoryName}`));
+				// Publish to the remote itself rather than one found by owner and name, which can be on another server.
+				const publishedTo = await this._folderRepoManager.publishBranch(pushRemote, branchName);
+				if (!publishedTo) {
 					return;
 				}
-				headOwner = pushResult.compareUpstream.owner;
-				headRepositoryName = pushResult.compareUpstream.repositoryName;
+				headOwner = publishedTo.owner;
+				headRepositoryName = publishedTo.repositoryName;
 				headBranch = branchName;
 			}
 

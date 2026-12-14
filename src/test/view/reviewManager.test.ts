@@ -654,6 +654,20 @@ describe('ReviewManager polling', function () {
 			});
 		});
 
+		it('publishes a branch to the remote of its server when another server has a repository with the same name', async function () {
+			showInformationMessage.resolves('Publish Branch' as never);
+			assert.deepStrictEqual(await createInBrowser(
+				{ github: 'https://github.com/octocat/project', origin: { url: 'https://ghe.example.com/octocat/project', serverType: GitHubServerType.Enterprise } },
+				{ owner: 'octocat', repo: 'project', base: 'main' },
+				'feature',
+				undefined,
+			), {
+				opened: ['https://ghe.example.com/octocat/project/compare/main...feature'],
+				errors: [],
+				published: ['origin:feature'],
+			});
+		});
+
 		it('opens nothing when publishing the branch is cancelled', async function () {
 			assert.deepStrictEqual(await createInBrowser(
 				{ origin: 'https://github.com/octocat/reponame' },
