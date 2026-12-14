@@ -347,6 +347,8 @@ export interface MergeMethodMenuContext extends BaseContext {
 	'github:mergeMenuMerge': boolean;
 	'github:mergeMenuSquash': boolean;
 	'github:mergeMenuRebase': boolean;
+	/** Whether choosing a method merges right away, rather than asking to confirm the commit message first. */
+	mergeNow?: boolean;
 }
 
 export interface CodingAgentContext extends SessionLinkInfo {
