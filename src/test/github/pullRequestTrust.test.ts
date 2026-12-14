@@ -122,17 +122,89 @@ describe('Pull request fork trust', () => {
 			await repo.addRemote('manual-fork', 'git@github.com:fork/repo');
 			await repo.createBranch('main', false);
 			await repo.createBranch('pr/fork/42', true, 'local-commit');
+			context.subscriptions.push(changes);
+			startWatching();
+		});
+
+		function startWatching() {
 			const watcher = watchForkTrust(pr, repo);
 			assert.ok(watcher);
 			listener = watcher;
-			context.subscriptions.push(listener, changes);
-		});
+			context.subscriptions.push(listener);
+		}
 
 		async function revoke() {
 			trusted.resolves(false);
 			changes.fire();
 			await new Promise<void>(resolve => setImmediate(resolve));
 		}
+
+		it('recovers once when the initial trust check and an overlapping event both report untrusted', async () => {
+			listener.dispose();
+			trusted.resolves(false);
+			const checkout = sandbox.spy(repo, 'checkout');
+			startWatching();
+			changes.fire();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.ok(warning.calledOnce);
+			assert.ok(checkout.calledOnceWithExactly('main'));
+			assert.deepStrictEqual(repo.state.remotes.map(remote => remote.name), ['origin', 'manual-fork']);
+		});
+
+		it('ignores a failed initial read but recovers on the first explicit false', async () => {
+			listener.dispose();
+			trusted.rejects(new Error('Trust service unavailable'));
+			startWatching();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.ok(warning.notCalled);
+			await revoke();
+			assert.ok(warning.calledOnce);
+			assert.strictEqual(repo.state.HEAD?.name, 'main');
+		});
+
+		it('does not switch or stash when trust is restored during the default branch lookup', async () => {
+			const getBranch = repo.getBranch.bind(repo);
+			sandbox.stub(repo, 'getBranch').callsFake(async name => {
+				trusted.resolves(true);
+				return getBranch(name);
+			});
+			const checkout = sandbox.spy(repo, 'checkout');
+			const remove = sandbox.spy(repo, 'removeRemote');
+			await revoke();
+			assert.ok(warning.calledOnce);
+			assert.ok(checkout.notCalled);
+			assert.ok(stash.notCalled);
+			assert.ok(remove.notCalled);
+			assert.ok(close.notCalled);
+		});
+
+		it('leaves the new branch alone if HEAD changes during the last trust read', async () => {
+			const getBranch = repo.getBranch.bind(repo);
+			sandbox.stub(repo, 'getBranch').callsFake(async name => {
+				trusted.callsFake(async () => {
+					await repo.createBranch('other', true);
+					trusted.resolves(false);
+					return false;
+				});
+				return getBranch(name);
+			});
+			const checkout = sandbox.spy(repo, 'checkout');
+			await revoke();
+			assert.strictEqual(repo.state.HEAD?.name, 'other');
+			assert.ok(checkout.notCalled);
+			assert.ok(close.notCalled);
+		});
+
+		it('does not stash edits if trust is restored during a failed checkout', async () => {
+			sandbox.stub(repo, 'checkout').callsFake(async () => {
+				trusted.resolves(true);
+				throw Object.assign(new Error('Dirty'), { gitErrorCode: GitErrorCodes.DirtyWorkTree });
+			});
+			await revoke();
+			assert.ok(stash.notCalled);
+			assert.ok(close.notCalled);
+			assert.ok(error.notCalled);
+		});
 
 		it('ignores unrelated events, switches back once, and removes only the PR-created fork remote', async () => {
 			changes.fire();

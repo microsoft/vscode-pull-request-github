@@ -8,6 +8,7 @@ import { PullRequestGitHelper } from './pullRequestGitHelper';
 import type { PullRequestModel } from './pullRequestModel';
 import type { Repository } from '../api/api';
 import { GitErrorCodes } from '../api/api1';
+import { throttle } from '../common/async';
 import Logger from '../common/logger';
 import { Protocol, ProtocolType } from '../common/protocol';
 import { Schemes } from '../common/uri';
@@ -93,24 +94,28 @@ export function watchForkTrust(pr: PullRequestModel, repository: Repository): vs
 	let disposed = false;
 	const stillOnBranch = () => branch === repository.state.HEAD?.name;
 	const stillCheckedOut = () => !disposed && stillOnBranch();
-	// Trusted-folder events don't identify the changed URI. Only act on a trusted-to-untrusted transition.
-	let trusted = readTrust(uri);
-	let handlingRevocation = false;
-	const onTrustChange = async () => {
-		const previous = trusted;
-		const current = readTrust(uri);
-		trusted = current.then(value => value === undefined ? previous : value);
-		if (await previous !== true || await current !== false || handlingRevocation) {
+	// Check on startup too: trust may have been revoked before the watcher was installed.
+	let trusted: boolean | undefined;
+	const checkTrust = throttle(async () => {
+		if (!stillCheckedOut()) {
 			return;
 		}
-		handlingRevocation = true;
+		const current = await readTrust(uri);
+		if (current === undefined || current === trusted || !stillCheckedOut()) {
+			return;
+		}
+		trusted = current;
+		if (trusted) {
+			return;
+		}
 		try {
-			if (stillCheckedOut() && await offerToRestoreTrust(head, pr.number)) {
+			if (await offerToRestoreTrust(head, pr.number)) {
+				trusted = true;
 				return;
 			}
 
 			const failure = await leaveUntrustedBranch(pr, repository, uri, stillCheckedOut);
-			// Leaving review mode disposes this watcher, but the fork's remotes still need cleanup.
+			// Switching branches disposes this watcher, but the fork's remotes still need cleanup.
 			await PullRequestGitHelper.removePullRequestRemotes(repository, head, async () => await readTrust(uri) === false);
 
 			if (failure !== undefined && stillOnBranch() && await readTrust(uri) !== true) {
@@ -125,18 +130,17 @@ export function watchForkTrust(pr: PullRequestModel, repository: Repository): vs
 		} catch (error) {
 			Logger.error(`Failed to handle fork trust revocation: ${formatError(error)}`, 'PullRequestTrust');
 			vscode.window.showErrorMessage(vscode.l10n.t('Unable to leave the untrusted fork. Close the workspace manually. {0}', formatError(error)));
-		} finally {
-			handlingRevocation = false;
 		}
-	};
+	});
 	let listener: vscode.Disposable;
 	try {
-		listener = vscode.workspace.onDidChangeWorkspaceTrustedFolders(onTrustChange);
+		listener = vscode.workspace.onDidChangeWorkspaceTrustedFolders(checkTrust);
 	} catch (error) {
 		Logger.error(`Failed to watch fork trust: ${formatError(error)}`, 'PullRequestTrust');
 		vscode.window.showErrorMessage(vscode.l10n.t('Unable to monitor trust for {0}: {1}', head.nameWithOwner, formatError(error)));
 		return;
 	}
+	void checkTrust();
 	return new vscode.Disposable(() => {
 		disposed = true;
 		listener.dispose();
@@ -158,7 +162,7 @@ async function offerToRestoreTrust(head: Protocol, number: number): Promise<bool
 }
 
 async function leaveUntrustedBranch(pr: PullRequestModel, repository: Repository, uri: vscode.Uri, stillCheckedOut: () => boolean): Promise<string | undefined> {
-	if (!stillCheckedOut() || await readTrust(uri) === true) {
+	if (!stillCheckedOut()) {
 		return;
 	}
 
@@ -173,9 +177,7 @@ async function leaveUntrustedBranch(pr: PullRequestModel, repository: Repository
 		}
 		// Verify the branch exists so Git cannot interpret the name as a file to restore.
 		await repository.getBranch(target);
-		if (stillCheckedOut()) {
-			await switchToDefaultBranch(repository, target, pr.number, stillCheckedOut);
-		}
+		await switchToDefaultBranch(repository, target, pr.number, uri, stillCheckedOut);
 	} catch (error) {
 		if (stillCheckedOut()) {
 			const message = formatError(error);
@@ -185,7 +187,11 @@ async function leaveUntrustedBranch(pr: PullRequestModel, repository: Repository
 	}
 }
 
-async function switchToDefaultBranch(repository: Repository, target: string, number: number, stillCheckedOut: () => boolean): Promise<void> {
+async function switchToDefaultBranch(repository: Repository, target: string, number: number, uri: vscode.Uri, stillCheckedOut: () => boolean): Promise<void> {
+	// Trust can be restored in another window while Git is working. Check HEAD after each trust read.
+	if (await readTrust(uri) !== false || !stillCheckedOut()) {
+		return;
+	}
 	try {
 		await repository.checkout(target);
 	} catch (error) {
@@ -195,12 +201,16 @@ async function switchToDefaultBranch(repository: Repository, target: string, num
 		if (!dirty || !repository.createStash || !stillCheckedOut()) {
 			throw error;
 		}
+		if (await readTrust(uri) !== false || !stillCheckedOut()) {
+			return;
+		}
 		const message = vscode.l10n.t('Local changes from pull request #{0} after fork trust was revoked', number);
 		await repository.createStash({ message, includeUntracked: true });
 		vscode.window.showInformationMessage(vscode.l10n.t('Your local changes were saved in Git stash: {0}', message));
-		if (stillCheckedOut()) {
-			await repository.checkout(target);
+		if (await readTrust(uri) !== false || !stillCheckedOut()) {
+			return;
 		}
+		await repository.checkout(target);
 	}
 	if (stillCheckedOut() && repository.state.HEAD?.name !== target) {
 		throw new Error(vscode.l10n.t('Git did not switch to {0}.', target));

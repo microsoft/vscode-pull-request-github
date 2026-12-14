@@ -746,6 +746,12 @@ export class ReviewManager extends Disposable {
 			}
 		}
 
+		if (this._repository.state.HEAD?.name !== branch.name) {
+			return;
+		}
+		// A closed or merged pull request may never enter review mode when the window reopens.
+		this._folderRepoManager.watchPullRequestBranch(pr);
+
 		const hasPushedChanges = branch.commit !== oldLastCommitSha && branch.ahead === 0 && branch.behind === 0;
 		if (!this.justSwitchedToReviewMode && (previousPrNumber === pr.number) && !hasPushedChanges && (this._isShowingLastReviewChanges === pr.showChangesSinceReview)) {
 			// No meaningful state change; keep the previous commit SHA so polling

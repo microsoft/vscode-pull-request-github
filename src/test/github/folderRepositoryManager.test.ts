@@ -836,11 +836,12 @@ describe('PullRequestManager', function () {
 				trusted.resolves(false);
 				changes.fire();
 				await manager.checkBranchUpToDate(pr, true);
+				await new Promise<void>(resolve => setImmediate(resolve));
 				assert.ok(warning.calledOnce);
 				assert.ok(fetch.notCalled);
 				assert.ok(pull.notCalled);
 			} finally {
-				manager.activePullRequest = undefined;
+				manager.dispose();
 				dismiss();
 				changes.dispose();
 				pr.dispose();
@@ -848,6 +849,62 @@ describe('PullRequestManager', function () {
 			}
 			await new Promise<void>(resolve => setImmediate(resolve));
 			assert.ok(checkout.notCalled);
+		});
+
+		it('still recovers a revoked fork after leaving review mode on the same branch', async () => {
+			const changes = new EventEmitter<void>();
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			const warning = sinon.stub(window, 'showWarningMessage').resolves(undefined);
+			const pr = createForkPullRequest();
+			await repository.addRemote('fork', 'https://github.com/fork/reponame');
+			await repository.setConfig('remote.fork.github-pr-remote', 'true');
+			await repository.createBranch('main', false);
+			await repository.createBranch('feature', true);
+			try {
+				manager.activePullRequest = pr;
+				manager.activePullRequest = undefined;
+				trusted.resolves(false);
+				changes.fire();
+				await new Promise<void>(resolve => setImmediate(resolve));
+
+				assert.ok(warning.calledOnce);
+				assert.strictEqual(repository.state.HEAD?.name, 'main');
+				assert.strictEqual(repository.state.remotes.length, 0);
+			} finally {
+				manager.dispose();
+				changes.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
+		it('stops watching the old fork when HEAD leaves its branch', async () => {
+			const changes = new EventEmitter<void>();
+			const stateChanges = new EventEmitter<void>();
+			sinon.stub(repository.state, 'onDidChange').value(stateChanges.event);
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			const pr = createForkPullRequest();
+			await repository.createBranch('feature', true);
+			try {
+				manager.activePullRequest = pr;
+				await repository.createBranch('other', true);
+				stateChanges.fire();
+				// Returning to the same branch name must not revive the previous checkout's watcher.
+				await repository.checkout('feature');
+				stateChanges.fire();
+				trusted.resetHistory();
+				changes.fire();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				assert.ok(trusted.notCalled);
+			} finally {
+				manager.dispose();
+				changes.dispose();
+				stateChanges.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
 		});
 
 		it('rechecks trust before an automatic pull if the fork was trusted when fetching began', async () => {
@@ -876,7 +933,7 @@ describe('PullRequestManager', function () {
 				await manager.checkBranchUpToDate(pr, false);
 				assert.ok(pull.calledOnce);
 			} finally {
-				manager.activePullRequest = undefined;
+				manager.dispose();
 				pr.dispose();
 				pr.githubRepository.dispose();
 			}

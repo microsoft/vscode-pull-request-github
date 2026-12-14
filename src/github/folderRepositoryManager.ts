@@ -390,12 +390,30 @@ export class FolderRepositoryManager extends Disposable {
 		if (pullRequest) {
 			pullRequest.isActive = true;
 			pullRequest.githubRepository.commentsHandler?.unregisterCommentController(pullRequest.number);
+			this.watchPullRequestBranch(pullRequest);
 		}
 
-		this._forkTrustListener?.dispose();
-		this._forkTrustListener = pullRequest && watchForkTrust(pullRequest, this.repository);
 		this._activePullRequest = pullRequest;
 		this._onDidChangeActivePullRequest.fire({ old: oldPR, new: pullRequest });
+	}
+
+	// Leaving review mode doesn't necessarily change the code in the working tree.
+	public watchPullRequestBranch(pullRequest: PullRequestModel): void {
+		if (this.isDisposed || this._forkTrustListener) {
+			return;
+		}
+		const branch = this.repository.state.HEAD?.name;
+		const trust = watchForkTrust(pullRequest, this.repository);
+		if (!trust) {
+			return;
+		}
+		const changes = this.repository.state.onDidChange(() => {
+			if (this.repository.state.HEAD?.name !== branch) {
+				this._forkTrustListener?.dispose();
+				this._forkTrustListener = undefined;
+			}
+		});
+		this._forkTrustListener = vscode.Disposable.from(trust, changes);
 	}
 
 	get repository(): Repository {
@@ -411,6 +429,10 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	set repository(repository: Repository) {
+		if (this._repository !== repository) {
+			this._forkTrustListener?.dispose();
+			this._forkTrustListener = undefined;
+		}
 		this._repository = repository;
 	}
 
