@@ -46,7 +46,32 @@ describe('PullRequestGitHelper', function () {
 		sinon.restore();
 	});
 
+	async function checkout(pullRequest: PullRequestModel, remotes: Remote[]) {
+		await PullRequestGitHelper.fetchAndCheckout(repository, remotes, pullRequest, { report: () => undefined });
+	}
+
 	describe('fetchAndCheckout', function () {
+		it('uses the existing SSH remote for an Enterprise deployment on a custom port and path', async () => {
+			const ssh = 'git@host.example:owner/repo.git';
+			const https = 'https://host.example:8443/deployment/owner/repo.git';
+			const remote = new GitHubRemote('origin', ssh, new Protocol(ssh), GitHubServerType.Enterprise);
+			const github = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+			const item = new PullRequestBuilder()
+				.base(b => b.repo((r: RepositoryBuilder) => r.clone_url(https)))
+				.head(h => h.ref('feature').repo((r: RepositoryBuilder) => r.clone_url(https)))
+				.build();
+			const pr = new PullRequestModel(credentialStore, telemetry, github, remote, convertRESTPullRequestToRawPullRequest(item, github));
+			await repository.addRemote('origin', ssh);
+			await repository.createBranch('refs/remotes/origin/feature', false, 'sha');
+			sinon.stub(repository, 'fetch').resolves();
+
+			await checkout(pr, [remote]);
+
+			assert.strictEqual(repository.state.HEAD?.name, 'feature');
+			assert.strictEqual(repository.state.HEAD?.upstream?.remote, 'origin');
+			assert.strictEqual(repository.state.remotes.length, 1);
+		});
+
 		it('creates a unique branch when local branch exists with different commit to preserve user work', async function () {
 			const url = 'git@github.com:owner/name.git';
 			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
@@ -80,7 +105,7 @@ describe('PullRequestGitHelper', function () {
 			// Expect fetch to be called
 			repository.expectFetch('origin', 'my-branch');
 
-			await PullRequestGitHelper.fetchAndCheckout(repository, remotes, pullRequest, { report: () => undefined });
+			await checkout(pullRequest, remotes);
 
 			// Verify that the original local branch is preserved
 			const originalBranch = await repository.getBranch('my-branch');
@@ -124,7 +149,7 @@ describe('PullRequestGitHelper', function () {
 			repository.expectPull();
 			const pull = sinon.spy(repository, 'pull');
 
-			await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+			await checkout(pullRequest, [remote]);
 
 			assert.strictEqual(repository.state.HEAD?.name, 'my-branch', 'Should check out the existing branch');
 			assert.strictEqual(pull.calledOnce, true, 'Should fast-forward the existing branch');
@@ -161,12 +186,12 @@ describe('PullRequestGitHelper', function () {
 
 			repository.expectFetch('origin', 'my-branch');
 			repository.expectPull();
-			const checkout = sinon.spy(repository, 'checkout');
+			const checkoutBranch = sinon.spy(repository, 'checkout');
 			const pull = sinon.spy(repository, 'pull');
 
-			await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+			await checkout(pullRequest, [remote]);
 
-			assert.strictEqual(checkout.called, false, 'Should not check out the current branch again');
+			assert.strictEqual(checkoutBranch.called, false, 'Should not check out the current branch again');
 			assert.strictEqual(pull.calledOnce, true, 'Should fast-forward the current branch');
 			await assert.rejects(repository.getBranch('pr/me/100'), 'Should not create a unique branch');
 			assert.strictEqual(await repository.getConfig('branch.my-branch.github-pr-owner-number'), 'owner#name#100');
@@ -209,7 +234,7 @@ describe('PullRequestGitHelper', function () {
 			repository.expectFetch('origin', 'my-branch');
 			const pull = sinon.spy(repository, 'pull');
 
-			await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+			await checkout(pullRequest, [remote]);
 
 			const originalBranch = await repository.getBranch('my-branch');
 			assert.strictEqual(originalBranch.commit, 'local-commit-hash', 'Original branch should be preserved');
@@ -252,7 +277,7 @@ describe('PullRequestGitHelper', function () {
 			// Expect fetch to be called
 			repository.expectFetch('origin', 'my-branch');
 
-			await PullRequestGitHelper.fetchAndCheckout(repository, remotes, pullRequest, { report: () => undefined });
+			await checkout(pullRequest, remotes);
 
 			// Verify that the original local branch is preserved with its commit
 			const originalBranch = await repository.getBranch('my-branch');
@@ -295,7 +320,7 @@ describe('PullRequestGitHelper', function () {
 				const { remote, fetch, pullRequest } = await createSameRepositoryPullRequest();
 				mockCheckoutBranchTitle(sinon, 'review/${number}', repository.rootUri);
 
-				await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+				await checkout(pullRequest, [remote]);
 
 				const branch = await repository.getBranch('review/100');
 				assert.deepStrictEqual(
@@ -308,7 +333,7 @@ describe('PullRequestGitHelper', function () {
 			it('keeps the pull request branch name when no checkout branch name is configured', async function () {
 				const { remote, fetch, pullRequest } = await createSameRepositoryPullRequest();
 
-				await PullRequestGitHelper.fetchAndCheckout(repository, [remote], pullRequest, { report: () => undefined });
+				await checkout(pullRequest, [remote]);
 
 				const branch = await repository.getBranch('my-branch');
 				assert.deepStrictEqual(
@@ -345,11 +370,7 @@ describe('PullRequestGitHelper', function () {
 
 			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
 
-			if (!pullRequest.isResolved()) {
-				assert(false, 'pull request head not resolved successfully');
-			}
-
-			await PullRequestGitHelper.checkoutFromFork(repository, pullRequest, undefined, { report: () => undefined });
+			await checkout(pullRequest, [remote]);
 
 			assert.deepStrictEqual(repository.state.remotes, [
 				{

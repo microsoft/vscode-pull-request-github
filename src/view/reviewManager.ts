@@ -45,6 +45,7 @@ import { GitHubRepository } from '../github/githubRepository';
 import { GithubItemStateEnum } from '../github/interface';
 import { PullRequestGitHelper, PullRequestMetadata } from '../github/pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from '../github/pullRequestModel';
+import { isPullRequestTrusted } from '../github/pullRequestTrust';
 import { GitFileChangeNode, gitFileChangeNodeFilter, RemoteFileChangeNode } from './treeNodes/fileChangeNode';
 import { WebviewViewCoordinator } from './webviewViewCoordinator';
 
@@ -1389,6 +1390,10 @@ export class ReviewManager extends Disposable {
 	}
 
 	public async switch(pr: PullRequestModel): Promise<void> {
+		if (!await isPullRequestTrusted(pr)) {
+			vscode.window.showErrorMessage(vscode.l10n.t('Unable to check out pull request #{0}: the source repository is not trusted.', pr.number));
+			return;
+		}
 		Logger.appendLine(`Switch to Pull Request #${pr.number} - start`, this.id);
 		this.statusBarItem.text = vscode.l10n.t('{0} Switching to Review Mode', '$(sync~spin)');
 		this.statusBarItem.command = undefined;
@@ -1398,13 +1403,8 @@ export class ReviewManager extends Disposable {
 		this._switchedToPullRequestBranch = undefined;
 
 		try {
-			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, async (progress) => {
-				const didLocalCheckout = await this._folderRepoManager.checkoutExistingPullRequestBranch(pr, progress);
-
-				if (!didLocalCheckout) {
-					await this._folderRepoManager.fetchAndCheckout(pr, progress);
-				}
-			});
+			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, progress =>
+				this._folderRepoManager.fetchAndCheckout(pr, progress));
 			const updateBaseSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
 			if (updateBaseSetting === 'pullAndMergeBase' || updateBaseSetting === 'pullAndUpdateBase') {
 				await this._folderRepoManager.tryMergeBaseIntoHead(pr, updateBaseSetting === 'pullAndUpdateBase');

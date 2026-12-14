@@ -7,6 +7,7 @@ import { default as assert } from 'assert';
 import { createSandbox, SinonSandbox } from 'sinon';
 import { Uri } from 'vscode';
 import { AuthProvider, GitHubServerType } from '../../common/authentication';
+import { Protocol } from '../../common/protocol';
 import { GitHubRemote, parseRemote, parseRepositoryRemotesAsync } from '../../common/remote';
 import { mockEnterpriseUris } from '../mocks/mockEnterpriseUris';
 import { MockRepository } from '../mocks/mockRepository';
@@ -105,6 +106,16 @@ describe('GitHubRemote', () => {
 		assert.ok(remote);
 		assert.strictEqual(remote.matchesServerUri(Uri.parse('https://host-b.example:8443/deployment')), true);
 		assert.strictEqual(remote.matchesServerUri(Uri.parse('https://host-a.example')), false);
+	});
+
+	it('matches SSH and HTTPS remotes symmetrically for Enterprise deployments', () => {
+		const https = parseRemote('origin', 'https://host-b.example:8443/deployment/owner/repo.git');
+		const ssh = parseRemote('origin', 'git@host-b.example:owner/repo.git');
+		assert.ok(https && ssh);
+		assert.strictEqual(ssh.matchesRepository(https.gitProtocol), true);
+		assert.strictEqual(https.matchesRepository(ssh.gitProtocol), true);
+		assert.strictEqual(https.matchesRepository(new Protocol('https://host-b.example:8443/other/owner/repo.git')), false);
+		assert.strictEqual(new Protocol('https:///owner/repo').normalizeUri(), undefined);
 	});
 
 	it('preserves public SSH host routing', () => {

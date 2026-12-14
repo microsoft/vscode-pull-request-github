@@ -7,6 +7,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { PullRequestGitHelper } from './pullRequestGitHelper';
 import { PullRequestModel } from './pullRequestModel';
+import { confirmForkTrust } from './pullRequestTrust';
 import { Repository } from '../api/api';
 import { commands } from '../common/executeCommands';
 import Logger from '../common/logger';
@@ -38,13 +39,11 @@ export async function checkoutPRInWorktree(
 	repository: Repository,
 	pullRequestModel: PullRequestModel,
 ): Promise<void> {
-	// Validate that the PR has a valid head branch
-	if (!pullRequestModel.head) {
-		vscode.window.showErrorMessage(vscode.l10n.t('Unable to checkout pull request: missing head branch information.'));
+	if (!await confirmForkTrust(pullRequestModel) || !pullRequestModel.head) {
 		return;
 	}
-
 	const prHead = pullRequestModel.head;
+	const isFork = !prHead.repositoryCloneUrl.equals(pullRequestModel.base.repositoryCloneUrl);
 
 	/* __GDPR__
 		"pr.checkoutInWorktree" : {}
@@ -56,7 +55,6 @@ export async function checkoutPRInWorktree(
 	const parentDir = path.dirname(repoRootPath);
 	const repoFolderName = path.basename(repoRootPath);
 	const defaultWorktreePath = path.join(parentDir, `${repoFolderName}.worktrees`, `pr-${pullRequestModel.number}`);
-	const isFork = !prHead.repositoryCloneUrl.equals(pullRequestModel.remote.gitProtocol);
 
 	// Ask user for worktree location first (not in progress)
 	const worktreeUri = await vscode.window.showSaveDialog({

@@ -6,7 +6,7 @@
 import fetch from 'cross-fetch';
 import * as vscode from 'vscode';
 import { getEnterpriseUris, HostHelper } from './configuration';
-import { AuthProvider, GitHubServerType } from '../common/authentication';
+import { AuthProvider, GITHUB_DOT_COM_HOSTS, GitHubServerType } from '../common/authentication';
 import Logger from '../common/logger';
 import { Remote } from '../common/remote';
 import { ITelemetry } from '../common/telemetry';
@@ -15,11 +15,10 @@ import { agent } from '../env/node/net';
 import type { CredentialStore } from '../github/credentials';
 
 export class GitHubManager {
-	private static readonly _githubDotComServers = new Set<string>().add('github.com').add('ssh.github.com');
 	private static readonly _gheServers = new Set<string>().add('ghe.com');
 	private static readonly _neverGitHubServers = new Set<string>().add('bitbucket.org').add('gitlab.com').add('codeberg.org');
 	private static readonly _reportedEnterpriseVersions = new Set<string>();
-	private _knownServers: Map<string, GitHubServerType> = new Map([...Array.from(GitHubManager._githubDotComServers.keys()).map(key => [key, GitHubServerType.GitHubDotCom]), ...Array.from(GitHubManager._gheServers.keys()).map(key => [key, GitHubServerType.Enterprise])] as [string, GitHubServerType][]);
+	private _knownServers: Map<string, GitHubServerType> = new Map([...Array.from(GITHUB_DOT_COM_HOSTS).map(key => [key, GitHubServerType.GitHubDotCom]), ...Array.from(GitHubManager._gheServers.keys()).map(key => [key, GitHubServerType.Enterprise])] as [string, GitHubServerType][]);
 
 	constructor(
 		private readonly credentialStore: CredentialStore,
@@ -27,7 +26,7 @@ export class GitHubManager {
 	) { }
 
 	public static isGithubDotCom(host: string): boolean {
-		return this._githubDotComServers.has(host);
+		return GITHUB_DOT_COM_HOSTS.has(host.toLowerCase());
 	}
 
 	public static isNeverGitHub(host: string): boolean {

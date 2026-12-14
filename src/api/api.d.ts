@@ -203,6 +203,7 @@ export interface Repository {
 
 	status(): Promise<void>;
 	checkout(treeish: string): Promise<void>;
+	createStash?(options?: { message?: string; includeUntracked?: boolean; staged?: boolean }): Promise<void>;
 
 	addRemote(name: string, url: string): Promise<void>;
 	removeRemote(name: string): Promise<void>;

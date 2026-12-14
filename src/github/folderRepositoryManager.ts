@@ -18,6 +18,7 @@ import { IssueModel } from './issueModel';
 import { getErrorCode } from './loggingOctokit';
 import { PullRequestGitHelper, PullRequestMetadata } from './pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from './pullRequestModel';
+import { isPullRequestTrusted, watchForkTrust } from './pullRequestTrust';
 import {
 	convertRESTIssueToRawPullRequest,
 	convertRESTPullRequestToRawPullRequest,
@@ -194,6 +195,7 @@ export class FolderRepositoryManager extends Disposable {
 
 	private _state: ReposManagerState = ReposManagerState.Initializing;
 	private _activePullRequest?: PullRequestModel;
+	private _forkTrustListener?: vscode.Disposable;
 	private _activeIssue?: IssueModel;
 	private _githubRepositories: GitHubRepository[];
 	private _allGitHubRemotes: GitHubRemote[] = [];
@@ -390,6 +392,8 @@ export class FolderRepositoryManager extends Disposable {
 			pullRequest.githubRepository.commentsHandler?.unregisterCommentController(pullRequest.number);
 		}
 
+		this._forkTrustListener?.dispose();
+		this._forkTrustListener = pullRequest && watchForkTrust(pullRequest, this.repository);
 		this._activePullRequest = pullRequest;
 		this._onDidChangeActivePullRequest.fire({ old: oldPR, new: pullRequest });
 	}
@@ -2728,10 +2732,6 @@ export class FolderRepositoryManager extends Disposable {
 		return null;
 	}
 
-	async checkoutExistingPullRequestBranch(pullRequest: PullRequestModel, progress: vscode.Progress<{ message?: string; increment?: number }>): Promise<boolean> {
-		return await PullRequestGitHelper.checkoutExistingPullRequestBranch(this.repository, pullRequest, progress);
-	}
-
 	async getBranchNameForPullRequest(pullRequest: PullRequestModel) {
 		return await PullRequestGitHelper.getBranchNRemoteForPullRequest(this.repository, pullRequest);
 	}
@@ -2808,7 +2808,7 @@ export class FolderRepositoryManager extends Disposable {
 				{ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Updating branch...') },
 				async () => {
 					const success = await pullRequest.updateBranchWithGraphQL();
-					if (success && pullRequest.isActive) {
+					if (success && pullRequest.isActive && await isPullRequestTrusted(pullRequest) && this.activePullRequest === pullRequest) {
 						await this.repository.pull();
 					}
 					return success;
@@ -3028,8 +3028,13 @@ export class FolderRepositoryManager extends Disposable {
 		return vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'never' | 'prompt' | 'always'>(PULL_BRANCH, 'prompt');
 	}
 
-	private async pullBranch(branch: Branch) {
-		if (this._repository.state.HEAD?.name === branch.name) {
+	private async canPullBranch(pr: PullRequestModel, branch: Branch): Promise<boolean> {
+		return await isPullRequestTrusted(pr) && this.activePullRequest?.id === pr.id && this._repository.state.HEAD?.name === branch.name;
+	}
+
+	private async pullBranch(pr: PullRequestModel, branch: Branch) {
+		// Trust or the checked-out branch can change while a fetch or a pull prompt is pending.
+		if (await this.canPullBranch(pr, branch)) {
 			await this._repository.pull();
 		}
 	}
@@ -3057,13 +3062,13 @@ export class FolderRepositoryManager extends Disposable {
 			);
 
 			if (result === pull) {
-				await this.pullBranch(branch);
+				await this.pullBranch(pr, branch);
 				this._updateMessageShown = false;
 			} else if (never) {
 				await vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).update(PULL_BRANCH, 'never', vscode.ConfigurationTarget.Global);
 			} else if (always) {
 				await vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).update(PULL_BRANCH, 'always', vscode.ConfigurationTarget.Global);
-				await this.pullBranch(branch);
+				await this.pullBranch(pr, branch);
 			}
 		}
 	}
@@ -3074,7 +3079,7 @@ export class FolderRepositoryManager extends Disposable {
 			return;
 		}
 		const branch = this._repository.state.HEAD;
-		if (branch) {
+		if (branch && await this.canPullBranch(pr, branch)) {
 			const remote = branch.upstream ? branch.upstream.remote : null;
 			const remoteBranch = branch.upstream ? branch.upstream.name : branch.name;
 			if (remote) {
@@ -3102,7 +3107,7 @@ export class FolderRepositoryManager extends Disposable {
 							if (autoStash) {
 								return this.promptPullBrach(pr, branch, autoStash);
 							} else {
-								return this.pullBranch(branch);
+								return this.pullBranch(pr, branch);
 							}
 						}
 						case 'prompt': {
@@ -3503,6 +3508,7 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	override dispose() {
+		this._forkTrustListener?.dispose();
 		this._onDidDispose.fire();
 		super.dispose();
 	}
