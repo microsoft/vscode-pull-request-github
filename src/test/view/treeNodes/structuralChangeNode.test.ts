@@ -13,7 +13,7 @@ import { FolderRepositoryManager } from '../../../github/folderRepositoryManager
 import { PullRequestModel } from '../../../github/pullRequestModel';
 import { GitFileChangeModel } from '../../../view/fileChangeModel';
 import { GitFileChangeNode } from '../../../view/treeNodes/fileChangeNode';
-import { getStructuralChangeNodes } from '../../../view/treeNodes/structuralChangeNode';
+import { getStructuralChangeNodes, StructuralChangeNode } from '../../../view/treeNodes/structuralChangeNode';
 import { BaseTreeNode } from '../../../view/treeNodes/treeNode';
 import { MockRepository } from '../../mocks/mockRepository';
 
@@ -104,7 +104,7 @@ describe('Structural change nodes', function () {
 			changed('both', 'both', [Header], [Implementation]),
 			changed('other', 'other', [Other]),
 			changed('context', 'context', []),
-		]);
+		], [{ originalRange: new vscode.Range(0, 0, 0, 1), modifiedRange: new vscode.Range(0, 0, 0, 1) }]);
 
 		assert.deepStrictEqual(nodes.map(node => [node.label, node.tooltip]), [
 			['after', 'Renamed from before to after'],
@@ -140,6 +140,46 @@ describe('Structural change nodes', function () {
 			['afterChange', 'Deleted', { selection: new vscode.Range(9, 0, 9, 0) }],
 			['kept', 'Deleted', { selection: new vscode.Range(11, 0, 11, 0) }],
 			['removed', 'Deleted', { selection: new vscode.Range(14, 0, 14, 0) }],
+		]);
+	});
+
+	it('puts the cursor at the first change in a declaration or in the declarations in it', async function () {
+		const lines = (start: number, end: number) => new vscode.Range(start, 0, end, 1);
+		const coverage = (textChangeIndex: number, range: vscode.Range): vscode.StructuralDiffCoverage => ({ textChangeIndex, range, classification: vscode.StructuralDiffClassification.Implementation });
+		const changed = (name: string, original: vscode.Range, modified: vscode.Range, changes: Pick<vscode.StructuralDiffNode, 'originalChanges' | 'modifiedChanges' | 'children'>): vscode.StructuralDiffNode => ({
+			id: name,
+			originalItem: { name, kind: vscode.SymbolKind.Function, range: original, selectionRange: new vscode.Range(original.start.line, 9, original.start.line, 9 + name.length) },
+			modifiedItem: { name, kind: vscode.SymbolKind.Function, range: modified, selectionRange: new vscode.Range(modified.start.line, 9, modified.start.line, 9 + name.length) },
+			...changes,
+		});
+		const flatten = (nodes: StructuralChangeNode[]): StructuralChangeNode[] => nodes.flatMap(node => [node, ...flatten(node._children)]);
+
+		const nodes = await getDiffNodes([
+			changed('body', lines(0, 2), lines(0, 2), { originalChanges: [], modifiedChanges: [coverage(0, new vscode.Range(1, 4, 1, 6))] }),
+			// Its first change is in a nested declaration, before a change of its own
+			changed('outer', lines(3, 7), lines(3, 7), {
+				originalChanges: [],
+				modifiedChanges: [coverage(2, new vscode.Range(6, 4, 6, 6))],
+				children: [changed('inner', lines(4, 5), lines(4, 5), { originalChanges: [], modifiedChanges: [coverage(1, new vscode.Range(4, 8, 4, 10))] })],
+			}),
+			// Its first change begins before it
+			changed('spanned', lines(8, 9), lines(8, 9), { originalChanges: [], modifiedChanges: [coverage(3, new vscode.Range(8, 0, 8, 10))] }),
+			// Its first change deletes a line
+			changed('shortened', lines(10, 12), lines(10, 11), { originalChanges: [coverage(4, new vscode.Range(11, 0, 12, 0))], modifiedChanges: [] }),
+		], [
+			{ originalRange: new vscode.Range(1, 4, 1, 5), modifiedRange: new vscode.Range(1, 4, 1, 6) },
+			{ originalRange: new vscode.Range(4, 8, 4, 9), modifiedRange: new vscode.Range(4, 8, 4, 10) },
+			{ originalRange: new vscode.Range(6, 4, 6, 5), modifiedRange: new vscode.Range(6, 4, 6, 6) },
+			{ originalRange: new vscode.Range(7, 1, 8, 9), modifiedRange: new vscode.Range(7, 1, 8, 10) },
+			{ originalRange: new vscode.Range(11, 0, 12, 0), modifiedRange: new vscode.Range(11, 0, 11, 0) },
+		]);
+
+		assert.deepStrictEqual(flatten(nodes).map(node => [node.label, node.command?.arguments?.[3]]), [
+			['body', { selection: new vscode.Range(1, 4, 1, 4) }],
+			['outer', { selection: new vscode.Range(4, 8, 4, 8) }],
+			['inner', { selection: new vscode.Range(4, 8, 4, 8) }],
+			['spanned', { selection: new vscode.Range(8, 0, 8, 0) }],
+			['shortened', { selection: new vscode.Range(11, 0, 11, 0) }],
 		]);
 	});
 
