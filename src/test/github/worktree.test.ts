@@ -17,6 +17,7 @@ import { convertRESTPullRequestToRawPullRequest } from '../../github/utils';
 import { checkoutPRInWorktree } from '../../github/worktree';
 import { PullRequestBuilder } from '../builders/rest/pullRequestBuilder';
 import { RepositoryBuilder } from '../builders/rest/repoBuilder';
+import { mockCheckoutBranchTitle } from '../mocks/mockCheckoutBranchTitle';
 import { MockCommandRegistry } from '../mocks/mockCommandRegistry';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
@@ -165,6 +166,34 @@ describe('checkoutPRInWorktree', () => {
 	});
 
 	it('preserves same-repository checkout behavior for an existing branch', async () => {
+		await repository.createBranch('feature', false, 'local-commit');
+
+		await checkout(createPullRequest('feature', baseUrl));
+
+		assert.ok(createWorktree.calledOnceWithExactly({
+			path: worktreeUri.fsPath,
+			commitish: 'feature',
+		}));
+		assert.strictEqual(await getAssociatedPullRequest('feature'), 'upstream#repo#42');
+		assert.ok(showError.notCalled);
+	});
+
+	it('names a new same-repository branch with the configured checkout branch name', async () => {
+		mockCheckoutBranchTitle(sandbox, 'review/${number}', repository.rootUri);
+
+		await checkout(createPullRequest('feature', baseUrl));
+
+		assert.ok(createWorktree.calledOnceWithExactly({
+			path: worktreeUri.fsPath,
+			commitish: 'origin/feature',
+			branch: 'review/42',
+		}));
+		assert.strictEqual(await getAssociatedPullRequest('review/42'), 'upstream#repo#42');
+		assert.ok(showError.notCalled);
+	});
+
+	it('reuses an existing same-repository branch when a checkout branch name is configured', async () => {
+		mockCheckoutBranchTitle(sandbox, 'review/${number}', repository.rootUri);
 		await repository.createBranch('feature', false, 'local-commit');
 
 		await checkout(createPullRequest('feature', baseUrl));
