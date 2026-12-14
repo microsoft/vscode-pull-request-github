@@ -9,6 +9,8 @@ import { chevronDownIcon } from './icon';
 interface ContextDropdownProps {
 	optionsContext: () => string;
 	defaultOptionLabel: () => string | React.ReactNode;
+	/** The default option's tooltip, for a label that is not only text. Otherwise, a label that is text is its own tooltip. */
+	defaultOptionTitle?: string;
 	defaultOptionValue: () => string;
 	defaultAction: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void;
 	allOptions?: () => { label: string; value: string; action: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void; optionDisabled?: boolean }[];
@@ -33,7 +35,7 @@ function useWindowSize() {
 	return size;
 }
 
-export const ContextDropdown = ({ optionsContext, defaultOptionLabel, defaultOptionValue, defaultAction, allOptions: options, optionsTitle, disabled, hasSingleAction, spreadable, isSecondary, primaryOptionValue }: ContextDropdownProps) => {
+export const ContextDropdown = ({ optionsContext, defaultOptionLabel, defaultOptionTitle, defaultOptionValue, defaultAction, allOptions: options, optionsTitle, disabled, hasSingleAction, spreadable, isSecondary, primaryOptionValue }: ContextDropdownProps) => {
 	const [expanded, setExpanded] = useState(false);
 	const onHideAction = (e: MouseEvent | KeyboardEvent) => {
 		if (e.target instanceof HTMLElement && e.target.classList.contains('split-right')) {
@@ -64,7 +66,7 @@ export const ContextDropdown = ({ optionsContext, defaultOptionLabel, defaultOpt
 			:
 			<div className='primary-split-button'>
 				<button className={`split-left${isSecondary ? ' secondary' : ''}`} disabled={disabled} onClick={defaultAction} value={defaultOptionValue()}
-					title={typeof defaultOptionLabel() === 'string' ? defaultOptionLabel() as string : optionsTitle}>
+					title={defaultOptionTitle ?? (typeof defaultOptionLabel() === 'string' ? defaultOptionLabel() as string : optionsTitle)}>
 					{defaultOptionLabel()}
 				</button>
 				{hasSingleAction ? null :

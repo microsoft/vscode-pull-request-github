@@ -87,9 +87,6 @@ export async function checkoutPRInWorktree(
 				const remoteName = isFork
 					? await PullRequestGitHelper.createRemote(repository, pullRequestModel.remote, prHead.repositoryCloneUrl)
 					: pullRequestModel.remote.remoteName;
-				const branchName = isFork
-					? await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequestModel)
-					: prHead.ref;
 				const trackedBranchName = `${remoteName}/${prHead.ref}`;
 
 				// Fetch into the remote-tracking ref explicitly: a plain `git fetch <remote> <ref>` only updates it when the
@@ -100,12 +97,18 @@ export async function checkoutPRInWorktree(
 				let branchExists = false;
 				if (!isFork) {
 					try {
-						await repository.getBranch(branchName);
+						await repository.getBranch(prHead.ref);
 						branchExists = true;
 					} catch {
 						// Branch doesn't exist locally, we'll create it
 					}
 				}
+
+				// Like a regular checkout, a new branch for a same-repository PR keeps the PR's branch name unless the
+				// checkout branch name template is configured
+				const branchName = branchExists || (!isFork && !PullRequestGitHelper.isCheckoutBranchTitleConfigured(repository))
+					? prHead.ref
+					: await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequestModel);
 
 				// Use the git extension's createWorktree API
 				// If branch already exists, don't specify the branch parameter to avoid "branch already exists" error
