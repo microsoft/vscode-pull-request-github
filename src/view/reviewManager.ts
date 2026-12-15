@@ -1567,6 +1567,10 @@ export class ReviewManager extends Disposable {
 
 			const pullRequestDefaults = await this._folderRepoManager.getPullRequestDefaults(branch);
 			const compareOrigin = await this._folderRepoManager.getOrigin(branch);
+			if (upstream && compareOrigin.remote.remoteName !== upstream.remote) {
+				// The upstream isn't on GitHub (ex. a GitLab remote), so the branch still needs to be published to GitHub.
+				upstream = undefined;
+			}
 			// Like the create view, compare with the branch that the branch was created from when the `createDefaultBaseBranch` setting allows it.
 			const createdFrom = await detectCreatedFromBase(this._folderRepoManager, branchName, compareOrigin.remote.owner, compareOrigin.remote.repositoryName);
 			const base = createdFrom

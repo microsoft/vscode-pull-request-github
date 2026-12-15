@@ -458,7 +458,7 @@ describe('ReviewManager polling', function () {
 		});
 
 		async function createInBrowser(
-			remotes: { [name: string]: string | { url: string; pushUrl?: string; serverType?: GitHubServerType } },
+			remotes: { [name: string]: string | { url: string; pushUrl?: string; serverType?: GitHubServerType; notGitHub?: boolean } },
 			defaults: { owner: string; repo: string; base: string },
 			branch: string,
 			upstream: string | undefined,
@@ -468,8 +468,11 @@ describe('ReviewManager polling', function () {
 			await repository.removeRemote('origin');
 			githubRepositories = [];
 			for (const [name, value] of Object.entries(remotes)) {
-				const { url, pushUrl, serverType } = typeof value === 'string' ? { url: value } : value;
+				const { url, pushUrl, serverType, notGitHub } = typeof value === 'string' ? { url: value } : value;
 				await repository.addRemote(name, url, pushUrl);
+				if (notGitHub) {
+					continue;
+				}
 				const remote = new GitHubRemote(name, url, new Protocol(url), serverType ?? GitHubServerType.GitHubDotCom);
 				githubRepositories.push(new MockGitHubRepository(remote, manager.credentialStore, new MockTelemetry(), sinon));
 			}
@@ -663,6 +666,20 @@ describe('ReviewManager polling', function () {
 				undefined,
 			), {
 				opened: ['https://ghe.example.com/octocat/project/compare/main...feature'],
+				errors: [],
+				published: ['origin:feature'],
+			});
+		});
+
+		it('publishes a branch that tracks a remote that is not on GitHub before comparing it', async function () {
+			showInformationMessage.resolves('Publish Branch' as never);
+			assert.deepStrictEqual(await createInBrowser(
+				{ origin: 'https://github.com/octocat/reponame', gitlab: { url: 'https://gitlab.com/octocat/reponame', notGitHub: true } },
+				{ owner: 'octocat', repo: 'reponame', base: 'main' },
+				'feature',
+				'refs/remotes/gitlab/feature',
+			), {
+				opened: ['https://github.com/octocat/reponame/compare/main...feature'],
 				errors: [],
 				published: ['origin:feature'],
 			});
