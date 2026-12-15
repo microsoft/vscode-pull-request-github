@@ -18,7 +18,7 @@ import { IssueModel } from './issueModel';
 import { getErrorCode } from './loggingOctokit';
 import { PullRequestGitHelper, PullRequestMetadata } from './pullRequestGitHelper';
 import { IResolvedPullRequestModel, PullRequestModel } from './pullRequestModel';
-import { isPullRequestTrusted, watchForkTrust } from './pullRequestTrust';
+import { getForkTrustUri, isPullRequestTrusted, watchForkTrust } from './pullRequestTrust';
 import {
 	convertRESTIssueToRawPullRequest,
 	convertRESTPullRequestToRawPullRequest,
@@ -195,7 +195,8 @@ export class FolderRepositoryManager extends Disposable {
 
 	private _state: ReposManagerState = ReposManagerState.Initializing;
 	private _activePullRequest?: PullRequestModel;
-	private _forkTrustListener?: vscode.Disposable;
+	private _activePullRequestBranch?: string;
+	private _forkTrustWatcher?: { branch: string; fork: string; disposable: vscode.Disposable };
 	private _activeIssue?: IssueModel;
 	private _githubRepositories: GitHubRepository[];
 	private _allGitHubRemotes: GitHubRemote[] = [];
@@ -394,26 +395,44 @@ export class FolderRepositoryManager extends Disposable {
 		}
 
 		this._activePullRequest = pullRequest;
+		this._activePullRequestBranch = pullRequest ? this.repository.state.HEAD?.name : undefined;
 		this._onDidChangeActivePullRequest.fire({ old: oldPR, new: pullRequest });
+	}
+
+	private disposeForkTrustWatcher(): void {
+		this._forkTrustWatcher?.disposable.dispose();
+		this._forkTrustWatcher = undefined;
 	}
 
 	// Leaving review mode doesn't necessarily change the code in the working tree.
 	public watchPullRequestBranch(pullRequest: PullRequestModel): void {
-		if (this.isDisposed || this._forkTrustListener) {
+		if (this.isDisposed) {
 			return;
 		}
 		const branch = this.repository.state.HEAD?.name;
+		const fork = getForkTrustUri(pullRequest)?.toString();
+		if (!branch || !fork) {
+			this.disposeForkTrustWatcher();
+			return;
+		}
+		if (this._forkTrustWatcher?.branch === branch && this._forkTrustWatcher.fork === fork) {
+			return;
+		}
+		this.disposeForkTrustWatcher();
 		const trust = watchForkTrust(pullRequest, this.repository);
 		if (!trust) {
 			return;
 		}
-		const changes = this.repository.state.onDidChange(() => {
-			if (this.repository.state.HEAD?.name !== branch) {
-				this._forkTrustListener?.dispose();
-				this._forkTrustListener = undefined;
-			}
-		});
-		this._forkTrustListener = vscode.Disposable.from(trust, changes);
+		const watcher: { branch: string; fork: string; disposable: vscode.Disposable } = {
+			branch,
+			fork,
+			disposable: vscode.Disposable.from(trust, this.repository.state.onDidChange(() => {
+				if (this.repository.state.HEAD?.name !== branch && this._forkTrustWatcher === watcher) {
+					this.disposeForkTrustWatcher();
+				}
+			})),
+		};
+		this._forkTrustWatcher = watcher;
 	}
 
 	get repository(): Repository {
@@ -430,8 +449,8 @@ export class FolderRepositoryManager extends Disposable {
 
 	set repository(repository: Repository) {
 		if (this._repository !== repository) {
-			this._forkTrustListener?.dispose();
-			this._forkTrustListener = undefined;
+			this.disposeForkTrustWatcher();
+			this._activePullRequestBranch = undefined;
 		}
 		this._repository = repository;
 	}
@@ -2830,7 +2849,7 @@ export class FolderRepositoryManager extends Disposable {
 				{ location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Updating branch...') },
 				async () => {
 					const success = await pullRequest.updateBranchWithGraphQL();
-					if (success && pullRequest.isActive && await isPullRequestTrusted(pullRequest) && this.activePullRequest === pullRequest) {
+					if (success && pullRequest.isActive && await this.canPullActivePullRequest(pullRequest)) {
 						await this.repository.pull();
 					}
 					return success;
@@ -3050,8 +3069,34 @@ export class FolderRepositoryManager extends Disposable {
 		return vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'never' | 'prompt' | 'always'>(PULL_BRANCH, 'prompt');
 	}
 
+	public async canPullActivePullRequest(pullRequest: PullRequestModel | undefined = this._activePullRequest, expectedBranch?: string): Promise<boolean> {
+		const headUrl = pullRequest?.head?.repositoryCloneUrl;
+		if (!pullRequest || !headUrl || this._activePullRequest?.id !== pullRequest.id) {
+			return false;
+		}
+		const branch = this._repository.state.HEAD;
+		const branchName = branch?.name;
+		if (!branchName || branchName !== this._activePullRequestBranch || (expectedBranch !== undefined && branchName !== expectedBranch)) {
+			return false;
+		}
+		const upstreamRemote = branch.upstream?.remote;
+		const fetchUrl = PullRequestGitHelper.getUpstreamFetchUrl(this._repository, upstreamRemote);
+		if (!fetchUrl || !await PullRequestGitHelper.matchesFetchUrl(this._repository, fetchUrl, headUrl)) {
+			return false;
+		}
+		if (!await isPullRequestTrusted(pullRequest)) {
+			return false;
+		}
+		const currentHead = this._repository.state.HEAD;
+		return this._activePullRequest?.id === pullRequest.id
+			&& currentHead?.name === branchName
+			&& currentHead?.upstream?.remote === upstreamRemote
+			&& currentHead?.upstream?.name === branch.upstream?.name
+			&& PullRequestGitHelper.getUpstreamFetchUrl(this._repository, currentHead?.upstream?.remote) === fetchUrl;
+	}
+
 	private async canPullBranch(pr: PullRequestModel, branch: Branch): Promise<boolean> {
-		return await isPullRequestTrusted(pr) && this.activePullRequest?.id === pr.id && this._repository.state.HEAD?.name === branch.name;
+		return this.canPullActivePullRequest(pr, branch.name);
 	}
 
 	private async pullBranch(pr: PullRequestModel, branch: Branch) {
@@ -3530,7 +3575,7 @@ export class FolderRepositoryManager extends Disposable {
 	}
 
 	override dispose() {
-		this._forkTrustListener?.dispose();
+		this.disposeForkTrustWatcher();
 		this._onDidDispose.fire();
 		super.dispose();
 	}

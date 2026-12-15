@@ -788,11 +788,11 @@ describe('PullRequestManager', function () {
 	});
 
 	describe('activePullRequest', function () {
-		function createForkPullRequest() {
+		function createForkPullRequest(forkUrl = 'https://github.com/fork/reponame', number = 1000) {
 			const url = 'https://github.com/octocat/reponame';
 			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
 			const github = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
-			const item = new PullRequestBuilder().head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/fork/reponame'))).build();
+			const item = new PullRequestBuilder().number(number).head(h => h.repo((r: RepositoryBuilder) => r.clone_url(forkUrl))).build();
 			const pr = new PullRequestModel(manager.credentialStore, telemetry, github, remote, convertRESTPullRequestToRawPullRequest(item, github));
 			assert.ok(pr.isResolved());
 			return pr;
@@ -825,6 +825,7 @@ describe('PullRequestManager', function () {
 			let dismiss!: () => void;
 			const warning = sinon.stub(window, 'showWarningMessage').returns(new Promise<undefined>(resolve => dismiss = () => resolve(undefined)));
 			const pr = createForkPullRequest();
+			await repository.addRemote('fork', 'https://github.com/fork/reponame');
 			await repository.createBranch('feature', true);
 			await repository.setBranchUpstream('feature', 'refs/remotes/fork/feature');
 			Object.assign(repository.state.HEAD!, { behind: 1 });
@@ -919,6 +920,7 @@ describe('PullRequestManager', function () {
 			const getConfig = sinon.stub(workspace, 'getConfiguration').callThrough();
 			getConfig.withArgs('githubPullRequests').returns(config);
 			getConfig.withArgs('git').returns(gitConfig);
+			await repository.addRemote('fork', 'https://github.com/fork/reponame');
 			await repository.createBranch('feature', true);
 			await repository.setBranchUpstream('feature', 'refs/remotes/fork/feature');
 			Object.assign(repository.state.HEAD!, { behind: 1 });
@@ -936,6 +938,64 @@ describe('PullRequestManager', function () {
 				manager.dispose();
 				pr.dispose();
 				pr.githubRepository.dispose();
+			}
+		});
+
+		it('refuses to pull when HEAD switched branches or tracks a different remote than activePullRequest', async () => {
+			const pr = createForkPullRequest('https://github.com/octocat/reponame', 10);
+			await repository.addRemote('origin', 'https://github.com/octocat/reponame');
+			await repository.addRemote('untrusted-fork', 'https://github.com/untrusted/reponame');
+			await repository.createBranch('feature', true);
+			await repository.setBranchUpstream('feature', 'refs/remotes/origin/feature');
+			manager.activePullRequest = pr;
+			try {
+				assert.strictEqual(await manager.canPullActivePullRequest(pr), true);
+
+				await repository.createBranch('other-fork', true);
+				await repository.setBranchUpstream('other-fork', 'refs/remotes/untrusted-fork/other-fork');
+				assert.strictEqual(await manager.canPullActivePullRequest(pr), false);
+
+				await repository.checkout('feature');
+				await repository.setBranchUpstream('feature', 'refs/remotes/untrusted-fork/feature');
+				assert.strictEqual(await manager.canPullActivePullRequest(pr), false);
+			} finally {
+				manager.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
+		it('replaces the fork watcher when the same branch name is repointed to a different fork', async () => {
+			const changes = new EventEmitter<void>();
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const forkATrusted = new Set(['vscode-vfs://github/fork-a/reponame']);
+			sinon.stub(workspace, 'isResourceTrusted').callsFake(async uri => forkATrusted.has(uri.toString()));
+			const warning = sinon.stub(window, 'showWarningMessage').resolves(undefined);
+			const prA = createForkPullRequest('https://github.com/fork-a/reponame', 1001);
+			const prB = createForkPullRequest('https://github.com/fork-b/reponame', 1002);
+			await repository.addRemote('fork-b', 'https://github.com/fork-b/reponame');
+			await repository.setConfig('remote.fork-b.github-pr-remote', 'true');
+			await repository.createBranch('main', false);
+			await repository.createBranch('feature', true);
+			try {
+				manager.watchPullRequestBranch(prA);
+				await new Promise<void>(resolve => setImmediate(resolve));
+				assert.ok(warning.notCalled);
+
+				manager.watchPullRequestBranch(prB);
+				await new Promise<void>(resolve => setImmediate(resolve));
+
+				assert.ok(warning.calledOnce);
+				assert.ok(warning.firstCall.args[0].includes('github.com/fork-b/reponame'));
+				assert.strictEqual(repository.state.HEAD?.name, 'main');
+				assert.strictEqual(repository.state.remotes.length, 0);
+			} finally {
+				manager.dispose();
+				changes.dispose();
+				prA.dispose();
+				prA.githubRepository.dispose();
+				prB.dispose();
+				prB.githubRepository.dispose();
 			}
 		});
 

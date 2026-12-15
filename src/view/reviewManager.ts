@@ -1407,10 +1407,14 @@ export class ReviewManager extends Disposable {
 		this.switchingToReviewMode = true;
 		this._switchedToPullRequest = pr;
 		this._switchedToPullRequestBranch = undefined;
+		const previousBranch = this._repository.state.HEAD?.name;
+		let checkedOutBranch: string | undefined;
 
 		try {
 			await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification }, progress =>
 				this._folderRepoManager.fetchAndCheckout(pr, progress));
+			checkedOutBranch = this._repository.state.HEAD?.name;
+			this._folderRepoManager.watchPullRequestBranch(pr);
 			const updateBaseSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
 			if (updateBaseSetting === 'pullAndMergeBase' || updateBaseSetting === 'pullAndUpdateBase') {
 				await this._folderRepoManager.tryMergeBaseIntoHead(pr, updateBaseSetting === 'pullAndUpdateBase');
@@ -1419,6 +1423,9 @@ export class ReviewManager extends Disposable {
 		} catch (e) {
 			Logger.error(`Checkout failed #${JSON.stringify(e)}`, this.id);
 			this.switchingToReviewMode = false;
+			if (this._repository.state.HEAD?.name && this._repository.state.HEAD.name !== previousBranch) {
+				this._folderRepoManager.watchPullRequestBranch(pr);
+			}
 
 			if (e.message === 'User aborted') {
 				// The user cancelled the action
@@ -1451,7 +1458,9 @@ export class ReviewManager extends Disposable {
 			this.showStatusBarIfSelected();
 
 			await this._folderRepoManager.fulfillPullRequestMissingInfo(pr);
-			this._upgradePullRequestEditors(pr);
+			if (checkedOutBranch && this._repository.state.HEAD?.name === checkedOutBranch) {
+				this._upgradePullRequestEditors(pr);
+			}
 
 			/* __GDPR__
 				"pr.checkout" : {}
@@ -1459,7 +1468,14 @@ export class ReviewManager extends Disposable {
 			this._telemetry.sendTelemetryEvent('pr.checkout');
 			Logger.appendLine(`Switch to Pull Request #${pr.number} - done`, this.id);
 		} finally {
-			this.setStatusForPr(pr);
+			if (checkedOutBranch && this._repository.state.HEAD?.name === checkedOutBranch) {
+				this.setStatusForPr(pr);
+			} else {
+				this.switchingToReviewMode = false;
+				this._switchedToPullRequest = undefined;
+				this._switchedToPullRequestBranch = undefined;
+				this.statusBarItem.hide();
+			}
 			await this._repository.status();
 		}
 	}
