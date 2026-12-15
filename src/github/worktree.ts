@@ -7,7 +7,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { PullRequestGitHelper } from './pullRequestGitHelper';
 import { PullRequestModel } from './pullRequestModel';
-import { confirmForkTrust } from './pullRequestTrust';
+import { confirmForkTrust, isForkTrustRevoked, isPullRequestTrusted } from './pullRequestTrust';
 import { Repository } from '../api/api';
 import { commands } from '../common/executeCommands';
 import Logger from '../common/logger';
@@ -68,6 +68,56 @@ export async function checkoutPRInWorktree(
 	}
 
 	const worktreePath = worktreeUri.fsPath;
+	let worktreeCreated = false;
+
+	// Trust can be revoked in another window while dialogs or Git operations run.
+	const abortIfUntrusted = async (): Promise<boolean> => {
+		if (await isPullRequestTrusted(pullRequestModel)) {
+			return false;
+		}
+		if (!worktreeCreated) {
+			if (isFork) {
+				await PullRequestGitHelper.removePullRequestRemotes(
+					repository,
+					prHead.repositoryCloneUrl,
+					() => isForkTrustRevoked(pullRequestModel),
+				);
+			}
+			const reason = vscode.l10n.t('Pull request #{0} is no longer trusted.', pullRequestModel.number);
+			Logger.error(`Failed to create worktree: ${reason}`, logId);
+			vscode.window.showErrorMessage(vscode.l10n.t('Failed to create worktree: {0}', reason));
+			return true;
+		}
+
+		let removed = false;
+		if (repository.deleteWorktree) {
+			try {
+				await repository.deleteWorktree(worktreePath, { force: true });
+				removed = true;
+			} catch (error) {
+				Logger.error(`Failed to remove untrusted worktree ${worktreePath}: ${getErrorMessages(error).details}`, logId);
+			}
+		} else {
+			Logger.error(`Failed to remove untrusted worktree ${worktreePath}: Git worktree deletion API is not available.`, logId);
+		}
+		if (isFork) {
+			await PullRequestGitHelper.removePullRequestRemotes(
+				repository,
+				prHead.repositoryCloneUrl,
+				() => isForkTrustRevoked(pullRequestModel),
+			);
+		}
+		const message = removed
+			? vscode.l10n.t('Pull request #{0} is no longer trusted. The worktree was removed.', pullRequestModel.number)
+			: vscode.l10n.t('Pull request #{0} is no longer trusted. Remove the worktree at {1} manually.', pullRequestModel.number, worktreePath);
+		Logger.error(message, logId);
+		vscode.window.showErrorMessage(message);
+		return true;
+	};
+
+	if (await abortIfUntrusted()) {
+		return;
+	}
 
 	try {
 		// Check if the createWorktree API is available
@@ -76,7 +126,7 @@ export async function checkoutPRInWorktree(
 		}
 
 		// Start progress for fetch and worktree creation
-		await vscode.window.withProgress(
+		const created = await vscode.window.withProgress(
 			{
 				location: vscode.ProgressLocation.Notification,
 				title: vscode.l10n.t('Creating worktree for Pull Request #{0}...', pullRequestModel.number),
@@ -108,6 +158,9 @@ export async function checkoutPRInWorktree(
 					? prHead.ref
 					: await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequestModel);
 
+				if (await abortIfUntrusted()) {
+					return false;
+				}
 				// Use the git extension's createWorktree API
 				// If branch already exists, don't specify the branch parameter to avoid "branch already exists" error
 				if (branchExists) {
@@ -122,11 +175,20 @@ export async function checkoutPRInWorktree(
 						branch: branchName
 					});
 				}
+				worktreeCreated = true;
 
 				// Branch config is shared by all worktrees, so this links the worktree's branch to the PR
 				await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequestModel, branchName);
+				if (await abortIfUntrusted()) {
+					return false;
+				}
+				return true;
 			}
 		);
+
+		if (!created) {
+			return;
+		}
 
 		// Ask user how they want to open the worktree (modal dialog)
 		const openInNewWindow = vscode.l10n.t('New Window');
@@ -138,6 +200,9 @@ export async function checkoutPRInWorktree(
 			openInCurrentWindow
 		);
 
+		if (await abortIfUntrusted()) {
+			return;
+		}
 		if (result === openInNewWindow) {
 			await commands.openFolder(worktreeUri, { forceNewWindow: true });
 		} else if (result === openInCurrentWindow) {

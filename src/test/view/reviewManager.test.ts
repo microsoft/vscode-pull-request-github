@@ -264,6 +264,55 @@ describe('ReviewManager polling', function () {
 		}
 	});
 
+	it('watches fork trust immediately after checkout while switch is still finishing', async function () {
+		const url = 'https://github.com/octocat/reponame';
+		const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+		const github = new MockGitHubRepository(remote, manager.credentialStore, new MockTelemetry(), sinon);
+		const item = new PullRequestBuilder().number(42)
+			.head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/fork/reponame'))).build();
+		const pr = new PullRequestModel(manager.credentialStore, telemetry, github, remote, convertRESTPullRequestToRawPullRequest(item, github));
+		const changes = new vscode.EventEmitter<void>();
+		sinon.stub(vscode.workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+		const trusted = sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
+		const warning = sinon.stub(vscode.window, 'showWarningMessage').resolves(undefined);
+		const cancellation = new vscode.CancellationTokenSource();
+		sinon.stub(vscode.window, 'withProgress').callsFake((_options, task) =>
+			task({ report: () => undefined }, cancellation.token));
+		await repository.createBranch('main', true);
+		sinon.stub(repository, 'status').resolves();
+		sinon.stub(manager, 'fetchAndCheckout').callsFake(async () => {
+			await repository.createBranch('pr/fork/42', true);
+		});
+		let switchedToMain!: () => void;
+		const recovered = new Promise<void>(resolve => switchedToMain = resolve);
+		const checkout = repository.checkout.bind(repository);
+		sinon.stub(repository, 'checkout').callsFake(async branch => {
+			await checkout(branch);
+			if (branch === 'main') {
+				switchedToMain();
+			}
+		});
+		let recoveredDuringSwitch = false;
+		sinon.stub(manager, 'fulfillPullRequestMissingInfo').callsFake(async () => {
+			trusted.resolves(false);
+			changes.fire();
+			await recovered;
+			recoveredDuringSwitch = warning.calledOnce && repository.state.HEAD?.name === 'main';
+		});
+		try {
+			await reviewManager.switch(pr);
+			assert.strictEqual(recoveredDuringSwitch, true);
+			assert.strictEqual(reviewManager.switchingToReviewMode, false);
+			assert.strictEqual(repository.state.HEAD?.name, 'main');
+		} finally {
+			cancellation.dispose();
+			changes.dispose();
+			manager.dispose();
+			pr.dispose();
+			github.dispose();
+		}
+	});
+
 	it('uses the explicitly checked out pull request for the checked out branch', async function () {
 		await repository.createBranch('feature', true, 'head-sha');
 		sinon.stub(manager, 'updateRepositories').resolves(true);

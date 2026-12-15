@@ -30,12 +30,15 @@ describe('checkoutPRInWorktree', () => {
 	let context: MockExtensionContext;
 	let credentialStore: CredentialStore;
 	let gitHubRepository: MockGitHubRepository;
-	let repository: MockRepository & Pick<Repository, 'createWorktree'>;
+	let repository: MockRepository & Pick<Repository, 'createWorktree' | 'deleteWorktree'>;
 	let cancellation: vscode.CancellationTokenSource;
 	let fetch: SinonStub;
 	let createWorktree: SinonStub;
+	let deleteWorktree: SinonStub;
 	let showSaveDialog: SinonStub;
+	let showInformation: SinonStub;
 	let requestTrust: SinonStub<[vscode.ResourceTrustRequestOptions], Thenable<boolean | undefined>>;
+	let isTrusted: SinonStub<[vscode.Uri], Thenable<boolean>>;
 	let showError: SinonStub;
 	let logError: SinonStub;
 	const worktreeUri = vscode.Uri.file('/worktrees/pr-42');
@@ -52,14 +55,16 @@ describe('checkoutPRInWorktree', () => {
 		gitHubRepository = new MockGitHubRepository(baseRemote, credentialStore, telemetry, sandbox);
 		cancellation = new vscode.CancellationTokenSource();
 		createWorktree = sandbox.stub().resolves();
-		repository = Object.assign(new MockRepository(), { createWorktree });
+		deleteWorktree = sandbox.stub().resolves();
+		repository = Object.assign(new MockRepository(), { createWorktree, deleteWorktree });
 		await repository.addRemote('origin', baseUrl);
 		fetch = sandbox.stub(repository, 'fetch').resolves();
 		showSaveDialog = sandbox.stub(vscode.window, 'showSaveDialog').resolves(worktreeUri);
 		sandbox.stub(vscode.window, 'withProgress').callsFake((_options, task) =>
 			task({ report: () => undefined }, cancellation.token));
-		sandbox.stub(vscode.window, 'showInformationMessage').resolves();
+		showInformation = sandbox.stub(vscode.window, 'showInformationMessage').resolves();
 		requestTrust = sandbox.stub(vscode.workspace, 'requestResourceTrust').resolves(true);
+		isTrusted = sandbox.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
 		showError = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
 		logError = sandbox.stub(Logger, 'error');
 	});
@@ -140,6 +145,98 @@ describe('checkoutPRInWorktree', () => {
 		assert.ok(addRemote.notCalled);
 		assert.ok(fetch.notCalled);
 		assert.ok(createWorktree.notCalled);
+	});
+
+	it('stops before adding a remote or fetching when fork trust is revoked during the location dialog', async () => {
+		showSaveDialog.callsFake(async () => {
+			isTrusted.resolves(false);
+			return worktreeUri;
+		});
+		const addRemote = sandbox.spy(repository, 'addRemote');
+
+		await checkout();
+
+		assert.ok(addRemote.notCalled);
+		assert.ok(fetch.notCalled);
+		assert.ok(createWorktree.notCalled);
+		assert.ok(deleteWorktree.notCalled);
+		assert.ok(showError.calledOnceWithExactly('Failed to create worktree: Pull request #42 is no longer trusted.'));
+	});
+
+	it('stops before creating the worktree and removes the PR fork remote when trust is revoked during fetch', async () => {
+		fetch.callsFake(async () => {
+			await repository.addRemote('manual-fork', 'git@github.com:contributor/repo');
+			isTrusted.resolves(false);
+		});
+
+		await checkout();
+
+		assert.ok(fetch.calledOnce);
+		assert.ok(createWorktree.notCalled);
+		assert.ok(deleteWorktree.notCalled);
+		assert.deepStrictEqual(repository.state.remotes.map(r => r.name), ['origin', 'manual-fork']);
+		assert.strictEqual(await getAssociatedPullRequest('pr/contributor/42'), '');
+		assert.ok(showError.calledOnceWithExactly('Failed to create worktree: Pull request #42 is no longer trusted.'));
+	});
+
+	it('removes the worktree and PR fork remote without prompting to open when trust is revoked during worktree creation', async () => {
+		createWorktree.callsFake(async () => {
+			isTrusted.resolves(false);
+		});
+
+		await checkout();
+
+		assert.ok(createWorktree.calledOnce);
+		assert.ok(deleteWorktree.calledOnceWithExactly(worktreeUri.fsPath, { force: true }));
+		assert.deepStrictEqual(repository.state.remotes.map(r => r.name), ['origin']);
+		assert.ok(showInformation.notCalled);
+		assert.ok(showError.calledOnceWithExactly('Pull request #42 is no longer trusted. The worktree was removed.'));
+	});
+
+	it('removes the worktree and does not open it when fork trust is revoked while choosing how to open it', async () => {
+		const openFolder = sandbox.stub(vscode.commands, 'executeCommand').callThrough().withArgs('vscode.openFolder').resolves();
+		showInformation.callsFake(async () => {
+			isTrusted.resolves(false);
+			return 'New Window';
+		});
+
+		await checkout();
+
+		assert.ok(createWorktree.calledOnce);
+		assert.ok(deleteWorktree.calledOnceWithExactly(worktreeUri.fsPath, { force: true }));
+		assert.deepStrictEqual(repository.state.remotes.map(r => r.name), ['origin']);
+		assert.ok(openFolder.notCalled);
+		assert.ok(showError.calledOnceWithExactly('Pull request #42 is no longer trusted. The worktree was removed.'));
+	});
+
+	it('removes the worktree even if the open dialog is dismissed after fork trust is revoked', async () => {
+		showInformation.callsFake(async () => {
+			isTrusted.resolves(false);
+			return undefined;
+		});
+
+		await checkout();
+
+		assert.ok(deleteWorktree.calledOnceWithExactly(worktreeUri.fsPath, { force: true }));
+		assert.deepStrictEqual(repository.state.remotes.map(r => r.name), ['origin']);
+		assert.ok(showError.calledOnceWithExactly('Pull request #42 is no longer trusted. The worktree was removed.'));
+	});
+
+	it('tells the user to remove the worktree manually if cleanup fails after fork trust is revoked', async () => {
+		const openFolder = sandbox.stub(vscode.commands, 'executeCommand').callThrough().withArgs('vscode.openFolder').resolves();
+		deleteWorktree.rejects(new Error('Permission denied'));
+		showInformation.callsFake(async () => {
+			isTrusted.resolves(false);
+			return 'Current Window';
+		});
+
+		await checkout();
+
+		assert.ok(openFolder.notCalled);
+		assert.ok(deleteWorktree.calledOnceWithExactly(worktreeUri.fsPath, { force: true }));
+		assert.ok(showError.calledOnceWithExactly(
+			`Pull request #42 is no longer trusted. Remove the worktree at ${worktreeUri.fsPath} manually.`,
+		));
 	});
 
 	it('reuses an existing fork remote regardless of its name or protocol', async () => {

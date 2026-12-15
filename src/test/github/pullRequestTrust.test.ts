@@ -162,6 +162,33 @@ describe('Pull request fork trust', () => {
 			assert.strictEqual(repo.state.HEAD?.name, 'main');
 		});
 
+		it('still switches to the default branch if a trust read fails during recovery', async () => {
+			const getBranch = repo.getBranch.bind(repo);
+			sandbox.stub(repo, 'getBranch').callsFake(async name => {
+				trusted.rejects(new Error('Trust service unavailable'));
+				return getBranch(name);
+			});
+			await revoke();
+			assert.ok(warning.calledOnce);
+			assert.strictEqual(repo.state.HEAD?.name, 'main');
+			assert.deepStrictEqual(repo.state.remotes.map(r => r.name), ['origin', 'fork', 'manual-fork']);
+			assert.ok(close.notCalled);
+		});
+
+		it('retries recovery on a later untrusted event if an earlier recovery did not leave the fork', async () => {
+			const checkout = sandbox.stub(repo, 'checkout').callThrough();
+			checkout.onFirstCall().rejects(new Error('Branch in use by another worktree'));
+			await revoke();
+			assert.ok(warning.calledOnce);
+			assert.strictEqual(repo.state.HEAD?.name, 'pr/fork/42');
+			assert.ok(close.calledOnce);
+
+			await revoke();
+			assert.ok(warning.calledTwice);
+			assert.strictEqual(repo.state.HEAD?.name, 'main');
+			assert.deepStrictEqual(repo.state.remotes.map(r => r.name), ['origin', 'manual-fork']);
+		});
+
 		it('does not switch or stash when trust is restored during the default branch lookup', async () => {
 			const getBranch = repo.getBranch.bind(repo);
 			sandbox.stub(repo, 'getBranch').callsFake(async name => {
@@ -243,6 +270,7 @@ describe('Pull request fork trust', () => {
 			assert.deepStrictEqual(repo.state.remotes.map(r => r.name), ['origin']);
 
 			trust.resolves(true);
+			trusted.resolves(true);
 			assert.ok(await confirmForkTrust(pr));
 			const fetch = sandbox.spy(repo, 'fetch');
 			const reconnect = sandbox.spy(repo, 'setBranchUpstream');

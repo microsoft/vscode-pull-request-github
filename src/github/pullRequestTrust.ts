@@ -71,6 +71,19 @@ export async function isPullRequestTrusted(pr: PullRequestModel): Promise<boolea
 	return head.equals(pr.base.repositoryCloneUrl) || await readTrust(forkUri(head)) === true;
 }
 
+export function getForkTrustUri(pr: PullRequestModel): vscode.Uri | undefined {
+	const head = pr.head?.repositoryCloneUrl;
+	if (!head || !isRepository(head) || !isRepository(pr.base?.repositoryCloneUrl) || head.equals(pr.base.repositoryCloneUrl)) {
+		return undefined;
+	}
+	return forkUri(head);
+}
+
+export async function isForkTrustRevoked(pr: PullRequestModel): Promise<boolean> {
+	const uri = getForkTrustUri(pr);
+	return !!uri && await readTrust(uri) === false;
+}
+
 async function readTrust(uri: vscode.Uri): Promise<boolean | undefined> {
 	try {
 		return await vscode.workspace.isResourceTrusted(uri);
@@ -95,22 +108,17 @@ export function watchForkTrust(pr: PullRequestModel, repository: Repository): vs
 	const stillOnBranch = () => branch === repository.state.HEAD?.name;
 	const stillCheckedOut = () => !disposed && stillOnBranch();
 	// Check on startup too: trust may have been revoked before the watcher was installed.
-	let trusted: boolean | undefined;
+	// Untrusted states are handled every time they're observed, since an earlier recovery attempt may not have left the fork.
 	const checkTrust = throttle(async () => {
 		if (!stillCheckedOut()) {
 			return;
 		}
 		const current = await readTrust(uri);
-		if (current === undefined || current === trusted || !stillCheckedOut()) {
-			return;
-		}
-		trusted = current;
-		if (trusted) {
+		if (current !== false || !stillCheckedOut()) {
 			return;
 		}
 		try {
 			if (await offerToRestoreTrust(head, pr.number)) {
-				trusted = true;
 				return;
 			}
 
@@ -188,8 +196,8 @@ async function leaveUntrustedBranch(pr: PullRequestModel, repository: Repository
 }
 
 async function switchToDefaultBranch(repository: Repository, target: string, number: number, uri: vscode.Uri, stillCheckedOut: () => boolean): Promise<void> {
-	// Trust can be restored in another window while Git is working. Check HEAD after each trust read.
-	if (await readTrust(uri) !== false || !stillCheckedOut()) {
+	// Trust can be restored in another window while Git is working. Only abort on an explicit true so read failures still leave the fork.
+	if (await readTrust(uri) === true || !stillCheckedOut()) {
 		return;
 	}
 	try {
@@ -201,13 +209,13 @@ async function switchToDefaultBranch(repository: Repository, target: string, num
 		if (!dirty || !repository.createStash || !stillCheckedOut()) {
 			throw error;
 		}
-		if (await readTrust(uri) !== false || !stillCheckedOut()) {
+		if (await readTrust(uri) === true || !stillCheckedOut()) {
 			return;
 		}
 		const message = vscode.l10n.t('Local changes from pull request #{0} after fork trust was revoked', number);
 		await repository.createStash({ message, includeUntracked: true });
 		vscode.window.showInformationMessage(vscode.l10n.t('Your local changes were saved in Git stash: {0}', message));
-		if (await readTrust(uri) !== false || !stillCheckedOut()) {
+		if (await readTrust(uri) === true || !stillCheckedOut()) {
 			return;
 		}
 		await repository.checkout(target);
