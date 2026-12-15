@@ -42,6 +42,7 @@ import {
 	StackUpdateEligibility,
 	updatePullRequestStack,
 } from './pullRequestStackUpdate';
+import { confirmForkTrust } from './pullRequestTrust';
 import { branchPicks, pickEmail, reviewersQuickPick } from './quickPicks';
 import type { RepositoriesManager } from './repositoriesManager';
 import { addressCommentsInSession, fixChecksInSession } from './sessionPrompts';
@@ -1244,6 +1245,10 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 
 	private async applyPatch(message: IRequestMessage<{ comment: IComment }>): Promise<void> {
 		try {
+			if (!await confirmForkTrust(this._item)) {
+				return this._replyMessage(message, {});
+			}
+
 			const comment = message.args.comment;
 			const regex = /```diff\n([\s\S]*)\n```/g;
 			const matches = regex.exec(comment.body);

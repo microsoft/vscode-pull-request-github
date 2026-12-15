@@ -20,6 +20,7 @@ import { CopilotRemoteAgentManager } from '../github/copilotRemoteAgent';
 import { CredentialStore } from '../github/credentials';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { PullRequestModel } from '../github/pullRequestModel';
+import { confirmForkTrust } from '../github/pullRequestTrust';
 import { RepositoriesManager } from '../github/repositoriesManager';
 import { NotificationsManager } from '../notifications/notificationsManager';
 
@@ -135,6 +136,10 @@ export class ReviewsManager extends Disposable {
 	}
 
 	async switchToPr(folderManager: FolderRepositoryManager, pullRequestModel: PullRequestModel, repository: Repository | undefined, isFromDescription: boolean) {
+		if (!await confirmForkTrust(pullRequestModel)) {
+			return;
+		}
+
 		// If we don't have a repository from the node, use the one from the folder manager
 		const repositoryToCheck = repository || folderManager.repository;
 

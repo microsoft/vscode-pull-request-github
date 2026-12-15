@@ -25,6 +25,7 @@ import { ReviewManager, ShowPullRequest } from '../../view/reviewManager';
 import { WebviewViewCoordinator } from '../../view/webviewViewCoordinator';
 import { FOCUS_REVIEW_MODE } from '../../constants';
 import { PullRequestBuilder } from '../builders/rest/pullRequestBuilder';
+import { RepositoryBuilder } from '../builders/rest/repoBuilder';
 import { MockPrsTreeModel } from '../mocks/mockPRsTreeModel';
 import { MockCommandRegistry } from '../mocks/mockCommandRegistry';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
@@ -228,6 +229,39 @@ describe('ReviewManager polling', function () {
 		await flushMicrotasks();
 
 		assert.strictEqual(updateStateStub.called, true, 'poll should refresh state when active PR may be stale');
+	});
+
+	it('checks fork trust when reopening a closed pull request branch outside review mode', async function () {
+		const url = 'https://github.com/octocat/reponame';
+		const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+		const github = new MockGitHubRepository(remote, manager.credentialStore, new MockTelemetry(), sinon);
+		const item = new PullRequestBuilder().state('closed')
+			.head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/fork/reponame'))).build();
+		const pr = new PullRequestModel(manager.credentialStore, telemetry, github, remote, convertRESTPullRequestToRawPullRequest(item, github));
+		await repository.createBranch('feature', true);
+		await PullRequestGitHelper.associateBranchWithPullRequest(repository, pr, 'feature');
+		const config = { ...vscode.workspace.getConfiguration('githubPullRequests') };
+		const disabled = { closed: false, merged: false };
+		sinon.stub(config, 'get').callThrough().withArgs('useReviewMode', disabled).returns(disabled);
+		sinon.stub(vscode.workspace, 'getConfiguration').callThrough().withArgs('githubPullRequests').returns(config);
+		sinon.stub(manager, 'updateRepositories').resolves(true);
+		sinon.stub(manager, 'getMatchingPullRequestMetadataFromGitHub').resolves(null);
+		sinon.stub(manager, 'resolvePullRequest').resolves(pr);
+		sinon.stub(github, 'hasBranch').resolves('main');
+		sinon.stub(vscode.commands, 'executeCommand').resolves();
+		sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(false);
+		sinon.stub(vscode.workspace, 'requestResourceTrust').resolves(true);
+		const warning = sinon.stub(vscode.window, 'showWarningMessage').resolvesArg(3);
+		try {
+			await reviewManager.updateState(true);
+			assert.strictEqual(manager.activePullRequest, undefined);
+			assert.ok(warning.calledOnce);
+			assert.ok(warning.firstCall.args[0].includes('github.com/fork/reponame'));
+		} finally {
+			manager.dispose();
+			pr.dispose();
+			github.dispose();
+		}
 	});
 
 	it('uses the explicitly checked out pull request for the checked out branch', async function () {

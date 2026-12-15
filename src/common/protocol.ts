@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
+import { GITHUB_DOT_COM_HOSTS } from './authentication';
 import Logger from './logger';
 import { resolve } from '../env/node/ssh';
 
@@ -27,6 +28,24 @@ export class Protocol {
 
 	public get nameWithOwner(): string {
 		return this.owner ? `${this.owner}/${this.repositoryName}` : this.repositoryName;
+	}
+
+	public get normalizedHost(): string {
+		const host = this.host.toLowerCase();
+		if (!host) {
+			return '';
+		}
+		if (GITHUB_DOT_COM_HOSTS.has(host)) {
+			return 'https://github.com';
+		}
+		if (this.url?.scheme !== 'http' && this.url?.scheme !== 'https') {
+			return `https://${host}`;
+		}
+
+		// A server can host multiple Enterprise deployments. Only the final two segments identify the repository.
+		const path = this.url.path.replace(/\/$/, '').split('/').slice(0, -2).join('/');
+		const port = this.url.authority.match(/:\d+$/)?.[0] ?? '';
+		return this.url.with({ authority: host + port, path, query: '', fragment: '' }).toString().replace(/\/$/, '');
 	}
 
 	public readonly url: vscode.Uri;
@@ -132,21 +151,21 @@ export class Protocol {
 			return this.url;
 		}
 
-		let scheme = 'https';
-		if (this.url && (this.url.scheme === 'http' || this.url.scheme === 'https')) {
-			scheme = this.url.scheme;
+		const normalizedHost = this.normalizedHost;
+		if (!normalizedHost) {
+			return;
 		}
 
 		try {
 			return vscode.Uri.parse(
-				`${scheme}://${this.host.toLocaleLowerCase()}/${this.nameWithOwner.toLocaleLowerCase()}`,
+				`${normalizedHost}/${this.nameWithOwner.toLowerCase()}`,
 			);
 		} catch (e) {
 			return;
 		}
 	}
 
-	toString(): string | undefined {
+	toString(type = this.type): string | undefined {
 		// based on Uri scheme for SSH https://tools.ietf.org/id/draft-salowey-secsh-uri-00.html#anchor1 and heuristics of how GitHub handles ssh url
 		// sshUri        = `ssh:`
 		//    - omitted
@@ -158,11 +177,11 @@ export class Protocol {
 		//   - port: omitted
 		// path-abempty  = <as specified in [RFC3986]>
 		//   - we use relative path here `${this.owner}/${this.repositoryName}`
-		if (this.type === ProtocolType.SSH) {
+		if (type === ProtocolType.SSH) {
 			return `git@${this.host}:${this.owner}/${this.repositoryName}`;
 		}
 
-		if (this.type === ProtocolType.GIT) {
+		if (type === ProtocolType.GIT) {
 			return `git://git@${this.host}:${this.owner}/${this.repositoryName}`;
 		}
 
@@ -205,6 +224,6 @@ export class Protocol {
 			return false;
 		}
 
-		return normalizeUri.toString().toLocaleLowerCase() === otherNormalizeUri.toString().toLocaleLowerCase();
+		return normalizeUri.toString().toLowerCase() === otherNormalizeUri.toString().toLowerCase();
 	}
 }

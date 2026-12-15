@@ -42,13 +42,14 @@
 		"tabInputMultiDiff",
 		"tokenInformation",
 		"treeItemMarkdownLabel",
-		"treeViewMarkdownMessage"
+		"treeViewMarkdownMessage",
+		"workspaceTrust"
 	],
 	"version": "0.188.0",
 	"publisher": "GitHub",
 	"engines": {
 		"node": ">=20",
-		"vscode": "^1.150.0"
+		"vscode": "^1.151.0"
 	},
 	"categories": [
 		"Other",

@@ -27,6 +27,7 @@ import { arrayFindIndexAsync, formatError, groupBy, uniqBy } from '../common/uti
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
 import { GHPRComment, GHPRCommentThread, TemporaryComment } from '../github/prComment';
 import { PullRequestOverviewPanel } from '../github/pullRequestOverview';
+import { isPullRequestTrusted } from '../github/pullRequestTrust';
 import {
 	CommentReactionHandler,
 	createVSCodeCommentThreadForReviewThread,
@@ -601,7 +602,8 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 					const pullBeforeCheckoutSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
 					const pullSetting = (pullBeforeCheckoutSetting === 'pull' || pullBeforeCheckoutSetting === 'pullAndMergeBase' || pullBeforeCheckoutSetting === 'pullAndUpdateBase' || pullBeforeCheckoutSetting === true)
 						&& (vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<'never' | 'prompt' | 'always'>(PULL_BRANCH, 'prompt') === 'always');
-					if (pullSetting) {
+					const active = this._folderRepoManager.activePullRequest;
+					if (pullSetting && await isPullRequestTrusted(active) && this._folderRepoManager.activePullRequest === active) {
 						try {
 							await this._repository.pull();
 							return this.getContentDiff(uri, fileName, false);

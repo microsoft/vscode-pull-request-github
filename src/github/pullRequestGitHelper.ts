@@ -12,8 +12,9 @@ import { sanitizeIssueTitle } from './utils';
 import { Branch, Repository } from '../api/api';
 import Logger from '../common/logger';
 import { Protocol } from '../common/protocol';
-import { parseRepositoryRemotesAsync, Remote } from '../common/remote';
+import { parseRemote, Remote, resolveGitUrl } from '../common/remote';
 import { PR_SETTINGS_NAMESPACE, PULL_PR_BRANCH_BEFORE_CHECKOUT, PULL_REQUEST_CHECKOUT_BRANCH_TITLE, PullPRBranchVariants } from '../common/settingKeys';
+import { formatError } from '../common/utils';
 
 const PullRequestRemoteMetadataKey = 'github-pr-remote';
 export const PullRequestMetadataKey = 'github-pr-owner-number';
@@ -45,39 +46,26 @@ export class PullRequestGitHelper {
 	static ID = 'PullRequestGitHelper';
 	private static readonly configUpdates = new WeakMap<Repository, Map<string, Promise<void>>>();
 
-	static async checkoutFromFork(
+	private static async checkoutFromFork(
 		repository: Repository,
 		pullRequest: PullRequestModel & IResolvedPullRequestModel,
-		remoteName: string | undefined,
 		progress: vscode.Progress<{ message?: string; increment?: number }>
 	) {
-		// the branch is from a fork
+		const head = pullRequest.head;
 		const localBranchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
-
-		// create remote for this fork
-		if (!remoteName) {
-			Logger.appendLine(
-				`Branch ${localBranchName} is from a fork. Create a remote first.`,
-				PullRequestGitHelper.ID,
-			);
-			progress.report({ message: vscode.l10n.t('Creating git remote for {0}', `${pullRequest.remote.owner}/${pullRequest.remote.repositoryName}`) });
-			remoteName = await PullRequestGitHelper.createRemote(
-				repository,
-				pullRequest.remote,
-				pullRequest.head.repositoryCloneUrl,
-			);
-		}
+		progress.report({ message: vscode.l10n.t('Preparing git remote for {0}', head.repositoryCloneUrl.nameWithOwner) });
+		const remoteName = await PullRequestGitHelper.createRemote(repository, pullRequest.remote, head.repositoryCloneUrl);
 
 		// fetch the branch
-		const ref = `${pullRequest.head.ref}:${localBranchName}`;
-		Logger.debug(`Fetch ${remoteName}/${pullRequest.head.ref}:${localBranchName} - start`, PullRequestGitHelper.ID);
+		const ref = `${head.ref}:${localBranchName}`;
+		Logger.debug(`Fetch ${remoteName}/${ref} - start`, PullRequestGitHelper.ID);
 		progress.report({ message: vscode.l10n.t('Fetching branch {0}', ref) });
 		await repository.fetch(remoteName, ref);
-		Logger.debug(`Fetch ${remoteName}/${pullRequest.head.ref}:${localBranchName} - done`, PullRequestGitHelper.ID);
+		Logger.debug(`Fetch ${remoteName}/${ref} - done`, PullRequestGitHelper.ID);
 		progress.report({ message: vscode.l10n.t('Checking out {0}', ref) });
 		await repository.checkout(localBranchName);
 		// set remote tracking branch for the local branch
-		await repository.setBranchUpstream(localBranchName, `refs/remotes/${remoteName}/${pullRequest.head.ref}`);
+		await repository.setBranchUpstream(localBranchName, `refs/remotes/${remoteName}/${head.ref}`);
 		await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequest, localBranchName);
 	}
 
@@ -87,17 +75,18 @@ export class PullRequestGitHelper {
 		pullRequest: PullRequestModel,
 		progress: vscode.Progress<{ message?: string; increment?: number }>
 	): Promise<void> {
-		if (!pullRequest.validatePullRequestModel('Checkout pull request failed')) {
+		if (!pullRequest.validatePullRequestModel() || await PullRequestGitHelper.checkoutExistingPullRequestBranch(repository, pullRequest, progress)) {
 			return;
 		}
 
-		const remote = PullRequestGitHelper.getHeadRemoteForPullRequest(remotes, pullRequest);
-		const isFork = pullRequest.head.repositoryCloneUrl.owner !== pullRequest.base.repositoryCloneUrl.owner;
-		if (!remote || isFork) {
-			return PullRequestGitHelper.checkoutFromFork(repository, pullRequest, remote && remote.remoteName, progress);
+		const head = pullRequest.head;
+		const remote = head.repositoryCloneUrl.equals(pullRequest.base.repositoryCloneUrl)
+			&& remotes.find(remote => remote.matchesRepository(head.repositoryCloneUrl));
+		if (!remote) {
+			return PullRequestGitHelper.checkoutFromFork(repository, pullRequest, progress);
 		}
 
-		const originalBranchName = pullRequest.head.ref;
+		const originalBranchName = head.ref;
 		const remoteName = remote.remoteName;
 		let branch: Branch;
 		let localBranchName = originalBranchName; // This will be the branch we actually checkout
@@ -179,53 +168,54 @@ export class PullRequestGitHelper {
 		await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequest, localBranchName);
 	}
 
-	static async checkoutExistingPullRequestBranch(repository: Repository, pullRequest: PullRequestModel, progress: vscode.Progress<{ message?: string; increment?: number }>) {
+	private static async checkoutExistingPullRequestBranch(repository: Repository, pullRequest: PullRequestModel & IResolvedPullRequestModel, progress: vscode.Progress<{ message?: string; increment?: number }>) {
 		const key = PullRequestGitHelper.buildPullRequestMetadata(pullRequest);
 		const configs = await repository.getConfigs();
 
-		const readConfig = (searchKey: string): string | undefined =>
-			configs.filter(({ key: k }) => searchKey === k).map(({ value }) => value)[0];
+		for (const config of configs) {
+			const branchName = config.value === key && PullRequestBranchRegex.exec(config.key)?.[1];
+			if (!branchName) {
+				continue;
+			}
+			const remote = configs.find(c => c.key === `branch.${branchName}.remote`)?.value;
+			const ref = configs.find(c => c.key === `branch.${branchName}.merge`)?.value;
+			if (!remote || !ref) {
+				// Removing a fork remote clears upstream settings but leaves the PR association and local commits.
+				const head = pullRequest.head;
+				if (head.repositoryCloneUrl.equals(pullRequest.base.repositoryCloneUrl)) {
+					continue;
+				}
+				const fork = await PullRequestGitHelper.createRemote(repository, pullRequest.remote, head.repositoryCloneUrl);
+				const upstream = `refs/remotes/${fork}/${head.ref}`;
+				progress.report({ message: vscode.l10n.t('Fetching branch {0}', head.ref) });
+				await repository.fetch(fork, `+refs/heads/${head.ref}:${upstream}`);
+				await repository.setBranchUpstream(branchName, upstream);
+			}
 
-		const branchInfos = configs
-			.map(config => {
-				const matches = PullRequestBranchRegex.exec(config.key);
-				return {
-					branch: matches && matches.length ? matches[1] : null,
-					value: config.value,
-				};
-			})
-			.filter(c => c.branch && c.value === key);
-
-		if (branchInfos && branchInfos.length) {
-			// let's immediately checkout to branchInfos[0].branch
-			const branchName = branchInfos[0].branch!;
 			progress.report({ message: vscode.l10n.t('Checking out branch {0}', branchName) });
 			await repository.checkout(branchName);
 
-			// respect the git setting to fetch before checkout
 			const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
-			if (settingValue === 'pull' || settingValue === 'pullAndMergeBase' || settingValue === 'pullAndUpdateBase' || settingValue === true) {
-				const remote = readConfig(`branch.${branchName}.remote`);
-				const ref = readConfig(`branch.${branchName}.merge`);
+			const shouldPull = settingValue === 'pull' || settingValue === 'pullAndMergeBase' || settingValue === 'pullAndUpdateBase' || settingValue === true;
+			if (shouldPull && remote && ref) {
 				progress.report({ message: vscode.l10n.t('Fetching branch {0}', branchName) });
 				await repository.fetch(remote, ref);
 			}
 
-			const branchStatus = await repository.getBranch(branchInfos[0].branch!);
+			const branchStatus = await repository.getBranch(branchName);
 			if (branchStatus.upstream === undefined) {
 				return false;
 			}
 
-			if (branchStatus.behind !== undefined && branchStatus.behind > 0 && branchStatus.ahead === 0) {
+			if (shouldPull && branchStatus.behind !== undefined && branchStatus.behind > 0 && branchStatus.ahead === 0) {
 				Logger.debug(`Pull from upstream`, PullRequestGitHelper.ID);
 				progress.report({ message: vscode.l10n.t('Pulling branch {0}', branchName) });
 				await repository.pull();
 			}
 
 			return true;
-		} else {
-			return false;
 		}
+		return false;
 	}
 
 	static async getBranchNRemoteForPullRequest(
@@ -416,23 +406,52 @@ export class PullRequestGitHelper {
 		return matchingMetadata;
 	}
 
+	private static async matchesFetchUrl(repository: Repository, fetchUrl: string, source: Protocol): Promise<boolean> {
+		const resolved = await resolveGitUrl(fetchUrl, repository);
+		return parseRemote('', resolved)?.matchesRepository(source) ?? false;
+	}
+
 	static async createRemote(repository: Repository, baseRemote: Remote, cloneUrl: Protocol) {
 		Logger.appendLine(`create remote for ${cloneUrl}.`, PullRequestGitHelper.ID);
 
-		const remotes = await parseRepositoryRemotesAsync(repository);
-		for (const remote of remotes) {
-			if (new Protocol(remote.url).equals(cloneUrl)) {
-				return remote.remoteName;
+		// A matching push URL does not mean this remote fetches from the approved repository.
+		for (const remote of repository.state.remotes) {
+			if (remote.fetchUrl && await PullRequestGitHelper.matchesFetchUrl(repository, remote.fetchUrl, cloneUrl)) {
+				return remote.name;
 			}
 		}
 
-		const remoteName = await PullRequestGitHelper.getUniqueRemoteName(repository, cloneUrl.owner);
-		cloneUrl.update({
-			type: baseRemote.gitProtocol.type,
-		});
-		await repository.addRemote(remoteName, cloneUrl.toString()!);
+		const remoteName = PullRequestGitHelper.getUniqueRemoteName(repository, cloneUrl.owner);
+		const transport = baseRemote.matchesServerUri(vscode.Uri.parse(cloneUrl.normalizedHost)) ? baseRemote.gitProtocol.type : cloneUrl.type;
+		const url = cloneUrl.toString(transport);
+		if (!url) {
+			throw new Error(vscode.l10n.t('Unable to determine the remote URL for {0}.', cloneUrl.nameWithOwner));
+		}
+		await repository.addRemote(remoteName, url);
 		await repository.setConfig(`remote.${remoteName}.${PullRequestRemoteMetadataKey}`, 'true');
 		return remoteName;
+	}
+
+	static async removePullRequestRemotes(repository: Repository, cloneUrl: Protocol, isRevoked: () => Promise<boolean>): Promise<void> {
+		for (const remote of [...repository.state.remotes]) {
+			const url = remote.fetchUrl ?? remote.pushUrl;
+			if (!url) {
+				continue;
+			}
+			try {
+				if (!await PullRequestGitHelper.matchesFetchUrl(repository, url, cloneUrl)
+					|| !await PullRequestGitHelper.isRemoteCreatedForPullRequest(repository, remote.name)) {
+					continue;
+				}
+				if (!await isRevoked()) {
+					return;
+				}
+				Logger.appendLine(`Removing pull request remote '${remote.name}'.`, PullRequestGitHelper.ID);
+				await repository.removeRemote(remote.name);
+			} catch (error) {
+				Logger.error(`Failed to remove pull request remote '${remote.name}': ${formatError(error)}`, PullRequestGitHelper.ID);
+			}
+		}
 	}
 
 	static async isRemoteCreatedForPullRequest(repository: Repository, remoteName: string) {
@@ -511,26 +530,17 @@ export class PullRequestGitHelper {
 		return result;
 	}
 
-	static async getUniqueRemoteName(repository: Repository, name: string) {
+	private static getUniqueRemoteName(repository: Repository, name: string) {
 		let uniqueName = name;
 		let number = 1;
-		const remotes = await parseRepositoryRemotesAsync(repository);
+		const remotes = repository.state.remotes;
 
 		// eslint-disable-next-line no-loop-func
-		while (remotes.find(e => e.remoteName === uniqueName)) {
+		while (remotes.some(e => e.name === uniqueName)) {
 			uniqueName = `${name}${number++}`;
 		}
 
 		return uniqueName;
-	}
-
-	static getHeadRemoteForPullRequest(
-		remotes: Remote[],
-		pullRequest: PullRequestModel & IResolvedPullRequestModel,
-	): Remote | undefined {
-		return remotes.find(
-			remote => remote.gitProtocol && (remote.gitProtocol.owner.toLowerCase() === pullRequest.head.repositoryCloneUrl.owner.toLowerCase()) && (remote.gitProtocol.repositoryName.toLowerCase() === pullRequest.head.repositoryCloneUrl.repositoryName.toLowerCase())
-		);
 	}
 
 	static async associateBranchWithPullRequest(
