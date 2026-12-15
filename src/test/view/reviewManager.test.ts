@@ -39,6 +39,7 @@ describe('ReviewManager polling', function () {
 	const POLL_MIN_INTERVAL_MS = 1000 * 60 * 5;
 	const POLL_MAX_INTERVAL_MS = 1000 * 60 * 30;
 	const POLL_BACKOFF_MULTIPLIER = 2;
+	const MAX_FOCUS_JITTER_MS = 60_000;
 
 	let sinon: SinonSandbox;
 	let clock: SinonFakeTimers;
@@ -52,13 +53,11 @@ describe('ReviewManager polling', function () {
 	let showPullRequest: ShowPullRequest;
 	let onDidChangeWindowStateCallback: ((state: vscode.WindowState) => unknown) | undefined;
 	let isWindowFocused: boolean;
-	let setTimeoutSpy: sinon.SinonSpy;
 
 	beforeEach(function () {
 		sinon = createSandbox();
 		clock = sinon.useFakeTimers();
 		MockCommandRegistry.install(sinon);
-		setTimeoutSpy = sinon.spy(global, 'setTimeout');
 
 		isWindowFocused = true;
 		sinon.stub(vscode.window, 'state').get(() => ({ focused: isWindowFocused } as vscode.WindowState));
@@ -113,22 +112,21 @@ describe('ReviewManager polling', function () {
 		await Promise.resolve();
 	}
 
-	function latestScheduledDelay(): number {
-		const delays = setTimeoutSpy.getCalls()
-			.map(call => call.args[1])
-			.filter((delay): delay is number => typeof delay === 'number');
-		assert.ok(delays.length > 0, 'expected at least one scheduled timer');
-		return delays[delays.length - 1];
+	async function assertNextPollIn(updateState: SinonStub, delay: number) {
+		const previousCalls = updateState.callCount;
+		clock.tick(delay - 1);
+		await flushMicrotasks();
+		assert.strictEqual(updateState.callCount, previousCalls, `unexpected poll before ${delay}ms`);
+		clock.tick(1);
+		await flushMicrotasks();
+		assert.strictEqual(updateState.callCount, previousCalls + 1, `expected one poll at ${delay}ms`);
 	}
 
 	it('backs off polling interval when no change is detected', async function () {
-		sinon.stub(reviewManager, 'updateState').resolves();
+		const updateState = sinon.stub(reviewManager, 'updateState').resolves();
 
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS);
-		clock.tick(POLL_MIN_INTERVAL_MS);
-		await flushMicrotasks();
-
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
 	});
 
 	it('clears account-specific review state on auth change', async function () {
@@ -160,63 +158,52 @@ describe('ReviewManager polling', function () {
 		// those to emulate an observable change.
 		const internal = reviewManager as unknown as { _prNumber?: number };
 		let pollCount = 0;
-		sinon.stub(reviewManager, 'updateState').callsFake(async () => {
+		const updateState = sinon.stub(reviewManager, 'updateState').callsFake(async () => {
 			pollCount++;
 			if (pollCount === 2) {
 				internal._prNumber = (internal._prNumber ?? 0) + 1;
 			}
 		});
 
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS);
-		clock.tick(POLL_MIN_INTERVAL_MS);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
-
-		clock.tick(POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS);
 	});
 
 	it('applies normal backoff on focus-triggered refresh when no change is detected', async function () {
-		const MAX_FOCUS_JITTER_MS = 60_000;
-		sinon.stub(reviewManager, 'updateState').resolves();
+		const updateState = sinon.stub(reviewManager, 'updateState').resolves();
 
-		clock.tick(POLL_MIN_INTERVAL_MS);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), Math.min(POLL_MAX_INTERVAL_MS, POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER));
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS);
 
 		isWindowFocused = false;
-		const callsBeforeSkip = setTimeoutSpy.callCount;
 		clock.tick(POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
 		await flushMicrotasks();
-		assert.strictEqual(setTimeoutSpy.callCount, callsBeforeSkip, 'no timer should be scheduled while unfocused after skip');
+		assert.ok(updateState.calledOnce, 'polling should pause while unfocused');
 
 		isWindowFocused = true;
-		onDidChangeWindowStateCallback!({ focused: true } as vscode.WindowState);
-		await flushMicrotasks();
-
-		// Focus schedules a jittered poll; advance past the max jitter to run it.
+		onDidChangeWindowStateCallback!(vscode.window.state);
 		clock.tick(MAX_FOCUS_JITTER_MS);
 		await flushMicrotasks();
+		assert.ok(updateState.calledTwice, 'focus should trigger a refresh');
 
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER * POLL_BACKOFF_MULTIPLIER);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER ** 2);
 	});
 
 	it('window focus triggers a one-off poll when there is no scheduled poll', async function () {
 		assert.ok(onDidChangeWindowStateCallback, 'window state listener should be registered');
-
-		sinon.stub(reviewManager, 'updateState').resolves();
+		const updateState = sinon.stub(reviewManager, 'updateState').resolves();
 
 		isWindowFocused = false;
-		const callsBeforeSkip = setTimeoutSpy.callCount;
 		clock.tick(POLL_MIN_INTERVAL_MS);
 		await flushMicrotasks();
-		assert.strictEqual(setTimeoutSpy.callCount, callsBeforeSkip, 'timer should not be rescheduled while unfocused');
+		assert.ok(updateState.notCalled, 'should not poll while unfocused');
 
-		onDidChangeWindowStateCallback!({ focused: true } as vscode.WindowState);
+		isWindowFocused = true;
+		onDidChangeWindowStateCallback(vscode.window.state);
+		onDidChangeWindowStateCallback(vscode.window.state);
+		clock.tick(MAX_FOCUS_JITTER_MS);
 		await flushMicrotasks();
-
-		assert.ok(setTimeoutSpy.callCount > callsBeforeSkip, 'focus should cause one-off refresh and schedule next poll');
+		assert.ok(updateState.calledOnce, 'repeated focus events should trigger only one poll');
 	});
 
 	it('polling refreshes state when active PR exists and new PR activity is detected', async function () {
@@ -513,19 +500,12 @@ describe('ReviewManager polling', function () {
 	});
 
 	it('caps backoff at the maximum interval', async function () {
-		sinon.stub(reviewManager, 'updateState').resolves();
+		const updateState = sinon.stub(reviewManager, 'updateState').resolves();
 
-		clock.tick(POLL_MIN_INTERVAL_MS);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * 2);
-
-		clock.tick(POLL_MIN_INTERVAL_MS * 2);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * 4);
-
-		clock.tick(POLL_MIN_INTERVAL_MS * 4);
-		await flushMicrotasks();
-		assert.strictEqual(latestScheduledDelay(), POLL_MIN_INTERVAL_MS * 6);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * 2);
+		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * 4);
+		await assertNextPollIn(updateState, POLL_MAX_INTERVAL_MS);
 	});
 
 	it('shows a deferred pull request reveal only once', async function () {
