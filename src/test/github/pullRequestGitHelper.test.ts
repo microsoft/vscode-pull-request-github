@@ -345,11 +345,10 @@ describe('PullRequestGitHelper', function () {
 	});
 
 	describe('checkoutFromFork', function () {
-		it('fetches, checks out, and configures a branch from a fork', async function () {
+		function createForkPullRequest() {
 			const url = 'git@github.com:owner/name.git';
 			const remote = new GitHubRemote('elsewhere', url, new Protocol(url), GitHubServerType.GitHubDotCom);
 			const gitHubRepository = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
-
 			const prItem = convertRESTPullRequestToRawPullRequest(
 				new PullRequestBuilder()
 					.number(100)
@@ -364,11 +363,18 @@ describe('PullRequestGitHelper', function () {
 					.build(),
 				gitHubRepository,
 			);
+			return {
+				remote,
+				pullRequest: new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem),
+			};
+		}
+
+		it('fetches, checks out, and configures a branch from a fork', async function () {
+			sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
+			const { remote, pullRequest } = createForkPullRequest();
 
 			repository.expectFetch('you', 'my-branch:pr/me/100');
 			repository.expectPull(true);
-
-			const pullRequest = new PullRequestModel(credentialStore, telemetry, gitHubRepository, remote, prItem);
 
 			await checkout(pullRequest, [remote]);
 
@@ -390,6 +396,55 @@ describe('PullRequestGitHelper', function () {
 				},
 			});
 			assert.strictEqual(await repository.getConfig('branch.pr/me/100.github-pr-owner-number'), 'owner#name#100');
+		});
+
+		it('stops before checking out and removes the PR fork remote when trust is revoked during fetch', async function () {
+			const trusted = sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
+			const { remote, pullRequest } = createForkPullRequest();
+			await repository.createBranch('main', true, 'main-sha');
+			const originalFetch = repository.fetch.bind(repository);
+			repository.expectFetch('you', 'my-branch:pr/me/100');
+			sinon.stub(repository, 'fetch').callsFake(async (r, ref) => {
+				await originalFetch(r, ref);
+				trusted.resolves(false);
+			});
+
+			await assert.rejects(checkout(pullRequest, [remote]), /Pull request #100 is no longer trusted\./);
+
+			assert.strictEqual(repository.state.HEAD?.name, 'main');
+			assert.deepStrictEqual(repository.state.remotes, []);
+			assert.strictEqual(await repository.getConfig('branch.pr/me/100.github-pr-owner-number'), '');
+			await assert.rejects(repository.getBranch('pr/me/100'));
+		});
+
+		it('associates the fork branch with the PR before setting upstream', async function () {
+			sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
+			const { remote, pullRequest } = createForkPullRequest();
+			repository.expectFetch('you', 'my-branch:pr/me/100');
+			sinon.stub(repository, 'setBranchUpstream').rejects(new Error('Git config failed'));
+
+			await assert.rejects(checkout(pullRequest, [remote]), /Git config failed/);
+
+			assert.strictEqual(repository.state.HEAD?.name, 'pr/me/100');
+			assert.strictEqual(await repository.getConfig('branch.pr/me/100.github-pr-owner-number'), 'owner#name#100');
+		});
+
+		it('stops before reconnecting an existing fork branch when trust is revoked during fetch', async function () {
+			const trusted = sinon.stub(vscode.workspace, 'isResourceTrusted').resolves(true);
+			const { remote, pullRequest } = createForkPullRequest();
+			await repository.createBranch('main', true, 'main-sha');
+			await repository.createBranch('pr/me/100', false, 'local-sha');
+			await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequest, 'pr/me/100');
+			sinon.stub(repository, 'fetch').callsFake(async () => {
+				trusted.resolves(false);
+			});
+			const setUpstream = sinon.spy(repository, 'setBranchUpstream');
+
+			await assert.rejects(checkout(pullRequest, [remote]), /Pull request #100 is no longer trusted\./);
+
+			assert.ok(setUpstream.notCalled);
+			assert.strictEqual(repository.state.HEAD?.name, 'main');
+			assert.deepStrictEqual(repository.state.remotes, []);
 		});
 	});
 

@@ -602,6 +602,11 @@ export function registerCommands(
 				return;
 			}
 
+			if (!await isPullRequestTrusted(pullRequest)) {
+				vscode.window.showErrorMessage(vscode.l10n.t('Unable to apply changes from pull request #{0}: the source repository is not trusted.', pullRequest.number));
+				return;
+			}
+
 			const tempFilePath = pathLib.join(
 				folderManager.repository.rootUri.fsPath,
 				'.git',
@@ -612,6 +617,10 @@ export function registerCommands(
 
 			await vscode.workspace.fs.writeFile(tempUri, encoder.encode(patch));
 			try {
+				if (!await isPullRequestTrusted(pullRequest)) {
+					vscode.window.showErrorMessage(vscode.l10n.t('Unable to apply changes from pull request #{0}: the source repository is not trusted.', pullRequest.number));
+					return;
+				}
 				await folderManager.repository.apply(tempFilePath, false);
 				task.report({ message: vscode.l10n.t('Successfully applied changes from pull request #{0}', pullRequest.number.toString()), increment: 100 });
 			} finally {
@@ -1767,9 +1776,15 @@ ${contents}
 	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.refreshChanges', _ => {
 			reviewsManager.reviewManagers.forEach(reviewManager => {
+				const folderManager = reposManager.folderManagers.find(m => m.repository === reviewManager.repository);
+				const active = folderManager?.activePullRequest;
+				const branch = reviewManager.repository.state.HEAD?.name;
+				// Without an active PR the checked-out branch may still belong to a fork whose trust can't be verified, so don't pull.
+				if (!folderManager || !active || !branch) {
+					return;
+				}
 				vscode.window.withProgress({ location: { viewId: 'prStatus:github' } }, async () => {
-					const active = reposManager.folderManagers.find(m => m.repository === reviewManager.repository)?.activePullRequest;
-					if (active && !await isPullRequestTrusted(active)) {
+					if (!await folderManager.canPullActivePullRequest(active, branch)) {
 						return;
 					}
 					await Promise.all([

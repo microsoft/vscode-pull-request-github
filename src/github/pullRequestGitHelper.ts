@@ -8,6 +8,7 @@
  */
 import * as vscode from 'vscode';
 import { IResolvedPullRequestModel, PullRequestModel } from './pullRequestModel';
+import { isForkTrustRevoked, isPullRequestTrusted } from './pullRequestTrust';
 import { sanitizeIssueTitle } from './utils';
 import { Branch, Repository } from '../api/api';
 import Logger from '../common/logger';
@@ -46,11 +47,29 @@ export class PullRequestGitHelper {
 	static ID = 'PullRequestGitHelper';
 	private static readonly configUpdates = new WeakMap<Repository, Map<string, Promise<void>>>();
 
+	private static async ensurePullRequestTrusted(
+		repository: Repository,
+		pullRequest: PullRequestModel & IResolvedPullRequestModel,
+	): Promise<void> {
+		if (await isPullRequestTrusted(pullRequest)) {
+			return;
+		}
+		if (!pullRequest.head.repositoryCloneUrl.equals(pullRequest.base.repositoryCloneUrl)) {
+			await PullRequestGitHelper.removePullRequestRemotes(
+				repository,
+				pullRequest.head.repositoryCloneUrl,
+				() => isForkTrustRevoked(pullRequest),
+			);
+		}
+		throw new Error(vscode.l10n.t('Pull request #{0} is no longer trusted.', pullRequest.number));
+	}
+
 	private static async checkoutFromFork(
 		repository: Repository,
 		pullRequest: PullRequestModel & IResolvedPullRequestModel,
 		progress: vscode.Progress<{ message?: string; increment?: number }>
 	) {
+		await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
 		const head = pullRequest.head;
 		const localBranchName = await PullRequestGitHelper.calculateUniqueBranchNameForPR(repository, pullRequest);
 		progress.report({ message: vscode.l10n.t('Preparing git remote for {0}', head.repositoryCloneUrl.nameWithOwner) });
@@ -62,11 +81,24 @@ export class PullRequestGitHelper {
 		progress.report({ message: vscode.l10n.t('Fetching branch {0}', ref) });
 		await repository.fetch(remoteName, ref);
 		Logger.debug(`Fetch ${remoteName}/${ref} - done`, PullRequestGitHelper.ID);
+
+		try {
+			await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
+		} catch (error) {
+			try {
+				await repository.deleteBranch(localBranchName, true);
+			} catch {
+				// Ignore cleanup errors when removing the unchecked-out branch.
+			}
+			throw error;
+		}
+
+		// Associate the PR before checkout so a setBranchUpstream failure still leaves the branch recognizable for trust watching.
+		await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequest, localBranchName);
 		progress.report({ message: vscode.l10n.t('Checking out {0}', ref) });
 		await repository.checkout(localBranchName);
 		// set remote tracking branch for the local branch
 		await repository.setBranchUpstream(localBranchName, `refs/remotes/${remoteName}/${head.ref}`);
-		await PullRequestGitHelper.associateBranchWithPullRequest(repository, pullRequest, localBranchName);
 	}
 
 	static async fetchAndCheckout(
@@ -185,19 +217,22 @@ export class PullRequestGitHelper {
 				if (head.repositoryCloneUrl.equals(pullRequest.base.repositoryCloneUrl)) {
 					continue;
 				}
+				await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
 				const fork = await PullRequestGitHelper.createRemote(repository, pullRequest.remote, head.repositoryCloneUrl);
 				const upstream = `refs/remotes/${fork}/${head.ref}`;
 				progress.report({ message: vscode.l10n.t('Fetching branch {0}', head.ref) });
 				await repository.fetch(fork, `+refs/heads/${head.ref}:${upstream}`);
+				await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
 				await repository.setBranchUpstream(branchName, upstream);
 			}
 
+			await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
 			progress.report({ message: vscode.l10n.t('Checking out branch {0}', branchName) });
 			await repository.checkout(branchName);
 
 			const settingValue = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<PullPRBranchVariants>(PULL_PR_BRANCH_BEFORE_CHECKOUT, 'pull');
 			const shouldPull = settingValue === 'pull' || settingValue === 'pullAndMergeBase' || settingValue === 'pullAndUpdateBase' || settingValue === true;
-			if (shouldPull && remote && ref) {
+			if (shouldPull && remote && ref && await PullRequestGitHelper.matchesUpstreamRemote(repository, remote, pullRequest.head.repositoryCloneUrl)) {
 				progress.report({ message: vscode.l10n.t('Fetching branch {0}', branchName) });
 				await repository.fetch(remote, ref);
 			}
@@ -208,6 +243,13 @@ export class PullRequestGitHelper {
 			}
 
 			if (shouldPull && branchStatus.behind !== undefined && branchStatus.behind > 0 && branchStatus.ahead === 0) {
+				if (!await PullRequestGitHelper.matchesUpstreamRemote(repository, branchStatus.upstream.remote, pullRequest.head.repositoryCloneUrl)) {
+					return true;
+				}
+				await PullRequestGitHelper.ensurePullRequestTrusted(repository, pullRequest);
+				if (repository.state.HEAD?.name !== branchName) {
+					return true;
+				}
 				Logger.debug(`Pull from upstream`, PullRequestGitHelper.ID);
 				progress.report({ message: vscode.l10n.t('Pulling branch {0}', branchName) });
 				await repository.pull();
@@ -406,7 +448,20 @@ export class PullRequestGitHelper {
 		return matchingMetadata;
 	}
 
-	private static async matchesFetchUrl(repository: Repository, fetchUrl: string, source: Protocol): Promise<boolean> {
+	static getUpstreamFetchUrl(repository: Repository, upstreamRemote: string | undefined): string | undefined {
+		if (!upstreamRemote) {
+			return undefined;
+		}
+		const configuredRemote = repository.state.remotes.find(remote => remote.name === upstreamRemote);
+		return configuredRemote ? configuredRemote.fetchUrl : upstreamRemote;
+	}
+
+	static async matchesUpstreamRemote(repository: Repository, upstreamRemote: string | undefined, source: Protocol): Promise<boolean> {
+		const fetchUrl = PullRequestGitHelper.getUpstreamFetchUrl(repository, upstreamRemote);
+		return !!fetchUrl && PullRequestGitHelper.matchesFetchUrl(repository, fetchUrl, source);
+	}
+
+	static async matchesFetchUrl(repository: Repository, fetchUrl: string, source: Protocol): Promise<boolean> {
 		const resolved = await resolveGitUrl(fetchUrl, repository);
 		return parseRemote('', resolved)?.matchesRepository(source) ?? false;
 	}
