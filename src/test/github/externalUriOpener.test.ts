@@ -7,6 +7,7 @@ import { default as assert } from 'assert';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 import * as vscode from 'vscode';
 import { RemoteOnlyRepository } from '../../api/remoteOnlyRepository';
+import { parseGitHubResourceUri, toGitHubResourceUri } from '../../common/externalUri';
 import { CredentialStore } from '../../github/credentials';
 import { registerGitHubIssueOrPullRequestExternalUriOpener } from '../../github/externalUriOpener';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
@@ -48,6 +49,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
+		sandbox.stub(vscode.window, 'registerCustomEditorProvider').returns(new vscode.Disposable(() => undefined));
 		let finishResolveIssue!: (issue: undefined) => void;
 		const pendingIssue = new Promise<undefined>(resolve => finishResolveIssue = resolve);
 		const resolveIssue = sandbox.stub(FolderRepositoryManager.prototype, 'resolveIssue').callsFake(function (this: FolderRepositoryManager) {
@@ -106,6 +108,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 			opener = value;
 			return new vscode.Disposable(() => undefined);
 		});
+		sandbox.stub(vscode.window, 'registerCustomEditorProvider').returns(new vscode.Disposable(() => undefined));
 		const resolvePullRequest = sandbox.stub(FolderRepositoryManager.prototype, 'resolvePullRequest').callsFake(async function (this: FolderRepositoryManager) {
 			assert.ok(this.repository instanceof RemoteOnlyRepository);
 			return undefined;
@@ -143,6 +146,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 			const uri = vscode.Uri.parse(`https://github.com/aaa/bbb/${kind === 'pullRequest' ? 'pull' : 'issues'}/1000`);
 			let context: MockExtensionContext;
 			let opener: OpenerWithOpenExternalUri;
+			let customEditorProvider: vscode.CustomReadonlyEditorProvider | undefined;
 			let cancellation: vscode.CancellationTokenSource;
 			let resolveModel: (model: undefined) => void;
 			let rejectModel: (error: Error) => void;
@@ -162,6 +166,12 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 				sandbox.stub(vscode.window, 'registerExternalUriOpener').callsFake((_id, value) => {
 					assertHasOpenExternalUri(value);
 					opener = value;
+					return new vscode.Disposable(() => undefined);
+				});
+				sandbox.stub(vscode.window, 'registerCustomEditorProvider').callsFake((viewType, provider) => {
+					if (viewType === panel.viewType) {
+						customEditorProvider = provider as vscode.CustomReadonlyEditorProvider;
+					}
 					return new vscode.Disposable(() => undefined);
 				});
 				context.subscriptions.push(registerGitHubIssueOrPullRequestExternalUriOpener(context, resolver, telemetry));
@@ -299,6 +309,33 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 
 				assert.strictEqual(showError.firstCall.args[0], 'Item lookup failed');
 				assert.strictEqual(panel.findPanel('aaa', 'bbb', 1000), undefined);
+			});
+
+			it('returns targetUri from canOpenExternalUri and resolves it in the custom editor provider', async () => {
+				const match = await opener.canOpenExternalUri(uri, cancellation.token);
+				const expectedScheme = kind === 'pullRequest' ? 'github-pr' : 'github-issue';
+				const expectedTargetUri = toGitHubResourceUri({ kind, owner: 'aaa', repo: 'bbb', number: 1000 });
+				assert.ok(typeof match === 'object' && match !== null);
+				assert.strictEqual(match.priority, vscode.ExternalUriOpenerPriority.Preferred);
+				assert.strictEqual(match.targetUri?.toString(), expectedTargetUri.toString());
+				assert.deepStrictEqual(parseGitHubResourceUri(match.targetUri!), { kind, owner: 'aaa', repo: 'bbb', number: 1000 });
+				assert.strictEqual(match.targetUri?.scheme, expectedScheme);
+
+				assert.ok(customEditorProvider);
+				const doc = await customEditorProvider.openCustomDocument(match.targetUri!, { backupId: undefined, untitledDocumentData: undefined }, cancellation.token);
+				const webviewPanel = vscode.window.createWebviewPanel(panel.viewType, '', vscode.ViewColumn.One, {});
+				try {
+					await customEditorProvider.resolveCustomEditor(doc, webviewPanel, cancellation.token);
+					assert.strictEqual(webviewPanel.webview.options.enableScripts, true);
+					assert.strictEqual(webviewPanel.title, '#1000');
+					assert.ok(panel.findPanel('aaa', 'bbb', 1000));
+					sandbox.assert.calledOnce(resolveModelStub);
+				} finally {
+					cancellation.cancel();
+					resolveModel(undefined);
+					webviewPanel.dispose();
+					doc.dispose();
+				}
 			});
 		});
 	}

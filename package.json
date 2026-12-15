@@ -70,6 +70,8 @@
 		"onFileSystem:review",
 		"onWebviewPanel:IssueOverview",
 		"onWebviewPanel:PullRequestOverview",
+		"onCustomEditor:IssueOverview",
+		"onCustomEditor:PullRequestOverview",
 		"onChatContextProvider:githubpr",
 		"onChatContextProvider:githubissue"
 	],
@@ -86,6 +88,28 @@
 		}
 	},
 	"contributes": {
+		"customEditors": [
+			{
+				"viewType": "PullRequestOverview",
+				"displayName": "GitHub Pull Request",
+				"selector": [
+					{
+						"filenamePattern": "github-pr:/**"
+					}
+				],
+				"priority": "default"
+			},
+			{
+				"viewType": "IssueOverview",
+				"displayName": "GitHub Issue",
+				"selector": [
+					{
+						"filenamePattern": "github-issue:/**"
+					}
+				],
+				"priority": "default"
+			}
+		],
 		"chatContext": [
 			{
 				"id": "githubpr",
@@ -2181,7 +2205,7 @@
 				"key": "ctrl+r",
 				"mac": "cmd+r",
 				"command": "pr.refreshDescription",
-				"when": "(activeWebviewPanelId == 'PullRequestOverview') && !isSessionsWindow"
+				"when": "(activeWebviewPanelId == 'PullRequestOverview' || activeCustomEditorId == 'PullRequestOverview') && !isSessionsWindow"
 			},
 			{
 				"key": "shift+alt+r",
@@ -3381,7 +3405,7 @@
 				{
 					"command": "pr.openPullRequestOnGitHub",
 					"group": "navigation",
-					"when": "(activeWebviewPanelId == 'PullRequestOverview') && !isSessionsWindow"
+					"when": "(activeWebviewPanelId == 'PullRequestOverview' || activeCustomEditorId == 'PullRequestOverview') && !isSessionsWindow"
 				},
 				{
 					"command": "review.openFile",

@@ -34,6 +34,7 @@ describe('OverviewRestorer', function () {
 		folderRepositoryManagerResolver = new FolderRepositoryManagerResolver(context, repositoriesManager, telemetry);
 		sandbox.stub(vscode.window, 'registerWebviewPanelSerializer').returns({ dispose() { } });
 		sandbox.stub(vscode.window, 'registerExternalUriOpener').returns({ dispose() { } });
+		sandbox.stub(vscode.window, 'registerCustomEditorProvider').returns({ dispose() { } });
 		sandbox.stub(credentialStore, 'isAnyAuthenticated').returns(true);
 		restorer = new OverviewRestorer(telemetry, context, credentialStore, folderRepositoryManagerResolver);
 	});
