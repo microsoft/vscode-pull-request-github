@@ -32,6 +32,7 @@ import { openIssueOrPullRequestOnGitHub } from './github/openOnGitHub';
 import { GHPRComment, GHPRCommentThread, TemporaryComment } from './github/prComment';
 import { PullRequestModel } from './github/pullRequestModel';
 import { PullRequestOverviewPanel } from './github/pullRequestOverview';
+import { confirmForkTrust, isPullRequestTrusted } from './github/pullRequestTrust';
 import { chooseItem } from './github/quickPicks';
 import { RepositoriesManager } from './github/repositoriesManager';
 import { codespacesPrLink, getIssuesUrl, getPullsUrl, isInCodespaces, ISSUE_OR_URL_EXPRESSION, parseIssueExpressionOutput, vscodeDevPrLink, vscodeDevPrLinkFromUrl } from './github/utils';
@@ -580,7 +581,18 @@ export function registerCommands(
 		return { folderManager, pr };
 	};
 
-	const applyPullRequestChanges = async (task: vscode.Progress<{ message?: string; increment?: number; }>, folderManager: FolderRepositoryManager, pullRequest: PullRequestModel): Promise<void> => {
+	const applyPullRequestChanges = async (folderManager: FolderRepositoryManager, pullRequest: PullRequestModel): Promise<void> => {
+		if (!await confirmForkTrust(pullRequest)) {
+			return;
+		}
+
+		await vscode.window.withProgress({
+			location: vscode.ProgressLocation.Notification,
+			title: vscode.l10n.t('Applying changes from pull request #{0}', pullRequest.number),
+		}, task => applyPatch(task, folderManager, pullRequest));
+	};
+
+	const applyPatch = async (task: vscode.Progress<{ message?: string; increment?: number }>, folderManager: FolderRepositoryManager, pullRequest: PullRequestModel): Promise<void> => {
 		let patch: string | undefined;
 		try {
 			patch = await pullRequest.getPatch();
@@ -693,7 +705,7 @@ export function registerCommands(
 		return { ctx: ctxOrArgs, metadata: metadataArg };
 	}
 
-	async function resolvePrFromChat(ctx: { path: string }, metadata: SessionMetadata | undefined): Promise<{ folderManager: FolderRepositoryManager; pullRequest: PullRequestModel; prNumber: number } | undefined> {
+	async function resolvePrFromChat(ctx: { path: string }, metadata: SessionMetadata | undefined): Promise<{ folderManager: FolderRepositoryManager; pullRequest: PullRequestModel } | undefined> {
 		const prNumber = prNumberFromUriPath(ctx.path);
 		if (!prNumber) {
 			return undefined;
@@ -707,7 +719,7 @@ export function registerCommands(
 		if (!pullRequest) {
 			return undefined;
 		}
-		return { folderManager, pullRequest, prNumber };
+		return { folderManager, pullRequest };
 	}
 
 	context.subscriptions.push(vscode.commands.registerCommand('pr.checkoutFromChat', async (ctxOrArgs: ChatCommandArgs, metadataArg?: SessionMetadata) => {
@@ -747,16 +759,7 @@ export function registerCommands(
 			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to find pull request from chat context.'));
 		}
 
-		await vscode.window.withProgress(
-			{
-				location: vscode.ProgressLocation.Notification,
-				title: vscode.l10n.t('Applying changes from pull request #{0}', resolved.prNumber.toString()),
-				cancellable: false
-			},
-			async (task) => {
-				task.report({ increment: 30 });
-				return applyPullRequestChanges(task, resolved.folderManager, resolved.pullRequest);
-			});
+		return applyPullRequestChanges(resolved.folderManager, resolved.pullRequest);
 	}));
 
 	context.subscriptions.push(vscode.commands.registerCommand('pr.applyChangesFromDescription', async (ctx: BaseContext | undefined) => {
@@ -764,22 +767,11 @@ export function registerCommands(
 			return vscode.window.showErrorMessage(vscode.l10n.t('No pull request context provided for applying changes.'));
 		}
 
-		await vscode.window.withProgress(
-			{
-				location: vscode.ProgressLocation.Notification,
-				title: vscode.l10n.t('Applying changes from pull request'),
-				cancellable: false
-			},
-			async (task) => {
-				task.report({ increment: 30 });
-
-				const resolved = await resolvePr(ctx);
-				if (!resolved) {
-					return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for applying changes.'));
-				}
-				return applyPullRequestChanges(task, resolved.folderManager, resolved.pr);
-			}
-		);
+		const resolved = await resolvePr(ctx);
+		if (!resolved) {
+			return vscode.window.showErrorMessage(vscode.l10n.t('Unable to resolve pull request for applying changes.'));
+		}
+		return applyPullRequestChanges(resolved.folderManager, resolved.pr);
 	}));
 
 	context.subscriptions.push(
@@ -857,7 +849,7 @@ export function registerCommands(
 		if (prModel && !isCheckingOutFromReadonlyFile) {
 			isCheckingOutFromReadonlyFile = true;
 			try {
-				await ReviewManager.getReviewManagerForFolderManager(reviewsManager.reviewManagers, folderManager)?.switch(prModel);
+				await reviewsManager.switchToPr(folderManager, prModel, folderManager.repository, false);
 			} catch (e) {
 				vscode.window.showErrorMessage(vscode.l10n.t('Unable to check out pull request from read-only file: {0}', e instanceof Error ? e.message : 'unknown'));
 			}
@@ -1776,6 +1768,10 @@ ${contents}
 		vscode.commands.registerCommand('pr.refreshChanges', _ => {
 			reviewsManager.reviewManagers.forEach(reviewManager => {
 				vscode.window.withProgress({ location: { viewId: 'prStatus:github' } }, async () => {
+					const active = reposManager.folderManagers.find(m => m.repository === reviewManager.repository)?.activePullRequest;
+					if (active && !await isPullRequestTrusted(active)) {
+						return;
+					}
 					await Promise.all([
 						reviewManager.repository.pull(false),
 						reviewManager.updateComments()
@@ -2086,7 +2082,7 @@ ${contents}
 				}
 
 				if (prModel) {
-					return ReviewManager.getReviewManagerForFolderManager(reviewsManager.reviewManagers, githubRepo.manager)?.switch(prModel);
+					return reviewsManager.switchToPr(githubRepo.manager, prModel, githubRepo.manager.repository, false);
 				}
 			} catch (e) {
 				vscode.window.showErrorMessage(vscode.l10n.t('Failed to fetch pull requests: {0}', formatError(e)));

@@ -35,6 +35,7 @@ describe('checkoutPRInWorktree', () => {
 	let fetch: SinonStub;
 	let createWorktree: SinonStub;
 	let showSaveDialog: SinonStub;
+	let requestTrust: SinonStub<[vscode.ResourceTrustRequestOptions], Thenable<boolean | undefined>>;
 	let showError: SinonStub;
 	let logError: SinonStub;
 	const worktreeUri = vscode.Uri.file('/worktrees/pr-42');
@@ -58,6 +59,7 @@ describe('checkoutPRInWorktree', () => {
 		sandbox.stub(vscode.window, 'withProgress').callsFake((_options, task) =>
 			task({ report: () => undefined }, cancellation.token));
 		sandbox.stub(vscode.window, 'showInformationMessage').resolves();
+		requestTrust = sandbox.stub(vscode.workspace, 'requestResourceTrust').resolves(true);
 		showError = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
 		logError = sandbox.stub(Logger, 'error');
 	});
@@ -70,10 +72,10 @@ describe('checkoutPRInWorktree', () => {
 		sandbox.restore();
 	});
 
-	function createPullRequest(headRef = 'feature', headCloneUrl = forkUrl): PullRequestModel {
+	function createPullRequest(headRef = 'feature', headCloneUrl = forkUrl, number = 42): PullRequestModel {
 		const item = convertRESTPullRequestToRawPullRequest(
 			new PullRequestBuilder()
-				.number(42)
+				.number(number)
 				.user(u => u.login('contributor'))
 				.base(b => b.repo((r: RepositoryBuilder) => r.clone_url(baseUrl)))
 				.head(h => h.ref(headRef).repo((r: RepositoryBuilder) => r.clone_url(headCloneUrl)))
@@ -94,6 +96,10 @@ describe('checkoutPRInWorktree', () => {
 	it('creates a fork remote using the base protocol and checks out its branch', async () => {
 		await checkout();
 
+		assert.ok(requestTrust.calledOnce);
+		const { uri, message } = requestTrust.firstCall.args[0];
+		assert.strictEqual(uri.toString(), 'vscode-vfs://github/contributor/repo');
+		assert.ok(message?.includes('contributor/repo'));
 		assert.ok(fetch.calledOnceWithExactly({ remote: 'contributor', ref: '+refs/heads/feature:refs/remotes/contributor/feature' }));
 		assert.strictEqual(repository.state.remotes[1].fetchUrl, 'git@github.com:contributor/repo');
 		assert.strictEqual(await repository.getConfig('remote.contributor.github-pr-remote'), 'true');
@@ -106,7 +112,38 @@ describe('checkoutPRInWorktree', () => {
 		assert.ok(showError.notCalled);
 	});
 
+	it('requests the same repository trust for different branches and pull requests from a fork', async () => {
+		showSaveDialog.resolves(undefined);
+		await checkout();
+		await checkout(createPullRequest('other-branch', 'git@github.com:contributor/repo.git', 43));
+
+		assert.ok(requestTrust.calledTwice);
+		assert.strictEqual(requestTrust.firstCall.args[0].uri.toString(), requestTrust.secondCall.args[0].uri.toString());
+	});
+
+	it('keeps the Enterprise instance, port and deployment path in the fork trust URI', async () => {
+		await checkout(createPullRequest('feature', 'https://host.example:8443/deployment/contributor/repo.git'));
+
+		assert.strictEqual(requestTrust.firstCall.args[0].uri.toString(), 'https://host.example:8443/deployment/contributor/repo');
+		assert.strictEqual(repository.state.remotes[1].fetchUrl, requestTrust.firstCall.args[0].uri.toString());
+	});
+
+	it('stops before choosing a location or changing git state when fork trust is dismissed', async () => {
+		requestTrust.resolves(undefined);
+		const addRemote = sandbox.spy(repository, 'addRemote');
+
+		await checkout(createPullRequest('feature', 'https://github.com/upstream/other-repo.git'));
+
+		assert.ok(requestTrust.calledOnce);
+		assert.strictEqual(requestTrust.firstCall.args[0].uri.toString(), 'vscode-vfs://github/upstream/other-repo');
+		assert.ok(showSaveDialog.notCalled);
+		assert.ok(addRemote.notCalled);
+		assert.ok(fetch.notCalled);
+		assert.ok(createWorktree.notCalled);
+	});
+
 	it('reuses an existing fork remote regardless of its name or protocol', async () => {
+		await repository.addRemote('push-only-match', 'https://github.com/another/repo.git', forkUrl);
 		await repository.addRemote('existing-fork', 'git@github.com:contributor/repo.git');
 		const addRemote = sandbox.spy(repository, 'addRemote');
 
@@ -154,6 +191,7 @@ describe('checkoutPRInWorktree', () => {
 
 		await checkout(createPullRequest('feature', 'https://github.com/upstream/repo.git'));
 
+		assert.ok(requestTrust.notCalled);
 		assert.ok(addRemote.notCalled);
 		assert.ok(fetch.calledOnceWithExactly({ remote: 'origin', ref: '+refs/heads/feature:refs/remotes/origin/feature' }));
 		assert.ok(createWorktree.calledOnceWithExactly({

@@ -5,6 +5,8 @@
 
 import * as vscode from 'vscode';
 
+export const GITHUB_DOT_COM_HOSTS: ReadonlySet<string> = new Set(['github.com', 'ssh.github.com']);
+
 export enum GitHubServerType {
 	None,
 	GitHubDotCom,

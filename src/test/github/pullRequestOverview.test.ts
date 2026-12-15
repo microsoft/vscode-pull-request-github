@@ -3648,6 +3648,22 @@ describe('PullRequestOverview', function () {
 			});
 		}
 
+		it('replies without writing or applying the comment patch when fork trust is denied', async function () {
+			model.head = new GitHubRef('feature', 'other:feature', 'sha', 'https://github.com/other/repo', 'other', 'repo', false);
+			const trust = sinon.stub(vscode.workspace, 'requestResourceTrust').resolves(false);
+			const write = sinon.stub().resolves();
+			sinon.stub(vscode.workspace, 'fs').value({ ...vscode.workspace.fs, writeFile: write });
+			const apply = sinon.stub(pullRequestManager.repository, 'apply').resolves();
+			const message = { req: 'patch', command: 'pr.apply-patch', args: { comment: { id: 100, body: '```diff\n+change\n```' } } };
+
+			await panel._onDidReceiveMessage(message);
+
+			sinon.assert.calledOnce(trust);
+			sinon.assert.notCalled(write);
+			sinon.assert.notCalled(apply);
+			assert(reply.calledOnceWithExactly(message, {}));
+		});
+
 		const failures: { command: string; args?: unknown; arrange: (error: Error) => void }[] = [
 			{ command: 'pr.close', arrange: error => sinon.stub(model, 'close').rejects(error) },
 			{ command: 'pr.re-request-review', args: 'reviewer-id', arrange: error => sinon.stub(model, 'requestReview').rejects(error) },

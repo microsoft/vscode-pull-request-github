@@ -4,14 +4,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { AuthProvider, GitHubServerType } from './authentication';
+import { AuthProvider, GITHUB_DOT_COM_HOSTS, GitHubServerType } from './authentication';
 import Logger from './logger';
 import { Protocol, ProtocolType } from './protocol';
 import { Repository } from '../api/api';
 import { getEnterpriseUris } from '../authentication/configuration';
 import { isEnterprise } from '../github/utils';
-
-const GITHUB_DOT_COM_HOSTS = ['github.com', 'ssh.github.com'];
 
 export class Remote {
 	public get host(): string {
@@ -25,14 +23,7 @@ export class Remote {
 	}
 
 	public get normalizedHost(): string {
-		if (this.gitProtocol.type === ProtocolType.HTTP) {
-			const uri = this.gitProtocol.url;
-			const path = uri.path.replace(/\/$/, '');
-			const deploymentPath = path.slice(0, path.lastIndexOf('/', path.lastIndexOf('/') - 1));
-			return uri.with({ authority: uri.authority.replace(/^.*@/, ''), path: deploymentPath, query: '', fragment: '' }).toString().replace(/\/$/, '');
-		}
-		const normalizedUri = this.gitProtocol.normalizeUri();
-		return `${normalizedUri!.scheme}://${normalizedUri!.authority}`;
+		return this.gitProtocol.normalizedHost;
 	}
 
 	/**
@@ -42,7 +33,7 @@ export class Remote {
 	 */
 	public get authProviderId(): AuthProvider {
 		const host = this.host.toLowerCase();
-		if (GITHUB_DOT_COM_HOSTS.includes(host)) {
+		if (GITHUB_DOT_COM_HOSTS.has(host)) {
 			return AuthProvider.github;
 		}
 		if (host === 'ghe.com' || host.endsWith('.ghe.com')) {
@@ -71,7 +62,7 @@ export class Remote {
 	public matchesServerUri(serverUri: vscode.Uri): boolean {
 		const server = new URL(serverUri.toString());
 		if (server.hostname.toLowerCase() === 'github.com') {
-			return GITHUB_DOT_COM_HOSTS.includes(this.host.toLowerCase());
+			return GITHUB_DOT_COM_HOSTS.has(this.host.toLowerCase());
 		}
 		if (this.gitProtocol.type !== ProtocolType.HTTP) {
 			return this.host.toLowerCase() === server.hostname.toLowerCase();
@@ -79,6 +70,23 @@ export class Remote {
 		const remote = new URL(this.normalizedHost);
 		return remote.host.toLowerCase() === server.host.toLowerCase()
 			&& remote.pathname.replace(/\/$/, '') === server.pathname.replace(/\/$/, '');
+	}
+
+	/** Non-HTTP remotes (such as SSH) identify a host, not the port or deployment path of its web API. */
+	matchesRepository(source: Protocol): boolean {
+		if (this.gitProtocol.type === ProtocolType.HTTP && source.type === ProtocolType.HTTP) {
+			return this.gitProtocol.equals(source);
+		}
+		if (!this.host || !source.host) {
+			return false;
+		}
+		if (this.gitProtocol.nameWithOwner.toLowerCase() !== source.nameWithOwner.toLowerCase()) {
+			return false;
+		}
+		const thisHost = this.host.toLowerCase();
+		const sourceHost = source.host.toLowerCase();
+		return thisHost === sourceHost
+			|| (GITHUB_DOT_COM_HOSTS.has(thisHost) && GITHUB_DOT_COM_HOSTS.has(sourceHost));
 	}
 
 	equals(remote: Remote): boolean {

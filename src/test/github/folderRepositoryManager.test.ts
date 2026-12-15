@@ -20,13 +20,14 @@ import { GitHubRepository } from '../../github/githubRepository';
 import { PullRequestBuilder } from '../builders/rest/pullRequestBuilder';
 import { convertRESTPullRequestToRawPullRequest } from '../../github/utils';
 import { IGit, Repository } from '../../api/api';
-import { GitApiImpl, RefType } from '../../api/api1';
+import { GitApiImpl, RefType, Status } from '../../api/api1';
 import { CredentialStore } from '../../github/credentials';
 import { LoggingOctokit, RateLogger } from '../../github/loggingOctokit';
 import { MockExtensionContext } from '../mocks/mockExtensionContext';
 import { commands, env, EventEmitter, QuickPickItem, Uri, window, workspace } from 'vscode';
 import { AuthProvider, GitHubServerType } from '../../common/authentication';
 import { CreatePullRequestHelper } from '../../view/createPullRequestHelper';
+import { ReviewsManager } from '../../view/reviewsManager';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import { MockThemeWatcher } from '../mocks/mockThemeWatcher';
 import { PullRequestReviewCommon, ReviewContext } from '../../github/pullRequestReviewCommon';
@@ -787,6 +788,157 @@ describe('PullRequestManager', function () {
 	});
 
 	describe('activePullRequest', function () {
+		function createForkPullRequest() {
+			const url = 'https://github.com/octocat/reponame';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			const github = new MockGitHubRepository(remote, manager.credentialStore, telemetry, sinon);
+			const item = new PullRequestBuilder().head(h => h.repo((r: RepositoryBuilder) => r.clone_url('https://github.com/fork/reponame'))).build();
+			const pr = new PullRequestModel(manager.credentialStore, telemetry, github, remote, convertRESTPullRequestToRawPullRequest(item, github));
+			assert.ok(pr.isResolved());
+			return pr;
+		}
+
+		it('cancels a fork checkout before handling uncommitted changes', async () => {
+			const pr = createForkPullRequest();
+			const file = Uri.joinPath(repository.rootUri, 'dirty.txt');
+			repository.state.workingTreeChanges.push({ uri: file, originalUri: file, renameUri: undefined, status: Status.MODIFIED });
+			const trust = sinon.stub(workspace, 'requestResourceTrust').resolves(false);
+			const uncommittedPrompt = sinon.stub(window, 'showInformationMessage').resolves(undefined);
+			const progress = sinon.stub(window, 'withProgress');
+			const reviews = sinon.createStubInstance(ReviewsManager);
+			reviews.switchToPr.callThrough();
+			try {
+				await reviews.switchToPr(manager, pr, repository, false);
+				assert.ok(trust.calledOnce);
+				assert.ok(uncommittedPrompt.notCalled);
+				assert.ok(progress.notCalled);
+			} finally {
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
+		it('stops automatic updates immediately while the user decides whether to restore fork trust', async function () {
+			const changes = new EventEmitter<void>();
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			let dismiss!: () => void;
+			const warning = sinon.stub(window, 'showWarningMessage').returns(new Promise<undefined>(resolve => dismiss = () => resolve(undefined)));
+			const pr = createForkPullRequest();
+			await repository.createBranch('feature', true);
+			await repository.setBranchUpstream('feature', 'refs/remotes/fork/feature');
+			Object.assign(repository.state.HEAD!, { behind: 1 });
+			const fetch = sinon.stub(repository, 'fetch').resolves();
+			const pull = sinon.stub(repository, 'pull').resolves();
+			const checkout = sinon.spy(repository, 'checkout');
+			manager.activePullRequest = pr;
+			try {
+				trusted.resolves(false);
+				changes.fire();
+				await manager.checkBranchUpToDate(pr, true);
+				await new Promise<void>(resolve => setImmediate(resolve));
+				assert.ok(warning.calledOnce);
+				assert.ok(fetch.notCalled);
+				assert.ok(pull.notCalled);
+			} finally {
+				manager.dispose();
+				dismiss();
+				changes.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.ok(checkout.notCalled);
+		});
+
+		it('still recovers a revoked fork after leaving review mode on the same branch', async () => {
+			const changes = new EventEmitter<void>();
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			const warning = sinon.stub(window, 'showWarningMessage').resolves(undefined);
+			const pr = createForkPullRequest();
+			await repository.addRemote('fork', 'https://github.com/fork/reponame');
+			await repository.setConfig('remote.fork.github-pr-remote', 'true');
+			await repository.createBranch('main', false);
+			await repository.createBranch('feature', true);
+			try {
+				manager.activePullRequest = pr;
+				manager.activePullRequest = undefined;
+				trusted.resolves(false);
+				changes.fire();
+				await new Promise<void>(resolve => setImmediate(resolve));
+
+				assert.ok(warning.calledOnce);
+				assert.strictEqual(repository.state.HEAD?.name, 'main');
+				assert.strictEqual(repository.state.remotes.length, 0);
+			} finally {
+				manager.dispose();
+				changes.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
+		it('stops watching the old fork when HEAD leaves its branch', async () => {
+			const changes = new EventEmitter<void>();
+			const stateChanges = new EventEmitter<void>();
+			sinon.stub(repository.state, 'onDidChange').value(stateChanges.event);
+			sinon.stub(workspace, 'onDidChangeWorkspaceTrustedFolders').value(changes.event);
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			const pr = createForkPullRequest();
+			await repository.createBranch('feature', true);
+			try {
+				manager.activePullRequest = pr;
+				await repository.createBranch('other', true);
+				stateChanges.fire();
+				// Returning to the same branch name must not revive the previous checkout's watcher.
+				await repository.checkout('feature');
+				stateChanges.fire();
+				trusted.resetHistory();
+				changes.fire();
+				await new Promise<void>(resolve => setImmediate(resolve));
+				assert.ok(trusted.notCalled);
+			} finally {
+				manager.dispose();
+				changes.dispose();
+				stateChanges.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
+		it('rechecks trust before an automatic pull if the fork was trusted when fetching began', async () => {
+			const pr = createForkPullRequest();
+			const trusted = sinon.stub(workspace, 'isResourceTrusted').resolves(true);
+			const config = { ...workspace.getConfiguration('githubPullRequests') };
+			const get = sinon.stub(config, 'get').callThrough();
+			get.withArgs('pullBranch', 'prompt').returns('always');
+			get.withArgs('allowFetch', true).returns(true);
+			const gitConfig = { ...workspace.getConfiguration('git') };
+			sinon.stub(gitConfig, 'get').callThrough().withArgs('autoStash', false).returns(false);
+			const getConfig = sinon.stub(workspace, 'getConfiguration').callThrough();
+			getConfig.withArgs('githubPullRequests').returns(config);
+			getConfig.withArgs('git').returns(gitConfig);
+			await repository.createBranch('feature', true);
+			await repository.setBranchUpstream('feature', 'refs/remotes/fork/feature');
+			Object.assign(repository.state.HEAD!, { behind: 1 });
+			const fetch = sinon.stub(repository, 'fetch').callsFake(async () => { trusted.resolves(false); });
+			const pull = sinon.stub(repository, 'pull').resolves();
+			manager.activePullRequest = pr;
+			try {
+				await manager.checkBranchUpToDate(pr, true);
+				assert.ok(fetch.calledOnce);
+				assert.ok(pull.notCalled);
+				trusted.resolves(true);
+				await manager.checkBranchUpToDate(pr, false);
+				assert.ok(pull.calledOnce);
+			} finally {
+				manager.dispose();
+				pr.dispose();
+				pr.githubRepository.dispose();
+			}
+		});
+
 		it('gets and sets the active pull request', function () {
 			assert.strictEqual(manager.activePullRequest, undefined);
 
