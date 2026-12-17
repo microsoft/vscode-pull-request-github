@@ -53,7 +53,22 @@ export class FilesCategoryNode extends TreeNode implements vscode.TreeItem {
 	}
 
 	getTreeItem(): vscode.TreeItem {
+		this.description = this._getDescription();
 		return this;
+	}
+
+	/**
+	 * Returns how many of the pull request's files are marked as viewed, such as "12 / 40 viewed".
+	 * It reads each file's own viewed state, which a checkbox change updates right away. The pull
+	 * request's viewed state only updates once GitHub confirms the change.
+	 */
+	private _getDescription(): string | undefined {
+		const files = this._reviewModel.localFileChanges;
+		if (files.length === 0) {
+			return undefined;
+		}
+		const viewed = files.filter(f => f.changeModel.viewed === ViewedState.VIEWED).length;
+		return vscode.l10n.t('{0} / {1} viewed', viewed, files.length);
 	}
 
 	override async getChildren(): Promise<TreeNode[]> {

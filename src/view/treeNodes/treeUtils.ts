@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import { DirectoryTreeNode } from './directoryTreeNode';
 import { FileChangeNode } from './fileChangeNode';
+import { FilesCategoryNode } from './filesCategoryNode';
 import { TreeNode } from './treeNode';
 
 export namespace TreeUtils {
@@ -88,6 +89,21 @@ export namespace TreeUtils {
 				node.refresh(node);
 			}
 		}
+
+		// The Files node shows how many files are viewed. Checkbox changes don't fire
+		// `onDidChangeFileViewedState`, so refresh the Files node here to update the count.
+		const filesNodes = new Set<FilesCategoryNode>();
+		for (const node of allAffected) {
+			let ancestor = node.getParent();
+			while (ancestor) {
+				if (ancestor instanceof FilesCategoryNode) {
+					filesNodes.add(ancestor);
+					break;
+				}
+				ancestor = ancestor.getParent();
+			}
+		}
+		filesNodes.forEach(filesNode => filesNode.refresh(filesNode));
 
 		// Send API requests without firing state change events (UI is already updated optimistically).
 		// This prevents race conditions where overlapping markFiles calls cause checkboxes to flicker.
