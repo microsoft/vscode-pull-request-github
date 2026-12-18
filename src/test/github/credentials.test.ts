@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { strictEqual, deepStrictEqual } from 'assert';
+import { strictEqual, deepStrictEqual, rejects } from 'assert';
 import { Octokit } from '@octokit/rest';
 import { ApolloClient, ApolloLink, InMemoryCache } from 'apollo-boost';
 import { createSandbox, match, SinonSandbox, SinonStub } from 'sinon';
@@ -402,6 +402,43 @@ describe('CredentialStore', function () {
 			});
 		});
 	}
+
+	describe('GitHub Enterprise provider that is not registered', function () {
+		let credentialStore: CredentialStore;
+		let getSession: SinonStub;
+
+		beforeEach(function () {
+			sinon.stub(process, 'env').value({ ...process.env, GITHUB_OAUTH_TOKEN: undefined });
+			credentialStore = new CredentialStore(new MockTelemetry(), new MockExtensionContext());
+			getSession = sinon.stub(vscode.authentication, 'getSession');
+			getSession.withArgs(AuthProvider.github).resolves(createSession('dotcom-session', 'account', defaultScopes));
+		});
+
+		afterEach(function () {
+			credentialStore.dispose();
+		});
+
+		for (const message of [
+			`No authentication provider '${AuthProvider.githubEnterprise}' is currently registered.`,
+			`Timed out waiting for authentication provider '${AuthProvider.githubEnterprise}' to register.`,
+		]) {
+			it(`still signs in to GitHub.com when the enterprise lookup fails with "${message}"`, async function () {
+				getSession.withArgs(AuthProvider.githubEnterprise).rejects(new Error(message));
+
+				deepStrictEqual(await credentialStore.create(), { canceled: false, unavailable: false });
+				strictEqual(credentialStore.isAuthenticated(AuthProvider.github), true);
+				strictEqual(credentialStore.isAuthenticated(AuthProvider.githubEnterprise), false);
+			});
+		}
+
+		it('does not hide enterprise errors with other messages', async function () {
+			getSession.withArgs(AuthProvider.githubEnterprise).rejects(new Error('Timed out waiting for authentication provider \'github\' to register.'));
+			await rejects(credentialStore.create(), /Timed out waiting for authentication provider 'github' to register/);
+
+			getSession.withArgs(AuthProvider.githubEnterprise).rejects(new Error('Network down'));
+			await rejects(credentialStore.create(), /Network down/);
+		});
+	});
 
 	it('retries the current user request after a failure', async function () {
 		const telemetry = new MockTelemetry();
