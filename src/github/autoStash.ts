@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-import { Repository } from '../api/api';
+import { Commit, Repository } from '../api/api';
 import { Status } from '../api/api1';
 import Logger from '../common/logger';
 import { formatError } from '../common/utils';
@@ -154,23 +154,47 @@ function isEndOfStashList(e: unknown): boolean {
 
 /**
  * Searches the stash list for the stash created with `message`. The result is `absent` only when the whole stash list
- * was read without finding it, and `unknown` when the stash list couldn't be read or has more entries than are searched.
+ * was read twice without finding it and both reads found the same stashes, and `unknown` when the stash list couldn't
+ * be read, changed between the reads, or has more entries than are searched.
  */
 async function findStash(repository: Repository, message: string): Promise<{ readonly index: number } | 'absent' | 'unknown'> {
+	// Stashes are read one at a time, so a stash dropped during a read moves this one past where the read has been.
+	const first = await searchStashList(repository, message);
+	if (!Array.isArray(first)) {
+		return first;
+	}
+	const second = await searchStashList(repository, message);
+	if (!Array.isArray(second)) {
+		return second;
+	}
+	if (first.join() === second.join()) {
+		return 'absent';
+	}
+	Logger.warn(`The stash list changed while looking for auto-stash "${message}"`, LOG_ID);
+	return 'unknown';
+}
+
+/**
+ * Reads the stash list until the stash created with `message` is found.
+ * @returns the hashes of the stashes read when the end of the stash list is reached without finding it.
+ */
+async function searchStashList(repository: Repository, message: string): Promise<{ readonly index: number } | 'unknown' | string[]> {
+	const hashes: string[] = [];
 	for (let index = 0; index < MAX_STASH_SEARCH; index++) {
-		let found: boolean;
+		let commit: Commit;
 		try {
-			found = await isStashAt(repository, index, message);
+			commit = await repository.getCommit(`stash@{${index}}`);
 		} catch (e) {
 			if (isEndOfStashList(e)) {
-				return 'absent';
+				return hashes;
 			}
 			Logger.error(`Failed to read stash@{${index}}: ${formatError(e)}`, LOG_ID);
 			return 'unknown';
 		}
-		if (found) {
+		if (commit.message.includes(message)) {
 			return { index };
 		}
+		hashes.push(commit.hash);
 	}
 	Logger.warn(`Auto-stash "${message}" is not among the newest ${MAX_STASH_SEARCH} stashes`, LOG_ID);
 	return 'unknown';

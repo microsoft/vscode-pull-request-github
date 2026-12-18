@@ -58,7 +58,7 @@ describe('Auto-stash on checkout', function () {
 				: `fatal: log for 'stash' only has ${stashList.length} entries\n`;
 			throw error;
 		}
-		return { hash: `stash${match![1]}`, message, parents: [] };
+		return { hash: `hash of ${message}`, message, parents: [] };
 	}
 
 	/** A pull request whose head is in the base repository, so no fork trust is asked. */
@@ -306,6 +306,36 @@ describe('Auto-stash on checkout', function () {
 			stashList: ['On main: my own work'],
 			tracked: [],
 			warningShown: 0,
+		});
+	});
+
+	it('restores the stash when a newer stash is dropped while the stash list is read', async function () {
+		makeDirty();
+		await autoStashBeforeCheckout(repository, 1);
+		await checkout('pr-a');
+		stashList.unshift('On pr-a: unrelated work');
+		await repository.checkout('main');
+		// The unrelated stash is dropped right after it is read, which moves the auto-stash to where the read has been.
+		let dropped = false;
+		getCommit.callsFake(async (ref: string) => {
+			const commit = await readStash(ref);
+			if (!dropped) {
+				dropped = true;
+				stashList.shift();
+			}
+			return commit;
+		});
+
+		await restoreAutoStashes(repository, 'main');
+
+		assert.deepStrictEqual({
+			pops: popStash.args,
+			stashList,
+			tracked: getAutoStashes(repository),
+		}, {
+			pops: [[0]],
+			stashList: [],
+			tracked: [],
 		});
 	});
 
