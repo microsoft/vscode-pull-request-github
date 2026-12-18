@@ -40,6 +40,8 @@ export interface PRUriParams {
 	prNumber: number;
 	status: GitChangeType;
 	remoteName: string;
+	/** Root of the repository the pull request was opened from. */
+	repositoryRoot?: string;
 	previousFileName?: string;
 	submoduleContent?: string;
 }
@@ -477,6 +479,7 @@ export function toPRUri(
 		prNumber: pullRequestModel.number,
 		status: status,
 		remoteName: pullRequestModel.githubRepository.remote.remoteName,
+		repositoryRoot: pullRequestModel.githubRepository.rootUri.toString(),
 		previousFileName,
 		submoduleContent,
 	};
