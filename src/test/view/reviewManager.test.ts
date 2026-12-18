@@ -129,6 +129,22 @@ describe('ReviewManager polling', function () {
 		await assertNextPollIn(updateState, POLL_MIN_INTERVAL_MS * POLL_BACKOFF_MULTIPLIER);
 	});
 
+	it('asks for SAML access before creating a pull request in a repository refused by SAML single sign-on', async function () {
+		const url = 'https://github.com/owner/repo';
+		sinon.stub(manager, 'samlRefusedRemotes').get(() => [new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom)]);
+		const requestSamlAccess = sinon.stub(manager, 'requestSamlAccess').resolves(false);
+		const create = sinon.stub(CreatePullRequestHelper.prototype, 'create').resolves();
+
+		await reviewManager.createPullRequest();
+		sinon.assert.calledOnce(requestSamlAccess);
+		sinon.assert.notCalled(create);
+
+		requestSamlAccess.resolves(true);
+		await reviewManager.createPullRequest();
+		sinon.assert.calledTwice(requestSamlAccess);
+		sinon.assert.calledOnce(create);
+	});
+
 	it('clears account-specific review state on auth change', async function () {
 		const internal = reviewManager as unknown as {
 			_lastCommitSha?: string;

@@ -7,7 +7,7 @@ import { default as assert } from 'assert';
 import { Octokit } from '@octokit/rest';
 import { createSandbox, SinonSandbox, SinonStub } from 'sinon';
 
-import { FolderRepositoryManager, titleAndBodyFrom } from '../../github/folderRepositoryManager';
+import { FolderRepositoryManager, ReposManagerState, titleAndBodyFrom } from '../../github/folderRepositoryManager';
 import { MockRepository } from '../mocks/mockRepository';
 import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
 import { MockTelemetry } from '../mocks/mockTelemetry';
@@ -236,24 +236,113 @@ describe('PullRequestManager', function () {
 	});
 
 	describe('updateRepositories', function () {
-		it('offers to reauthenticate after a SAML authorization failure', async function () {
-			await repository.addRemote('origin', 'https://github.com/owner/repo');
-			sinon.stub(manager.credentialStore, 'isAuthenticated').returns(true);
-			sinon.stub(manager.credentialStore, 'isAnyAuthenticated').returns(true);
-			const showSamlMessageAndAuth = sinon.stub(manager.credentialStore, 'showSamlMessageAndAuth').resolves({ canceled: false });
-			const showErrorMessage = sinon.stub(window, 'showErrorMessage').resolves({ title: 'Reauthenticate' });
+		describe('SAML single sign-on', function () {
 			const metadata = { ...new RepositoryBuilder().build(), currentUser: new UserBuilder().build() };
-			sinon.stub(GitHubRepository.prototype, 'getMetadata').resolves(metadata);
-			let resolveRemoteCalls = 0;
-			sinon.stub(GitHubRepository.prototype, 'resolveRemote').callsFake(async () => ++resolveRemoteCalls === 3);
-			sinon.stub(manager, 'getAssignableUsers').resolves({});
+			let hasAccess: boolean;
+			let getMetadata: SinonStub;
+			let showSamlMessageAndAuth: SinonStub;
 
-			await manager.updateRepositories();
+			beforeEach(async function () {
+				hasAccess = false;
+				await repository.addRemote('origin', 'https://github.com/owner/repo');
+				sinon.stub(manager.credentialStore, 'isAuthenticated').returns(true);
+				sinon.stub(manager.credentialStore, 'isAnyAuthenticated').returns(true);
+				getMetadata = sinon.stub(GitHubRepository.prototype, 'getMetadata').callsFake(async () => {
+					if (!hasAccess) {
+						throw Object.assign(new Error('Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.'), { status: 403 });
+					}
+					return metadata;
+				});
+				showSamlMessageAndAuth = sinon.stub(manager.credentialStore, 'showSamlMessageAndAuth').resolves({ canceled: false });
+				sinon.stub(manager, 'getAssignableUsers').resolves({});
+			});
 
-			assert.strictEqual(showSamlMessageAndAuth.calledTwice, true);
-			assert.strictEqual(showErrorMessage.calledOnce, true);
-			assert.deepStrictEqual(showErrorMessage.firstCall.args[2], { title: 'Reauthenticate' });
-			assert.strictEqual(manager.gitHubRepositories.length, 1);
+			function answerWarnings(...choices: string[]): SinonStub {
+				return sinon.stub(window, 'showWarningMessage').callsFake(async (_message, _options, ...items) => {
+					const choice = choices.shift();
+					return items.find(item => item.title === choice);
+				});
+			}
+
+			it('skips a refused repository without asking for access', async function () {
+				const showErrorMessage = sinon.stub(window, 'showErrorMessage');
+				const showWarningMessage = sinon.stub(window, 'showWarningMessage');
+				const disposed = sinon.spy();
+				manager.onDidDispose(disposed);
+
+				await manager.updateRepositories();
+				await manager.updateRepositories();
+
+				sinon.assert.notCalled(showSamlMessageAndAuth);
+				sinon.assert.notCalled(showErrorMessage);
+				sinon.assert.notCalled(showWarningMessage);
+				sinon.assert.calledOnce(getMetadata);
+				sinon.assert.notCalled(disposed);
+				assert.deepStrictEqual(manager.gitHubRepositories, []);
+				assert.deepStrictEqual(manager.samlRefusedRemotes.map(remote => `${remote.remoteName}:${remote.owner}/${remote.repositoryName}`), ['origin:owner/repo']);
+				assert.strictEqual(manager.state, ReposManagerState.RepositoriesLoaded);
+			});
+
+			it('tries a refused repository again after an account change', async function () {
+				await manager.updateRepositories();
+				manager.clearForAuthChange();
+
+				assert.deepStrictEqual(manager.samlRefusedRemotes, []);
+				await manager.updateRepositories();
+				sinon.assert.calledTwice(getMetadata);
+				sinon.assert.notCalled(showSamlMessageAndAuth);
+				assert.deepStrictEqual(manager.samlRefusedRemotes.map(remote => remote.remoteName), ['origin']);
+			});
+
+			it('names the repository and folder and loads the repository after signing in again', async function () {
+				await manager.updateRepositories();
+				showSamlMessageAndAuth.callsFake(async () => {
+					hasAccess = true;
+					return { canceled: false };
+				});
+				const openExternal = sinon.stub(env, 'openExternal').resolves(true);
+				const showWarningMessage = answerWarnings('Open Single Sign-On Page', 'Sign In Again');
+
+				assert.strictEqual(await manager.requestSamlAccess(), true);
+
+				sinon.assert.calledTwice(showWarningMessage);
+				const [message, options] = showWarningMessage.firstCall.args;
+				assert.ok(message.includes('owner/repo'), message);
+				assert.ok(message.includes(repository.rootUri.fsPath), message);
+				assert.strictEqual(options.modal, true);
+				assert.ok(options.detail.includes('https://github.com/orgs/owner/sso'), options.detail);
+				assert.ok(options.detail.includes('replaces the GitHub sign-in used elsewhere in VS Code'), options.detail);
+				assert.deepStrictEqual(openExternal.getCalls().map(call => call.args[0].toString()), ['https://github.com/orgs/owner/sso']);
+				assert.ok(showSamlMessageAndAuth.calledOnceWithExactly(['owner']));
+				sinon.assert.callOrder(openExternal, showSamlMessageAndAuth);
+				assert.deepStrictEqual(manager.samlRefusedRemotes, []);
+				assert.deepStrictEqual(manager.gitHubRepositories.map(repo => repo.remote.remoteName), ['origin']);
+			});
+
+			it('asks again when the new sign-in still has no access', async function () {
+				await manager.updateRepositories();
+				const showWarningMessage = answerWarnings('Sign In Again');
+
+				assert.strictEqual(await manager.requestSamlAccess(), false);
+
+				assert.ok(showSamlMessageAndAuth.calledOnceWithExactly(['owner']));
+				sinon.assert.calledTwice(showWarningMessage);
+				assert.ok(showWarningMessage.secondCall.args[0].startsWith('Your new GitHub sign-in'), showWarningMessage.secondCall.args[0]);
+				sinon.assert.calledTwice(getMetadata);
+				assert.deepStrictEqual(manager.gitHubRepositories, []);
+				assert.deepStrictEqual(manager.samlRefusedRemotes.map(remote => remote.remoteName), ['origin']);
+			});
+
+			it('does not sign in again when the request is dismissed', async function () {
+				await manager.updateRepositories();
+				const showWarningMessage = answerWarnings();
+
+				assert.strictEqual(await manager.requestSamlAccess(), false);
+
+				sinon.assert.calledOnce(showWarningMessage);
+				sinon.assert.notCalled(showSamlMessageAndAuth);
+				assert.deepStrictEqual(manager.samlRefusedRemotes.map(remote => remote.remoteName), ['origin']);
+			});
 		});
 
 		it('skips a repository after a 404 without affecting healthy repositories', async function () {

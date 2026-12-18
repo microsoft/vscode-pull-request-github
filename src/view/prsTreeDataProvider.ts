@@ -686,8 +686,16 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 			return [];
 		}
 
-		const remotesSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string[]>(REMOTES);
 		const folderManagers = this._reposManager?.folderManagers ?? [];
+		// Access is only requested when the user asks for it, not when the repositories load.
+		if (folderManagers.some(manager => manager.samlRefusedRemotes.length > 0)) {
+			return [
+				new PRCategoryActionNode(this, PRCategoryActionType.SamlAccessRequired),
+				new PRCategoryActionNode(this, PRCategoryActionType.SamlAccess),
+			];
+		}
+
+		const remotesSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string[]>(REMOTES);
 		// Unrecognized hosts may be GitHub Enterprise instances that have not been configured yet.
 		const hasUnrecognizedRemotes = folderManagers.some(manager => manager.unrecognizedRemotes.length > 0);
 		const onlyUnrecognizedRemotes = hasUnrecognizedRemotes && folderManagers.every(manager => manager.unrecognizedRemotes.length > 0);

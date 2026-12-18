@@ -241,6 +241,7 @@ export class FolderRepositoryManager extends Disposable {
 
 	private _sessionIgnoredRemoteNames: Set<string> = new Set();
 	private _inaccessibleRepos: Set<string> = new Set();
+	private _samlRefusedRemotes: GitHubRemote[] = [];
 
 	constructor(
 		private readonly _id: number,
@@ -560,9 +561,77 @@ export class FolderRepositoryManager extends Disposable {
 		return this._unrecognizedRemotes;
 	}
 
+	/**
+	 * Remotes that were skipped because their organization requires SAML single sign-on that the current
+	 * GitHub sign-in does not have. Access is only requested when the user acts on this folder, see `requestSamlAccess`.
+	 */
+	get samlRefusedRemotes(): readonly GitHubRemote[] {
+		return this._samlRefusedRemotes;
+	}
+
+	private _requestingSamlAccess: Promise<boolean> | undefined;
+	/**
+	 * Asks the user to sign in again so that the repositories in `samlRefusedRemotes` can be used.
+	 * Only call this from a user action that needs one of those repositories.
+	 * @returns true if every refused repository can be used now.
+	 */
+	async requestSamlAccess(): Promise<boolean> {
+		if (!this._requestingSamlAccess) {
+			this._requestingSamlAccess = this.doRequestSamlAccess().finally(() => {
+				this._requestingSamlAccess = undefined;
+			});
+		}
+		return this._requestingSamlAccess;
+	}
+
+	private async doRequestSamlAccess(): Promise<boolean> {
+		const openSsoPage: vscode.MessageItem = { title: vscode.l10n.t('Open Single Sign-On Page') };
+		const signInAgain: vscode.MessageItem = { title: vscode.l10n.t('Sign In Again') };
+		let signedIn = false;
+		while (this._samlRefusedRemotes.length > 0) {
+			const remotes = [...this._samlRefusedRemotes];
+			const repositories = remotes.map(remote => `${remote.owner}/${remote.repositoryName}`).join(', ');
+			const folder = this.repository.rootUri.fsPath;
+			const ssoPages = new Map<string, vscode.Uri>();
+			for (const remote of remotes) {
+				const page = vscode.Uri.joinPath(vscode.Uri.parse(remote.normalizedHost), 'orgs', remote.owner, 'sso');
+				ssoPages.set(page.toString(), page);
+			}
+			const message = signedIn
+				? vscode.l10n.t('Your new GitHub sign-in doesn\'t have SAML single sign-on access to {0} in {1}.', repositories, folder)
+				: vscode.l10n.t('Your GitHub sign-in doesn\'t have SAML single sign-on access to {0} in {1}.', repositories, folder);
+			const detail = vscode.l10n.t('Start a single sign-on session at {0} first, then sign in again. A new sign-in only gets access to organizations that have an active single sign-on session.\n\nSigning in again replaces the GitHub sign-in used elsewhere in VS Code.', [...ssoPages.values()].map(page => page.toString(true)).join(', '));
+			const choice = await vscode.window.showWarningMessage(message, { modal: true, detail }, openSsoPage, signInAgain);
+			if (this.isDisposed) {
+				return false;
+			}
+			if (choice === openSsoPage) {
+				for (const page of ssoPages.values()) {
+					await vscode.env.openExternal(page);
+				}
+				continue;
+			}
+			if (choice !== signInAgain) {
+				return false;
+			}
+			const result = await this._credentialStore.showSamlMessageAndAuth([...new Set(remotes.map(remote => remote.owner))]);
+			if (result.canceled || this.isDisposed) {
+				return false;
+			}
+			signedIn = true;
+			for (const remote of remotes) {
+				this._sessionIgnoredRemoteNames.delete(remote.remoteName);
+			}
+			this._samlRefusedRemotes = [];
+			await this.updateRepositories();
+		}
+		return true;
+	}
+
 	clearForAuthChange(): void {
 		this._sessionIgnoredRemoteNames.clear();
 		this._inaccessibleRepos.clear();
+		this._samlRefusedRemotes = [];
 		this._repositoryPageInformation.clear();
 		this._gitBlameCache = {};
 		this._mentionableUsers = undefined;
@@ -624,17 +693,6 @@ export class FolderRepositoryManager extends Disposable {
 			repositories.push(repository);
 		}
 
-		const cleanUpMissingSaml = async (missingSaml: GitHubRepository[]) => {
-			for (const missing of missingSaml) {
-				this._sessionIgnoredRemoteNames.add(missing.remote.remoteName);
-				this.removeGitHubRepository(missing.remote);
-				const index = repositories.indexOf(missing);
-				if (index > -1) {
-					repositories.splice(index, 1);
-				}
-			}
-		};
-
 		return Promise.all(resolveRemotePromises).then(async (remoteResults: boolean[]) => {
 			const inaccessibleRepositories: GitHubRepository[] = [];
 			const missingSaml: GitHubRepository[] = [];
@@ -661,34 +719,21 @@ export class FolderRepositoryManager extends Disposable {
 				}
 				inaccessible.dispose();
 			}
-			if (missingSaml.length > 0) {
-				const result = await this._credentialStore.showSamlMessageAndAuth(missingSaml.map(repo => repo.remote.owner));
-				// Make a test call to see if the user has SAML enabled.
-				const samlTest = result.canceled ? [] : await Promise.all(missingSaml.map(repo => repo.resolveRemote()));
-				let stillMissing = result.canceled ? missingSaml : samlTest.map((result, index) => !result ? missingSaml[index] : undefined).filter((repo): repo is GitHubRepository => !!repo);
-				// Make a test call to see if the user has SAML enabled.
-				if (stillMissing.length > 0) {
-					const reauthenticate = { title: vscode.l10n.t('Reauthenticate') };
-					const errorMessage = stillMissing.length === repositories.length
-						? vscode.l10n.t('SAML access was not provided. GitHub Pull Requests will not work.')
-						: vscode.l10n.t('SAML access was not provided. Some GitHub repositories will not be available.');
-					const choice = await vscode.window.showErrorMessage(errorMessage, { modal: true }, reauthenticate);
-					if (choice?.title === reauthenticate.title) {
-						const retryResult = await this._credentialStore.showSamlMessageAndAuth(stillMissing.map(repo => repo.remote.owner));
-						if (!retryResult.canceled) {
-							const retryTest = await Promise.all(stillMissing.map(repo => repo.resolveRemote()));
-							stillMissing = retryTest.map((result, index) => !result ? stillMissing[index] : undefined).filter((repo): repo is GitHubRepository => !!repo);
-						}
-					}
-
-					if (stillMissing.length > 0) {
-						if (stillMissing.length === repositories.length) {
-							this.dispose();
-							return true;
-						}
-						await cleanUpMissingSaml(stillMissing);
-					}
+			// Don't ask for SAML access here: this runs at startup for every repository Git has open, including ones the
+			// user isn't working in. Access is requested when a pull request feature needs the repository.
+			for (const refused of missingSaml) {
+				const remote = refused.remote;
+				Logger.warn(`Skipping ${remote.owner}/${remote.repositoryName} (remote "${remote.remoteName}" in ${this.repository.rootUri.fsPath}): the current GitHub sign-in has no SAML single sign-on access to the ${remote.owner} organization.`, this.id);
+				this._sessionIgnoredRemoteNames.add(remote.remoteName);
+				if (!this._samlRefusedRemotes.some(existing => existing.equals(remote))) {
+					this._samlRefusedRemotes.push(remote);
 				}
+				this.removeGitHubRepository(remote);
+				const index = repositories.indexOf(refused);
+				if (index > -1) {
+					repositories.splice(index, 1);
+				}
+				refused.dispose();
 			}
 
 			disposeAll(this._onDidChangePullRequestsEvents);

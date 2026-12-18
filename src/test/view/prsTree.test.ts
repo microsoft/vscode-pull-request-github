@@ -29,6 +29,7 @@ import { CategoryTreeNode, PRCategoryActionNode, PRCategoryActionType } from '..
 import { GitHubRemote, Remote } from '../../common/remote';
 import { Protocol } from '../../common/protocol';
 import { CredentialStore, GitHub } from '../../github/credentials';
+import { GitHubRepository } from '../../github/githubRepository';
 import { GitApiImpl } from '../../api/api1';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import { LoggingApolloClient, LoggingOctokit, RateLogger } from '../../github/loggingOctokit';
@@ -365,6 +366,25 @@ describe('GitHub Pull Requests view', function () {
 
 		const rootNodes = await provider.getChildren();
 		assert.strictEqual(rootNodes.length, 0);
+	});
+
+	it('offers to sign in again when SAML single sign-on refuses the only repository', async function () {
+		const repository = new MockRepository();
+		await repository.addRemote('origin', 'https://github.com/owner/repo');
+		const folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(reposManager), credentialStore, createPrHelper, mockThemeWatcher);
+		reposManager.insertFolderManager(folderManager);
+		sinon.stub(credentialStore, 'isAuthenticated').returns(true);
+		sinon.stub(GitHubRepository.prototype, 'getMetadata').rejects(Object.assign(new Error('Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.'), { status: 403 }));
+		const showSamlMessageAndAuth = sinon.stub(credentialStore, 'showSamlMessageAndAuth');
+		await folderManager.updateRepositories();
+		provider.initialize([], mockNotificationsManager as NotificationsManager);
+
+		const children = await provider.getChildren();
+		const actions = children.filter(child => child instanceof PRCategoryActionNode);
+		assert.strictEqual(actions.length, children.length);
+		assert.deepStrictEqual(actions.map(action => action.type), [PRCategoryActionType.SamlAccessRequired, PRCategoryActionType.SamlAccess]);
+		assert.strictEqual(actions[1].command?.command, 'pr.requestSamlAccess');
+		sinon.assert.notCalled(showSamlMessageAndAuth);
 	});
 
 	describe('Enterprise host guidance', function () {
