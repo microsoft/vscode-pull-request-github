@@ -200,6 +200,11 @@ export interface PullRequestChangeEvent {
 	event: IssueChangeEvent;
 }
 
+export interface MilestoneTitleKnownEvent {
+	readonly remote: GitHubRemote;
+	readonly milestone: IMilestone;
+}
+
 /** A pull request in a stack, with the branch and commit GitHub reported for it. */
 export interface StackMemberHead {
 	number: number;
@@ -326,6 +331,8 @@ export class GitHubRepository extends Disposable {
 
 	private _onDidAddPullRequest: vscode.EventEmitter<PullRequestModel> = this._register(new vscode.EventEmitter());
 	public readonly onDidAddPullRequest: vscode.Event<PullRequestModel> = this._onDidAddPullRequest.event;
+	private _onMilestoneTitleKnown = this._register(new vscode.EventEmitter<MilestoneTitleKnownEvent>());
+	public readonly onMilestoneTitleKnown: vscode.Event<MilestoneTitleKnownEvent> = this._onMilestoneTitleKnown.event;
 	private _onDidChangePullRequests: vscode.EventEmitter<PullRequestChangeEvent[]> = this._register(new vscode.EventEmitter());
 	public readonly onDidChangePullRequests: vscode.Event<PullRequestChangeEvent[]> = this._onDidChangePullRequests.event;
 	private readonly _onDidChangeStack = this._register(new vscode.EventEmitter<readonly number[]>());
@@ -1764,6 +1771,9 @@ export class GitHubRepository extends Disposable {
 			const disposables: vscode.Disposable[] = [];
 			disposables.push(model.onDidChange(e => this._onPullRequestModelChanged(prModel, e)));
 			this._pullRequestModelsByNumber.set(pullRequest.number, { model, disposables });
+			if (model.milestone) {
+				this._onMilestoneTitleKnown.fire({ remote: this.remote, milestone: model.milestone });
+			}
 			if (!silent) {
 				this._onDidAddPullRequest.fire(model);
 			}
