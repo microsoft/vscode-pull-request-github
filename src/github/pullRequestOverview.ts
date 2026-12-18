@@ -1650,8 +1650,9 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		message: IRequestMessage<MergeArguments>,
 	): Promise<void> {
 		const { title, description, method, email } = message.args;
+		const item = this._item;
 		try {
-			const result = await this._item.merge(this._folderRepositoryManager.repository, title, description, method, email);
+			const result = await item.merge(this._folderRepositoryManager.repository, title, description, method, email);
 
 			if (!result.merged) {
 				vscode.window.showErrorMessage(`Merging pull request failed: ${result.message}`);
@@ -1664,7 +1665,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 			};
 			this._replyMessage(message, mergeResult);
 			if (result.merged) {
-				const branchDeletionMessage = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, this._item));
+				const branchDeletionMessage = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, item));
 				if (branchDeletionMessage) {
 					this.refreshPanel();
 					this._postMessage(branchDeletionMessage);
@@ -1685,7 +1686,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async deleteBranch(message: IRequestMessage<any>) {
-		const result = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, this._item));
+		const item = this._item;
+		const result = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, item));
 		if (!result.isReply) {
 			this.refreshPanel();
 		}
@@ -1721,7 +1723,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async checkoutDefaultBranch(message: IRequestMessage<string>): Promise<void> {
-		return deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.checkoutDefaultBranch(this.getReviewContext(), message));
+		const context = this.getReviewContext();
+		return deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.checkoutDefaultBranch(context, message));
 	}
 
 	private async doReviewCommand(context: { body: string }, reviewType: ReviewType, action: (body: string) => Promise<ReviewEvent>, additionalEvents?: TimelineEvent[]) {
@@ -1909,7 +1912,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	}
 
 	private async enqueue(message: IRequestMessage<void>): Promise<void> {
-		await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.enqueue(this.getReviewContext(), message));
+		const context = this.getReviewContext();
+		await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.enqueue(context, message));
 		await this.refreshTimeline();
 	}
 
