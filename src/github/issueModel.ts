@@ -16,8 +16,8 @@ import {
 	TimelineEventsResponse,
 	UpdateIssueResponse,
 } from './graphql';
-import { GithubItemStateEnum, IAccount, IIssueEditData, IMilestone, IProject, IProjectItem, Issue, StateReason } from './interface';
-import { convertRESTIssueToRawPullRequest, eventTime, parseCombinedTimelineEvents, parseGraphQlIssueComment, parseMilestone, parseSelectRestTimelineEvents, restPaginate } from './utils';
+import { GithubItemStateEnum, IAccount, IIssueEditData, IMilestone, IProject, IProjectItem, Issue, StateReason, SubIssueReference } from './interface';
+import { convertRESTIssueToRawPullRequest, convertRESTSubIssue, eventTime, parseCombinedTimelineEvents, parseGraphQlIssueComment, parseMilestone, parseSelectRestTimelineEvents, restPaginate } from './utils';
 import { COPILOT_ACCOUNTS, IComment } from '../common/comment';
 import { Disposable } from '../common/lifecycle';
 import Logger from '../common/logger';
@@ -73,6 +73,12 @@ export class IssueModel<TItem extends Issue = Issue> extends Disposable {
 
 	private _timelineEvents: readonly TimelineEvent[] | undefined;
 	private _copilotTimelineEvents: TimelineEvent[] | undefined;
+
+	private static readonly PARENT_ISSUE_TTL_MS = 5 * 60 * 1000;
+	private _parentIssueCache: { value: SubIssueReference | undefined; fetchedAt: number } | undefined;
+	private _parentIssuePromise: Promise<SubIssueReference | undefined> | undefined;
+	// Bumped by clearParentIssueCache() so that a fetch started before the clear cannot write a stale result.
+	private _parentIssueGeneration = 0;
 
 	protected _onDidChange = this._register(new vscode.EventEmitter<IssueChangeEvent>());
 	public onDidChange = this._onDidChange.event;
@@ -660,6 +666,97 @@ export class IssueModel<TItem extends Issue = Issue> extends Disposable {
 			issue_number: this.number,
 			assignees,
 		});
+	}
+
+	async getSubIssues(): Promise<SubIssueReference[]> {
+		if (this.githubRepository.areSubIssuesUnsupported) {
+			return [];
+		}
+		try {
+			const { octokit, remote } = await this.githubRepository.ensure();
+			const data = await restPaginate<typeof octokit.api.issues.listSubIssues, OctokitCommon.IssuesListSubIssuesResponseData[number]>(octokit.api.issues.listSubIssues, {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				issue_number: this.number,
+			});
+			this.githubRepository.recordSubIssuesFound();
+			const subIssues: SubIssueReference[] = [];
+			for (const issue of data) {
+				try {
+					subIssues.push(convertRESTSubIssue(issue, this.githubRepository));
+				} catch (e) {
+					Logger.warn(`Skipping sub-issue of issue #${this.number} with unexpected data (sub-issue #${issue.number}) - ${formatError(e)}`, IssueModel.ID);
+					continue;
+				}
+			}
+			return subIssues;
+		} catch (e) {
+			if (e.status === 404 || e.status === 410) {
+				Logger.debug(`Sub-issues unavailable for issue #${this.number} - ${formatError(e)}`, IssueModel.ID);
+				if (e.status === 404 && this.githubRepository.areQueriesLimited) {
+					this.githubRepository.recordSubIssuesNotFound(this.number);
+				}
+			} else {
+				Logger.error(`Error fetching sub-issues of issue #${this.number} - ${formatError(e)}`, IssueModel.ID);
+			}
+			return [];
+		}
+	}
+
+	/**
+	 * Used for schemas that don't select `Issue.parent`. The cache lives on the model because `update()` replaces `item`.
+	 * Entries expire after a TTL. This never rejects.
+	 */
+	async getParentIssue(): Promise<SubIssueReference | undefined> {
+		if (this.githubRepository.areSubIssuesUnsupported) {
+			return undefined;
+		}
+		if (this._parentIssueCache && (Date.now() - this._parentIssueCache.fetchedAt) < IssueModel.PARENT_ISSUE_TTL_MS) {
+			return this._parentIssueCache.value;
+		}
+		if (!this._parentIssuePromise) {
+			const promise: Promise<SubIssueReference | undefined> = this.fetchParentIssue().finally(() => {
+				// Only clear the promise this fetch created, so a fetch that outlived a clear cannot wipe a newer one.
+				if (this._parentIssuePromise === promise) {
+					this._parentIssuePromise = undefined;
+				}
+			});
+			this._parentIssuePromise = promise;
+		}
+		return this._parentIssuePromise;
+	}
+
+	clearParentIssueCache(): void {
+		this._parentIssueGeneration++;
+		this._parentIssueCache = undefined;
+		this._parentIssuePromise = undefined;
+	}
+
+	private async fetchParentIssue(): Promise<SubIssueReference | undefined> {
+		const generation = this._parentIssueGeneration;
+		try {
+			const { octokit, remote } = await this.githubRepository.ensure();
+			const { data } = await octokit.call(() => octokit.api.request('GET /repos/{owner}/{repo}/issues/{issue_number}/parent', {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				issue_number: this.number,
+			})) as { data: OctokitCommon.IssuesListSubIssuesResponseData[number] };
+			const value = convertRESTSubIssue(data, this.githubRepository);
+			if (generation === this._parentIssueGeneration) {
+				this._parentIssueCache = { value, fetchedAt: Date.now() };
+			}
+			return value;
+		} catch (e) {
+			if (e.status === 404 || e.status === 410) {
+				Logger.debug(`No parent issue for issue #${this.number} - ${formatError(e)}`, IssueModel.ID);
+				if (generation === this._parentIssueGeneration) {
+					this._parentIssueCache = { value: undefined, fetchedAt: Date.now() };
+				}
+			} else {
+				Logger.error(`Error fetching parent issue of issue #${this.number} - ${formatError(e)}`, IssueModel.ID);
+			}
+			return undefined;
+		}
 	}
 
 	async close(): Promise<{ item: Issue, closedEvent: ClosedEvent }> {

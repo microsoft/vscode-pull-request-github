@@ -858,6 +858,22 @@ export interface Issue {
 	issueType?: {
 		name: string;
 	} | null;
+	parent?: {
+		databaseId: number;
+		number: number;
+		title: string;
+		state: 'OPEN' | 'CLOSED';
+		url: string;
+		repository: {
+			name: string;
+			owner: {
+				login: string;
+			};
+		};
+	} | null;
+	subIssuesSummary?: {
+		total: number;
+	};
 }
 
 

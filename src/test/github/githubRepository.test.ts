@@ -24,6 +24,7 @@ import Logger from '../../common/logger';
 import { LoggingApolloClient, LoggingOctokit } from '../../github/loggingOctokit';
 import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
 import { PullRequestModel } from '../../github/pullRequestModel';
+import { IssueModel } from '../../github/issueModel';
 import { DocumentNode, print, visit } from 'graphql';
 import { convertRESTPullRequestToRawPullRequest, parseAccount } from '../../github/utils';
 
@@ -336,6 +337,103 @@ describe('GitHubRepository', function () {
 			];
 			for (const [name, query, includesStack] of schemas) {
 				assert.strictEqual(spreads(query).includes('PullRequestStackSummary'), includesStack, name);
+			}
+		});
+	});
+
+	describe('getIssue', function () {
+		let repo: MockGitHubRepository;
+
+		beforeEach(function () {
+			const url = 'https://github.com/owner/repo';
+			const remote = new GitHubRemote('origin', url, new Protocol(url), GitHubServerType.GitHubDotCom);
+			repo = new MockGitHubRepository(remote, credentialStore, telemetry, sinon);
+		});
+
+		afterEach(function () {
+			repo.dispose();
+		});
+
+		/** An issue as the issue query returns it, with the fields that parsing reads. */
+		function graphQLIssue(overrides: Record<string, unknown> = {}) {
+			return {
+				databaseId: 1, id: 'I_1', number: 1347, url: 'https://github.com/owner/repo/issues/1347', state: 'OPEN',
+				body: '', bodyHTML: '', title: 'Child', titleHTML: 'Child', author: null,
+				comments: { nodes: [], totalCount: 0 }, createdAt: '2026-10-01T10:00:00Z', updatedAt: '2026-10-01T10:00:00Z',
+				labels: { nodes: [] }, viewerCanUpdate: false, reactions: { totalCount: 0 }, reactionGroups: [],
+				...overrides,
+			};
+		}
+
+		/** Stubs the queries for issue 1347 to return the issue, and returns the query stub. */
+		function stubIssueQuery(issue: ReturnType<typeof graphQLIssue>) {
+			const query = sinon.stub(repo, 'query').resolves({
+				data: { repository: { issue } },
+				loading: false, stale: false, networkStatus: NetworkStatus.ready,
+			});
+			const maxItemResult = {
+				data: { repository: { issues: { edges: [{ node: { number: 1347 } }] } } },
+				loading: false, stale: false, networkStatus: NetworkStatus.ready,
+			};
+			query.withArgs(match.has('query', repo.schema.MaxIssue)).resolves(maxItemResult);
+			query.withArgs(match.has('query', repo.schema.MaxPullRequest)).resolves(maxItemResult);
+			sinon.stub(IssueModel.prototype, 'getLastUpdateTime').resolves(new Date());
+			return query;
+		}
+
+		it('maps the parent issue and sub-issue total from the issue query', async function () {
+			const query = stubIssueQuery(graphQLIssue({
+				parent: { databaseId: 5, number: 42, title: 'Parent', state: 'OPEN', url: 'https://github.com/other/thing/issues/42', repository: { name: 'thing', owner: { login: 'other' } } },
+				subIssuesSummary: { total: 3 },
+			}));
+
+			const model = await repo.getIssue(1347);
+
+			assert.ok(model);
+			assert.deepStrictEqual(model.item.parentIssue, {
+				id: 5, number: 42, title: 'Parent', state: GithubItemStateEnum.Open, url: 'https://github.com/other/thing/issues/42',
+				owner: 'other', repo: 'thing', assignees: [],
+			});
+			assert.strictEqual(model.item.subIssuesTotal, 3);
+			const issueCall = query.getCalls().find(call => call.args[0].query === repo.schema.Issue);
+			assert.deepStrictEqual(issueCall?.args[0].variables, { owner: 'owner', name: 'repo', number: 1347 });
+		});
+
+		it('maps a missing parent and zero sub-issues from the issue query with comments', async function () {
+			const query = stubIssueQuery(graphQLIssue({ parent: null, subIssuesSummary: { total: 0 } }));
+
+			const model = await repo.getIssue(1347, true);
+
+			assert.ok(model);
+			assert.strictEqual(model.item.parentIssue, undefined);
+			assert.strictEqual(model.item.subIssuesTotal, 0);
+			assert.ok(query.getCalls().some(call => call.args[0].query === repo.schema.IssueWithComments));
+		});
+
+		it('leaves the sub-issue total unknown when the query does not select it', async function () {
+			stubIssueQuery(graphQLIssue());
+
+			const model = await repo.getIssue(1347);
+
+			assert.ok(model);
+			assert.strictEqual(model.item.subIssuesTotal, undefined);
+		});
+
+		it('only selects the parent and sub-issue summary on GitHub.com, since the limited schema falls back once', function () {
+			for (const queryName of ['Issue', 'IssueWithComments']) {
+				const schemas: [string, DocumentNode, boolean][] = [
+					['default', require('../../github/queries.gql')[queryName], true],
+					['extra', require('../../github/queriesExtra.gql')[queryName], true],
+					['limited', require('../../github/queriesLimited.gql')[queryName], false],
+				];
+				for (const [name, document, selectsSubIssues] of schemas) {
+					const operation = document.definitions.find(definition => definition.kind === 'OperationDefinition' && definition.name?.value === queryName);
+					const fields: string[] = [];
+					visit(operation!, { Field(node) { fields.push(node.name.value); } });
+					for (const field of ['parent', 'subIssuesSummary']) {
+						assert.strictEqual(fields.includes(field), selectsSubIssues, `${queryName} ${name} ${field}`);
+					}
+				}
 			}
 		});
 	});

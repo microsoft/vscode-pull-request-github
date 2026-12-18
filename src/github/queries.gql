@@ -270,6 +270,22 @@ query Issue($owner: String!, $name: String!, $number: Int!) {
 	repository(owner: $owner, name: $name) {
 		issue(number: $number) {
 			...IssueFragment
+			parent {
+				databaseId
+				number
+				title
+				state
+				url
+				repository {
+					name
+					owner {
+						login
+					}
+				}
+			}
+			subIssuesSummary {
+				total
+			}
 		}
 	}
 	rateLimit {
@@ -281,6 +297,22 @@ query IssueWithComments($owner: String!, $name: String!, $number: Int!) {
 	repository(owner: $owner, name: $name) {
 		issue(number: $number) {
 			...IssueWithCommentsFragment
+			parent {
+				databaseId
+				number
+				title
+				state
+				url
+				repository {
+					name
+					owner {
+						login
+					}
+				}
+			}
+			subIssuesSummary {
+				total
+			}
 		}
 	}
 	rateLimit {

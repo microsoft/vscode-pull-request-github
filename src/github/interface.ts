@@ -318,6 +318,9 @@ export interface Issue {
 	reactionCount: number;
 	reactions: Reaction[];
 	issueType?: string;
+	parentIssue?: SubIssueReference;
+	/** Number of sub-issues from the issue query; undefined when the query does not select it (limited/Enterprise schema). */
+	subIssuesTotal?: number;
 }
 
 export interface IssueReference {
@@ -326,6 +329,12 @@ export interface IssueReference {
 	title: string;
 	state: GithubItemStateEnum;
 	url: string;
+}
+
+export interface SubIssueReference extends IssueReference {
+	owner: string;
+	repo: string;
+	assignees: IAccount[];
 }
 
 export interface PullRequest extends Issue {
