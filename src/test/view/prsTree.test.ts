@@ -709,6 +709,30 @@ describe('GitHub Pull Requests view', function () {
 		);
 	});
 
+	it('offers to sign in again above the categories when SAML single sign-on refuses another repository', async function () {
+		this.timeout(10000);
+		const repository = new MockRepository();
+		await repository.addRemote('origin', 'git@github.com:aaa/bbb');
+		const folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(reposManager), credentialStore, createPrHelper, mockThemeWatcher);
+		stubRepositoryDiscovery(folderManager);
+		sinon.stub(folderManager, 'getPullRequestDefaults').resolves({ owner: 'aaa', repo: 'bbb', base: 'main' });
+		reposManager.insertFolderManager(folderManager);
+		sinon.stub(credentialStore, 'isAuthenticated').returns(true);
+		await folderManager.updateRepositories();
+		const url = 'https://github.com/owner/upstream';
+		sinon.stub(folderManager, 'samlRefusedRemotes').get(() => [new GitHubRemote('upstream', url, new Protocol(url), GitHubServerType.GitHubDotCom)]);
+		provider.initialize([], mockNotificationsManager as NotificationsManager);
+
+		const [required, signIn, ...categories] = await provider.getChildren();
+
+		assert(required instanceof PRCategoryActionNode);
+		assert(signIn instanceof PRCategoryActionNode);
+		assert.deepStrictEqual([required.type, signIn.type], [PRCategoryActionType.SamlAccessRequired, PRCategoryActionType.SamlAccess]);
+		assert.strictEqual(signIn.command?.command, 'pr.requestSamlAccess');
+		assert(categories.length > 0);
+		assert(categories.every(node => node instanceof CategoryTreeNode));
+	});
+
 	describe('All Open', function () {
 		let folderManager: FolderRepositoryManager;
 		let pullRequest: PullRequestModel;

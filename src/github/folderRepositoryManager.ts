@@ -268,6 +268,12 @@ export class FolderRepositoryManager extends Disposable {
 		);
 
 		this._register(_credentialStore.onDidInitialize(() => this.updateRepositories()));
+		// A new session, such as one from a SAML sign-in requested by another folder, may have access to refused repositories.
+		this._register(_credentialStore.onDidGetSession(() => {
+			if (!this._requestingSamlAccess && (this._samlRefusedRemotes.length > 0)) {
+				void this.retrySamlRefusedRemotes();
+			}
+		}));
 		this._register(vscode.workspace.onDidGrantWorkspaceTrust(() => this.updateRepositories()));
 		this._register({ dispose: () => disposeAll(this._onDidChangePullRequestsEvents) });
 
@@ -619,13 +625,17 @@ export class FolderRepositoryManager extends Disposable {
 				return false;
 			}
 			signedIn = true;
-			for (const remote of remotes) {
-				this._sessionIgnoredRemoteNames.delete(remote.remoteName);
-			}
-			this._samlRefusedRemotes = [];
-			await this.updateRepositories();
+			await this.retrySamlRefusedRemotes();
 		}
 		return true;
+	}
+
+	private async retrySamlRefusedRemotes(): Promise<void> {
+		for (const remote of this._samlRefusedRemotes) {
+			this._sessionIgnoredRemoteNames.delete(remote.remoteName);
+		}
+		this._samlRefusedRemotes = [];
+		await this.updateRepositories();
 	}
 
 	clearForAuthChange(): void {

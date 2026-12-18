@@ -287,11 +287,36 @@ describe('PullRequestManager', function () {
 				await manager.updateRepositories();
 				manager.clearForAuthChange();
 
-				assert.deepStrictEqual(manager.samlRefusedRemotes, []);
+				assert.strictEqual(manager.samlRefusedRemotes.length, 0);
 				await manager.updateRepositories();
 				sinon.assert.calledTwice(getMetadata);
 				sinon.assert.notCalled(showSamlMessageAndAuth);
 				assert.deepStrictEqual(manager.samlRefusedRemotes.map(remote => remote.remoteName), ['origin']);
+			});
+
+			it('tries a refused repository again without asking when a new session arrives', async function () {
+				const sessions = new EventEmitter<void>();
+				sinon.replace(manager.credentialStore, 'onDidGetSession', sessions.event);
+				// Subscribes to the replaced event, like a folder whose repositories another folder's sign-in can unlock.
+				const folder = new FolderRepositoryManager(1, new MockExtensionContext(), repository, telemetry, git, manager.credentialStore, new CreatePullRequestHelper(), mockThemeWatcher);
+				sinon.stub(folder, 'getAssignableUsers').resolves({});
+				const showWarningMessage = sinon.stub(window, 'showWarningMessage');
+				try {
+					await folder.updateRepositories();
+					assert.strictEqual(folder.gitHubRepositories.length, 0);
+
+					hasAccess = true;
+					const reloaded = new Promise<void>(resolve => folder.onDidChangeRepositories(() => resolve()));
+					sessions.fire();
+					await reloaded;
+
+					sinon.assert.notCalled(showWarningMessage);
+					sinon.assert.notCalled(showSamlMessageAndAuth);
+					assert.strictEqual(folder.samlRefusedRemotes.length, 0);
+					assert.deepStrictEqual(folder.gitHubRepositories.map(repo => repo.remote.remoteName), ['origin']);
+				} finally {
+					folder.dispose();
+				}
 			});
 
 			it('names the repository and folder and loads the repository after signing in again', async function () {
@@ -310,12 +335,11 @@ describe('PullRequestManager', function () {
 				assert.ok(message.includes('owner/repo'), message);
 				assert.ok(message.includes(repository.rootUri.fsPath), message);
 				assert.strictEqual(options.modal, true);
-				assert.ok(options.detail.includes('https://github.com/orgs/owner/sso'), options.detail);
-				assert.ok(options.detail.includes('replaces the GitHub sign-in used elsewhere in VS Code'), options.detail);
+				assert.strictEqual(options.detail, 'Start a single sign-on session at https://github.com/orgs/owner/sso first, then sign in again. A new sign-in only gets access to organizations that have an active single sign-on session.\n\nSigning in again replaces the GitHub sign-in used elsewhere in VS Code.');
 				assert.deepStrictEqual(openExternal.getCalls().map(call => call.args[0].toString()), ['https://github.com/orgs/owner/sso']);
 				assert.ok(showSamlMessageAndAuth.calledOnceWithExactly(['owner']));
 				sinon.assert.callOrder(openExternal, showSamlMessageAndAuth);
-				assert.deepStrictEqual(manager.samlRefusedRemotes, []);
+				assert.strictEqual(manager.samlRefusedRemotes.length, 0);
 				assert.deepStrictEqual(manager.gitHubRepositories.map(repo => repo.remote.remoteName), ['origin']);
 			});
 
