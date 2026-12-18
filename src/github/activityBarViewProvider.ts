@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import { openItemOnGitHub } from '../commands';
 import { addAttestationCommit, isAttestationCommitsEnabled } from './attestationCommit';
+import { deferAutoStashRestore } from './autoStash';
 import { FolderRepositoryManager } from './folderRepositoryManager';
 import { GithubItemStateEnum, IAccount, MergeMethod, PullRequestStack, ReviewEventEnum, ReviewState } from './interface';
 import { isCopilotOnMyBehalf, PullRequestModel } from './pullRequestModel';
@@ -133,8 +134,10 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				return this.updateBranch(message);
 			case 'pr.re-request-review':
 				return this.reRequestReview(message);
-			case 'pr.enqueue':
-				return PullRequestReviewCommon.enqueue(this.getReviewContext(), message);
+			case 'pr.enqueue': {
+				const context = this.getReviewContext();
+				return deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.enqueue(context, message));
+			}
 			case 'pr.dequeue':
 				return PullRequestReviewCommon.dequeue(this.getReviewContext(), message);
 			case 'pr.open-check-details':
@@ -145,7 +148,8 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 	}
 
 	private async checkoutDefaultBranch(message: IRequestMessage<string>): Promise<void> {
-		return PullRequestReviewCommon.checkoutDefaultBranch(this.getReviewContext(), message);
+		const context = this.getReviewContext();
+		return deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.checkoutDefaultBranch(context, message));
 	}
 
 	private reRequestReview(message: IRequestMessage<string>): Promise<void> {
@@ -530,7 +534,8 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 	}
 
 	private async deleteBranch(message: IRequestMessage<any>) {
-		const result = await PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, this._item);
+		const item = this._item;
+		const result = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.deleteBranch(this._folderRepositoryManager, item));
 		await this._replyMessage(message, result.message);
 	}
 
@@ -550,7 +555,8 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 		message: IRequestMessage<MergeArguments>,
 	): Promise<void> {
 		const { title, description, method } = message.args;
-		const email = await this._folderRepositoryManager.getPreferredEmail(this._item);
+		const item = this._item;
+		const email = await this._folderRepositoryManager.getPreferredEmail(item);
 		const yes = vscode.l10n.t('Yes');
 		const confirmation = await vscode.window.showInformationMessage(
 			vscode.l10n.t('Merge this pull request?'),
@@ -562,7 +568,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 			return;
 		}
 		try {
-			const result = await this._item.merge(this._folderRepositoryManager.repository, title, description, method, email);
+			const result = await item.merge(this._folderRepositoryManager.repository, title, description, method, email);
 
 			if (!result.merged) {
 				vscode.window.showErrorMessage(vscode.l10n.t('Merging pull request failed: {0}', result?.message ?? ''));
@@ -572,7 +578,7 @@ export class PullRequestViewProvider extends WebviewViewBase implements vscode.W
 				state: result.merged ? GithubItemStateEnum.Merged : GithubItemStateEnum.Open,
 			});
 			if (result.merged) {
-				const branchDeletionMessage = await PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, this._item);
+				const branchDeletionMessage = await deferAutoStashRestore(this._folderRepositoryManager.repository, () => PullRequestReviewCommon.handleBranchDeletionAfterMerge(this._folderRepositoryManager, item));
 				if (branchDeletionMessage) {
 					this._postMessage(branchDeletionMessage);
 				}

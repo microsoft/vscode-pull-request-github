@@ -45,6 +45,7 @@ import * as emoji from '../../common/emoji';
 import Logger from '../../common/logger';
 import { CreateRecommendedStackArgs, DeleteCommentReply, Issue, IssuePreview, OpenCheckDetailsArgs, OverviewItemPreview, PullRequest, PullRequestPreview, UpdateStackAutoMergeArgs } from '../../github/views';
 import * as stackGit from '../../github/updateStackBranches';
+import * as autoStash from '../../github/autoStash';
 import { lockedStacks } from '../../github/pullRequestStackUpdate';
 import { IRequestMessage } from '../../common/webview';
 import { getGitHubCommitFileSystemProvider } from '../../view/githubFileContentProvider';
@@ -3412,6 +3413,23 @@ describe('PullRequestOverview', function () {
 			sinon.assert.calledWithExactly(replyMessage, message, response);
 			sinon.assert.calledOnce(refreshPanel);
 			sinon.assert.notCalled(postMessage);
+		});
+
+		it('deletes the branch of the pull request it was asked for when the panel shows another one before deleting starts', async function () {
+			const { panel } = await createPanel();
+			const requested = (panel as any)._item;
+			const other = new PullRequestModel(credentialStore, telemetry, repo, remote, convertRESTPullRequestToRawPullRequest(new PullRequestBuilder().number(1001).build(), repo));
+			// While an auto-stash restore is in progress, the deletion waits for it, and the panel can switch pull requests meanwhile.
+			sinon.stub(autoStash, 'deferAutoStashRestore').callsFake(async (_repository: Repository, operation: () => Promise<unknown>) => {
+				(panel as any)._item = other;
+				return operation();
+			});
+			const deleteBranch = sinon.stub(PullRequestReviewCommon, 'deleteBranch').resolves({ isReply: true, message: {} });
+			sinon.stub(panel as any, '_replyMessage').resolves();
+
+			await (panel as any).deleteBranch({ req: '1', command: 'pr.deleteBranch', args: undefined });
+
+			assert.deepStrictEqual(deleteBranch.getCalls().map(call => (call.args[1] as PullRequestModel).number), [requested.number]);
 		});
 	});
 

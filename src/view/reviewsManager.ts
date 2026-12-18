@@ -13,9 +13,11 @@ import { Repository } from '../api/api';
 import { GitApiImpl, Status } from '../api/api1';
 import { Disposable } from '../common/lifecycle';
 import * as PersistentState from '../common/persistentState';
+import { AUTO_STASH_ON_CHECKOUT, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { Schemes } from '../common/uri';
 import { formatError, isDescendant } from '../common/utils';
+import { autoStashBeforeCheckout, deferAutoStashRestore } from '../github/autoStash';
 import { CopilotRemoteAgentManager } from '../github/copilotRemoteAgent';
 import { CredentialStore } from '../github/credentials';
 import { FolderRepositoryManager } from '../github/folderRepositoryManager';
@@ -143,31 +145,34 @@ export class ReviewsManager extends Disposable {
 		// If we don't have a repository from the node, use the one from the folder manager
 		const repositoryToCheck = repository || folderManager.repository;
 
-		// Check for uncommitted changes before proceeding with checkout
-		const shouldProceed = await handleUncommittedChanges(repositoryToCheck);
-		if (!shouldProceed) {
-			return; // User cancelled or there was an error handling changes
-		}
-
-		/* __GDPR__
-			"pr.checkout" : {
-				"fromDescriptionPage" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" }
+		// No auto-stash is restored between the check for uncommitted changes and the checkout.
+		return deferAutoStashRestore(repositoryToCheck, async () => {
+			// Check for uncommitted changes before proceeding with checkout
+			const shouldProceed = await handleUncommittedChanges(repositoryToCheck, pullRequestModel.number);
+			if (!shouldProceed) {
+				return; // User cancelled or there was an error handling changes
 			}
-		*/
-		this._telemetry.sendTelemetryEvent('pr.checkout', { fromDescription: isFromDescription.toString() });
 
-		return vscode.window.withProgress(
-			{
-				location: vscode.ProgressLocation.SourceControl,
-				title: vscode.l10n.t('Switching to Pull Request #{0}', pullRequestModel.number),
-			},
-			async () => {
-				await ReviewManager.getReviewManagerForRepository(
-					this._reviewManagers,
-					pullRequestModel.githubRepository,
-					repository
-				)?.switch(pullRequestModel);
-			});
+			/* __GDPR__
+				"pr.checkout" : {
+					"fromDescriptionPage" : { "classification": "SystemMetaData", "purpose": "FeatureInsight" }
+				}
+			*/
+			this._telemetry.sendTelemetryEvent('pr.checkout', { fromDescription: isFromDescription.toString() });
+
+			return vscode.window.withProgress(
+				{
+					location: vscode.ProgressLocation.SourceControl,
+					title: vscode.l10n.t('Switching to Pull Request #{0}', pullRequestModel.number),
+				},
+				async () => {
+					await ReviewManager.getReviewManagerForRepository(
+						this._reviewManagers,
+						pullRequestModel.githubRepository,
+						repository
+					)?.switch(pullRequestModel);
+				});
+		});
 	};
 }
 
@@ -184,9 +189,18 @@ const UNCOMMITTED_CHANGES_STORAGE_KEY = 'showWarning';
 /**
  * Shows a modal dialog when there are uncommitted changes during PR checkout
  * @param repository The git repository with uncommitted changes
+ * @param prNumber The number of the pull request that is checked out
  * @returns Promise<boolean> true if user chose to proceed (after staging/discarding), false if cancelled
  */
-async function handleUncommittedChanges(repository: Repository): Promise<boolean> {
+async function handleUncommittedChanges(repository: Repository, prNumber: number): Promise<boolean> {
+	if (vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(AUTO_STASH_ON_CHECKOUT, false)) {
+		// The stash is restored when the repository returns to the current branch (see ReviewManager).
+		const result = await autoStashBeforeCheckout(repository, prNumber);
+		if (result !== 'unsupported') {
+			return result !== 'failed';
+		}
+	}
+
 	// Check if user has disabled the warning using persistent state
 	if (PersistentState.fetch(UNCOMMITTED_CHANGES_SCOPE, UNCOMMITTED_CHANGES_STORAGE_KEY) === false) {
 		return true; // User has disabled warnings, proceed without showing dialog
