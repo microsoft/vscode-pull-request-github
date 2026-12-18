@@ -88,7 +88,7 @@ export class CommitNode extends TreeNode implements vscode.TreeItem {
 				),
 				toReviewUri(
 					uri,
-					fileName,
+					change.previous_filename ?? fileName,
 					undefined,
 					this.commit.sha,
 					true,
