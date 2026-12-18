@@ -1490,6 +1490,11 @@ export class ReviewManager extends Disposable {
 	}
 
 	public async createPullRequest(compareBranch?: string): Promise<void> {
+		if ((this._folderRepoManager.gitHubRepositories.length === 0) && (this._folderRepoManager.samlRefusedRemotes.length > 0)
+			&& !(await this._folderRepoManager.requestSamlAccess())) {
+			return;
+		}
+
 		const postCreate = async (createdPR: PullRequestModel | undefined) => {
 			if (!createdPR) {
 				return;

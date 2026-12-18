@@ -681,9 +681,28 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 		return item;
 	}
 
+	/**
+	 * Repositories refused by SAML single sign-on aren't loaded. Access is only requested when the user asks for it,
+	 * not when the repositories load.
+	 */
+	private samlAccessNodes(): PRCategoryActionNode[] {
+		if (!this._reposManager?.folderManagers.some(manager => manager.samlRefusedRemotes.length > 0)) {
+			return [];
+		}
+		return [
+			new PRCategoryActionNode(this, PRCategoryActionType.SamlAccessRequired),
+			new PRCategoryActionNode(this, PRCategoryActionType.SamlAccess),
+		];
+	}
+
 	private needsRemotes(remotes: readonly Remote[]) {
 		if (this._reposManager?.state === ReposManagerState.NeedsAuthentication) {
 			return [];
+		}
+
+		const samlAccessNodes = this.samlAccessNodes();
+		if (samlAccessNodes.length > 0) {
+			return samlAccessNodes;
 		}
 
 		const remotesSetting = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<string[]>(REMOTES);
@@ -793,7 +812,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 			}
 
 			this._children = result;
-			return result;
+			return [...this.samlAccessNodes(), ...result];
 		}
 
 		if (

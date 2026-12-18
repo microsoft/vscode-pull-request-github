@@ -303,6 +303,7 @@
 	"command.pr.diffOutdatedCommentWithHead.title": "Diff Comment with HEAD",
 	"command.pr.signinAndRefreshList.title": "Sign in and Refresh",
 	"command.pr.configureRemotes.title": "Configure Remotes...",
+	"command.pr.requestSamlAccess.title": "Sign In Again for SAML Single Sign-On Access",
 	"command.pr.refreshActivePullRequest.title": "Refresh",
 	"command.pr.markFileAsViewed.title": "Mark File As Viewed",
 	"command.pr.unmarkFileAsViewed.title": "Mark File As Not Viewed",

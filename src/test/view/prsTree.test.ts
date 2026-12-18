@@ -29,6 +29,7 @@ import { CategoryTreeNode, PRCategoryActionNode, PRCategoryActionType } from '..
 import { GitHubRemote, Remote } from '../../common/remote';
 import { Protocol } from '../../common/protocol';
 import { CredentialStore, GitHub } from '../../github/credentials';
+import { GitHubRepository } from '../../github/githubRepository';
 import { GitApiImpl } from '../../api/api1';
 import { RepositoriesManager } from '../../github/repositoriesManager';
 import { LoggingApolloClient, LoggingOctokit, RateLogger } from '../../github/loggingOctokit';
@@ -367,6 +368,25 @@ describe('GitHub Pull Requests view', function () {
 		assert.strictEqual(rootNodes.length, 0);
 	});
 
+	it('offers to sign in again when SAML single sign-on refuses the only repository', async function () {
+		const repository = new MockRepository();
+		await repository.addRemote('origin', 'https://github.com/owner/repo');
+		const folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(reposManager), credentialStore, createPrHelper, mockThemeWatcher);
+		reposManager.insertFolderManager(folderManager);
+		sinon.stub(credentialStore, 'isAuthenticated').returns(true);
+		sinon.stub(GitHubRepository.prototype, 'getMetadata').rejects(Object.assign(new Error('Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.'), { status: 403 }));
+		const showSamlMessageAndAuth = sinon.stub(credentialStore, 'showSamlMessageAndAuth');
+		await folderManager.updateRepositories();
+		provider.initialize([], mockNotificationsManager as NotificationsManager);
+
+		const children = await provider.getChildren();
+		const actions = children.filter(child => child instanceof PRCategoryActionNode);
+		assert.strictEqual(actions.length, children.length);
+		assert.deepStrictEqual(actions.map(action => action.type), [PRCategoryActionType.SamlAccessRequired, PRCategoryActionType.SamlAccess]);
+		assert.strictEqual(actions[1].command?.command, 'pr.requestSamlAccess');
+		sinon.assert.notCalled(showSamlMessageAndAuth);
+	});
+
 	describe('Enterprise host guidance', function () {
 		const hostA = vscode.Uri.parse('https://host-a.example');
 		const hostB = vscode.Uri.parse('https://host-b.example:8443/deployment');
@@ -687,6 +707,30 @@ describe('GitHub Pull Requests view', function () {
 			treeItems.map(n => n.label),
 			['Copilot on My Behalf', 'Local Pull Request Branches', 'Waiting For My Review', 'Created By Me', 'All Open'],
 		);
+	});
+
+	it('offers to sign in again above the categories when SAML single sign-on refuses another repository', async function () {
+		this.timeout(10000);
+		const repository = new MockRepository();
+		await repository.addRemote('origin', 'git@github.com:aaa/bbb');
+		const folderManager = new FolderRepositoryManager(0, context, repository, telemetry, new GitApiImpl(reposManager), credentialStore, createPrHelper, mockThemeWatcher);
+		stubRepositoryDiscovery(folderManager);
+		sinon.stub(folderManager, 'getPullRequestDefaults').resolves({ owner: 'aaa', repo: 'bbb', base: 'main' });
+		reposManager.insertFolderManager(folderManager);
+		sinon.stub(credentialStore, 'isAuthenticated').returns(true);
+		await folderManager.updateRepositories();
+		const url = 'https://github.com/owner/upstream';
+		sinon.stub(folderManager, 'samlRefusedRemotes').get(() => [new GitHubRemote('upstream', url, new Protocol(url), GitHubServerType.GitHubDotCom)]);
+		provider.initialize([], mockNotificationsManager as NotificationsManager);
+
+		const [required, signIn, ...categories] = await provider.getChildren();
+
+		assert(required instanceof PRCategoryActionNode);
+		assert(signIn instanceof PRCategoryActionNode);
+		assert.deepStrictEqual([required.type, signIn.type], [PRCategoryActionType.SamlAccessRequired, PRCategoryActionType.SamlAccess]);
+		assert.strictEqual(signIn.command?.command, 'pr.requestSamlAccess');
+		assert(categories.length > 0);
+		assert(categories.every(node => node instanceof CategoryTreeNode));
 	});
 
 	describe('All Open', function () {

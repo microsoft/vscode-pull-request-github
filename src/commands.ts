@@ -1282,6 +1282,17 @@ export function registerCommands(
 	);
 
 	context.subscriptions.push(
+		vscode.commands.registerCommand('pr.requestSamlAccess', async () => {
+			const folderManager = await chooseItem<FolderRepositoryManager>(
+				reposManager.folderManagers.filter(manager => manager.samlRefusedRemotes.length > 0),
+				manager => ({ label: pathLib.basename(manager.repository.rootUri.fsPath), description: manager.repository.rootUri.fsPath }),
+				{ placeHolder: vscode.l10n.t('Choose a repository to sign in for') },
+			);
+			return folderManager?.requestSamlAccess();
+		}),
+	);
+
+	context.subscriptions.push(
 		vscode.commands.registerCommand('pr.startReview', async (reply: CommentReply) => {
 			/* __GDPR__
 			"pr.startReview" : {}

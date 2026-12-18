@@ -1433,6 +1433,11 @@
 				"category": "%command.pull.request.category%"
 			},
 			{
+				"command": "pr.requestSamlAccess",
+				"title": "%command.pr.requestSamlAccess.title%",
+				"category": "%command.pull.request.category%"
+			},
+			{
 				"command": "pr.refreshActivePullRequest",
 				"title": "%command.pr.refreshActivePullRequest.title%",
 				"category": "%command.pull.request.category%",
@@ -2518,6 +2523,10 @@
 				},
 				{
 					"command": "pr.signinAndRefreshList",
+					"when": "false"
+				},
+				{
+					"command": "pr.requestSamlAccess",
 					"when": "false"
 				},
 				{

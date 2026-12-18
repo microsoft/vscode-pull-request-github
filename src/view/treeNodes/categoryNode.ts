@@ -32,6 +32,8 @@ export enum PRCategoryActionType {
 	NoMatchingRemotes,
 	ConfigureRemotes,
 	ConfigureEnterprise,
+	SamlAccessRequired,
+	SamlAccess,
 }
 
 export class PRCategoryActionNode extends TreeNode implements vscode.TreeItem {
@@ -100,6 +102,17 @@ export class PRCategoryActionNode extends TreeNode implements vscode.TreeItem {
 					title: vscode.l10n.t('Configure GitHub Enterprise'),
 					command: 'workbench.action.openSettings',
 					arguments: [`${GITHUB_ENTERPRISE}.${URIS}`],
+				};
+				break;
+			case PRCategoryActionType.SamlAccessRequired:
+				this.label = vscode.l10n.t('SAML single sign-on access is required.');
+				break;
+			case PRCategoryActionType.SamlAccess:
+				this.label = vscode.l10n.t('Sign in again...');
+				this.command = {
+					title: vscode.l10n.t('Sign in again'),
+					command: 'pr.requestSamlAccess',
+					arguments: [],
 				};
 				break;
 			default:
