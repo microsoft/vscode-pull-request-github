@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { DiffChangeType, DiffHunk, DiffLine, parseDiffHunk } from './diffHunk';
+import { patchCoordinates } from '@mattbusel/throng-review/coordinates';
+import type { DiffHunk, DiffLine } from './diffHunk';
 
 /**
  * Line position in a git diff is 1 based, except for the case when the original or changed file have
@@ -31,72 +32,57 @@ export function getDiffLineByPosition(diffHunks: DiffHunk[], diffLineNumber: num
 	return undefined;
 }
 
-export function mapOldPositionToNew(patch: string, line: number, documentLineCount?: number): number {
-	const diffReader = parseDiffHunk(patch);
-	let diffIter = diffReader.next();
-
+// Match unchanged lines exactly. Within a replacement, keep the relative
+// position up to the last replacement line. A pure deletion has no peer.
+function mapPosition(patch: string, line: number, reverse: boolean): number {
 	let delta = 0;
-	while (!diffIter.done) {
-		const diffHunk: DiffHunk = diffIter.value;
+	let start = 0;
+	let targetStart = 0;
+	let removed = 0;
+	let added = 0;
 
-		if (diffHunk.oldLineNumber > line) {
-			// No-op
-		} else if (diffHunk.oldLineNumber + diffHunk.oldLength - 1 < line) {
-			delta += diffHunk.newLength - diffHunk.oldLength;
-		} else if (documentLineCount === diffHunk.newLength) {
-			// The diff doesn't give us enough information to do a good calculation as entire document was added or removed
-			delta += diffHunk.newLength - diffHunk.oldLength;
-			return line + delta;
-		} else {
-			// Part of the hunk is before line, part is after.
-			for (const diffLine of diffHunk.diffLines) {
-				if (diffLine.oldLineNumber > line) {
-					return line + delta;
-				}
-				if (diffLine.type === DiffChangeType.Add) {
-					delta++;
-				} else if (diffLine.type === DiffChangeType.Delete) {
-					delta--;
-				}
+	const replacementPosition = () => targetStart + Math.min(line - start, Math.max(0, added - 1));
+
+	for (const row of patchCoordinates(patch)) {
+		const from = reverse ? row.newLine : row.oldLine;
+		const to = reverse ? row.oldLine : row.newLine;
+		// An insertion has no source coordinate. Undo the shift up to this row.
+		const position = from ?? (to! - delta);
+		if (row.type === 'context' || position !== start + removed) {
+			if (line < start + removed) {
+				return replacementPosition();
 			}
-			return line + delta;
+			if (position > line) {
+				return line + delta;
+			}
+			start = position;
+			targetStart = position + delta;
+			removed = added = 0;
 		}
-
-		diffIter = diffReader.next();
+		if (row.type === 'context') {
+			if (position === line) {
+				return to!;
+			}
+		} else if (from === null) {
+			added++;
+			delta++;
+		} else {
+			removed++;
+			delta--;
+		}
 	}
-
+	if (line < start + removed) {
+		return replacementPosition();
+	}
 	return line + delta;
 }
 
+export function mapOldPositionToNew(patch: string, line: number, documentLineCount?: number): number {
+	const mapped = mapPosition(patch, line, false);
+	return documentLineCount === undefined ? mapped : Math.min(mapped, documentLineCount);
+}
+
+// The editor passes and expects zero-based positions, unlike GitHub.
 export function mapNewPositionToOld(patch: string, line: number): number {
-	const diffReader = parseDiffHunk(patch);
-	let diffIter = diffReader.next();
-
-	let delta = 0;
-	while (!diffIter.done) {
-		const diffHunk: DiffHunk = diffIter.value;
-
-		if (diffHunk.newLineNumber > line) {
-			// No-op
-		} else if (diffHunk.newLineNumber + diffHunk.newLength - 1 < line) {
-			delta += diffHunk.oldLength - diffHunk.newLength;
-		} else {
-			// Part of the hunk is before line, part is after.
-			for (const diffLine of diffHunk.diffLines) {
-				if (diffLine.type === DiffChangeType.Add) {
-					delta--;
-				} else if (diffLine.type === DiffChangeType.Delete) {
-					delta++;
-				}
-				if (diffLine.newLineNumber > line) {
-					return line + delta;
-				}
-			}
-			return line + delta;
-		}
-
-		diffIter = diffReader.next();
-	}
-
-	return line + delta;
+	return mapPosition(patch, line + 1, true) - 1;
 }

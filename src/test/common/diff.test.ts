@@ -3,6 +3,8 @@ import { parseDiffHunk, DiffHunk, getModifiedContentFromDiffHunk } from '../../c
 import { DiffLine, DiffChangeType } from '../../common/diffHunk';
 import {
 	getDiffLineByPosition,
+	mapNewPositionToOld,
+	mapOldPositionToNew,
 } from '../../common/diffPositionMapping';
 
 const diff_hunk_0 = [
@@ -228,5 +230,30 @@ describe('diff hunk parsing', () => {
 			const modifiedContent = getModifiedContentFromDiffHunk(originalContent, patch);
 			assert.strictEqual(modifiedContent, expectedModifiedContent);
 		});
+	});
+});
+
+describe('review thread positions after local edits', () => {
+	it('keeps the line before an insertion and maps the line after it', () => {
+		const patch = '@@ -1,2 +1,3 @@\n first\n+local\n second';
+		assert.strictEqual(mapOldPositionToNew(patch, 1), 1);
+		assert.strictEqual(mapOldPositionToNew(patch, 1, 3), 1);
+		assert.strictEqual(mapOldPositionToNew(patch, 2), 3);
+		assert.strictEqual(mapNewPositionToOld(patch, 0), 0);
+		assert.strictEqual(mapNewPositionToOld(patch, 2), 1);
+	});
+
+	it('round trips unchanged lines around zero-context insertions and deletions', () => {
+		const patch = '@@ -2,0 +3,2 @@\n+a\n+b\n@@ -5 +6,0 @@\n-removed';
+		for (const [oldLine, newLine] of [[1, 1], [2, 2], [3, 5], [4, 6], [6, 7]]) {
+			assert.strictEqual(mapOldPositionToNew(patch, oldLine), newLine);
+			assert.strictEqual(mapNewPositionToOld(patch, newLine - 1), oldLine - 1);
+		}
+	});
+
+	it('keeps positions within a replacement block', () => {
+		const patch = '@@ -1,3 +1,3 @@\n-a\n-b\n-c\n+x\n+y\n+z';
+		assert.strictEqual(mapOldPositionToNew(patch, 2, 3), 2);
+		assert.strictEqual(mapNewPositionToOld(patch, 1), 1);
 	});
 });
