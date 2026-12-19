@@ -32,57 +32,48 @@ export function getDiffLineByPosition(diffHunks: DiffHunk[], diffLineNumber: num
 	return undefined;
 }
 
-// Match unchanged lines exactly. Within a replacement, keep the relative
-// position up to the last replacement line. A pure deletion has no peer.
-function mapPosition(patch: string, line: number, reverse: boolean, boundary?: 'start' | 'end'): number {
+// Git lists removed and added rows separately. Pair them by offset within each
+// edit so existing thread anchors and new comment targets agree on shared rows.
+function* editBlocks(patch: string) {
 	let delta = 0;
-	let start = 0;
-	let targetStart = 0;
-	let removed = 0;
-	let added = 0;
-
-	const replacementPosition = () => {
-		if (added > 0) {
-			return targetStart + Math.min(line - start, added - 1);
-		}
-		// Only existing threads can fall back to a neighbour. Trim new ranges
-		// inward so their endpoints cross when the entire hunk disappeared.
-		if (boundary) {
-			return boundary === 'start' ? targetStart : targetStart - 1;
-		}
-		return Math.max(1, targetStart - 1);
-	};
-
+	let block: { oldStart: number; newStart: number; removed: number; added: number } | undefined;
 	for (const row of patchCoordinates(patch)) {
-		const from = reverse ? row.newLine : row.oldLine;
-		const to = reverse ? row.oldLine : row.newLine;
-		// An insertion has no source coordinate. Undo the shift up to this row.
-		const position = from ?? (to! - delta);
-		if (row.type === 'context' || position !== start + removed) {
-			if (line < start + removed) {
-				return replacementPosition();
-			}
-			if (position > line) {
-				return line + delta;
-			}
-			start = position;
-			targetStart = position + delta;
-			removed = added = 0;
+		const position = row.oldLine ?? (row.newLine! - delta);
+		if (block && (row.type === 'context' || position !== block.oldStart + block.removed)) {
+			yield block;
+			block = undefined;
 		}
 		if (row.type === 'context') {
-			if (position === line) {
-				return to!;
-			}
-		} else if (from === null) {
-			added++;
+			continue;
+		}
+		block ??= { oldStart: position, newStart: position + delta, removed: 0, added: 0 };
+		if (row.type === 'added') {
+			block.added++;
 			delta++;
 		} else {
-			removed++;
+			block.removed++;
 			delta--;
 		}
 	}
-	if (line < start + removed) {
-		return replacementPosition();
+	if (block) {
+		yield block;
+	}
+}
+
+function mapPosition(patch: string, line: number, reverse: boolean): number {
+	let delta = 0;
+	for (const block of editBlocks(patch)) {
+		const start = reverse ? block.newStart : block.oldStart;
+		const removed = reverse ? block.added : block.removed;
+		const added = reverse ? block.removed : block.added;
+		if (line < start) {
+			break;
+		}
+		if (line < start + removed) {
+			// Existing threads can fall back to the last replacement or preceding line.
+			return Math.max(1, start + delta + Math.min(line - start, added - 1));
+		}
+		delta += added - removed;
 	}
 	return line + delta;
 }
@@ -97,11 +88,48 @@ export function mapNewPositionToOld(patch: string, line: number): number {
 	return mapPosition(patch, line + 1, true) - 1;
 }
 
-export function mapCommentRange(patch: string, firstLine: number, length: number, documentLineCount: number) {
-	if (firstLine < 1 || length < 1) {
-		return undefined;
+// Intersect ordered PR hunks with runs of lines that have a counterpart on
+// both sides. A local insertion breaks a run, even inside a single PR hunk.
+export function mapCommentRanges(
+	patch: string,
+	hunks: readonly Pick<DiffHunk, 'newLineNumber' | 'newLength'>[],
+	documentLineCount: number,
+) {
+	const ranges: { start: number; end: number }[] = [];
+	let index = 0;
+	let first = 1;
+	let delta = 0;
+
+	function addThrough(last: number) {
+		while (index < hunks.length) {
+			const { newLineNumber, newLength } = hunks[index];
+			if (newLineNumber > last) {
+				break;
+			}
+			const hunkEnd = newLineNumber + newLength - 1;
+			const start = Math.max(first, newLineNumber) + delta;
+			const end = Math.min(documentLineCount, Math.min(last, hunkEnd) + delta);
+			if (newLineNumber > 0 && start <= end) {
+				ranges.push({ start, end });
+			}
+			if (hunkEnd > last) {
+				break;
+			}
+			index++;
+		}
 	}
-	const start = mapPosition(patch, firstLine, false, 'start');
-	const end = Math.min(mapPosition(patch, firstLine + length - 1, false, 'end'), documentLineCount);
-	return start <= end ? { start, end } : undefined;
+
+	for (const { oldStart, removed, added } of editBlocks(patch)) {
+		if (removed === added) {
+			continue;
+		}
+		addThrough(oldStart + Math.min(removed, added) - 1);
+		if (index === hunks.length) {
+			return ranges;
+		}
+		first = oldStart + removed;
+		delta += added - removed;
+	}
+	addThrough(Infinity);
+	return ranges;
 }

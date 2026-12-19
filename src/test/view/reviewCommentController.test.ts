@@ -23,7 +23,7 @@ import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRe
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
 import { GHPRComment, GHPRCommentThread, TemporaryComment } from '../../github/prComment';
-import { DiffHunk, DiffLine } from '../../common/diffHunk';
+import { DiffHunk, DiffLine, parseDiffHunk } from '../../common/diffHunk';
 import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
 import { GitApiImpl } from '../../api/api1';
 import { DiffSide, IComment, SubjectType } from '../../common/comment';
@@ -233,10 +233,15 @@ describe('ReviewCommentController', function () {
 		const cancellation = new vscode.CancellationTokenSource();
 		context.subscriptions.push(controller, change, cancellation);
 		sinon.stub(gitApiImpl, 'repositories').get(() => [repository]);
-		sinon.stub(change.changeModel, 'diffHunks').resolves([new DiffHunk(1, 0, 2, 1, 0)]);
-		sinon.stub(repository, 'diffWith').resolves('@@ -2 +1,0 @@\n-deleted\n');
+		const diffHunks = sinon.stub(change.changeModel, 'diffHunks').resolves([new DiffHunk(1, 0, 2, 1, 0)]);
+		const localDiff = sinon.stub(repository, 'diffWith').resolves('@@ -2 +1,0 @@\n-deleted\n');
 
 		const document = { uri, lineCount: 3 } as vscode.TextDocument;
+		assert.deepStrictEqual(await controller.provideCommentingRanges(document, cancellation.token), {
+			ranges: [], enableFileComments: true,
+		});
+		localDiff.resolves('');
+		diffHunks.resolves([...parseDiffHunk('@@ -3 +2,0 @@\n-gone')]);
 		assert.deepStrictEqual(await controller.provideCommentingRanges(document, cancellation.token), {
 			ranges: [], enableFileComments: true,
 		});

@@ -3,7 +3,7 @@ import { parseDiffHunk, DiffHunk, getModifiedContentFromDiffHunk } from '../../c
 import { DiffLine, DiffChangeType } from '../../common/diffHunk';
 import {
 	getDiffLineByPosition,
-	mapCommentRange,
+	mapCommentRanges,
 	mapNewPositionToOld,
 	mapOldPositionToNew,
 } from '../../common/diffPositionMapping';
@@ -235,6 +235,28 @@ describe('diff hunk parsing', () => {
 });
 
 describe('review thread positions after local edits', () => {
+	function commentRanges(patch: string, newLineNumber: number, newLength: number, lineCount: number) {
+		return mapCommentRanges(patch, [{ newLineNumber, newLength }], lineCount);
+	}
+
+	it('does not offer locally inserted lines inside a PR hunk', () => {
+		const patch = '@@ -1,2 +1,3 @@\n first\n+local\n second';
+		assert.deepStrictEqual(commentRanges(patch, 1, 2, 3), [{ start: 1, end: 1 }, { start: 3, end: 3 }]);
+	});
+
+	it('keeps an existing thread but excludes the unpaired tail of a shorter replacement', () => {
+		const patch = '@@ -2,2 +2 @@\n-x\n-y\n+z';
+		assert.strictEqual(mapOldPositionToNew(patch, 3), 2);
+		assert.deepStrictEqual(commentRanges(patch, 3, 1, 3), []);
+		assert.deepStrictEqual(commentRanges(patch, 2, 2, 3), [{ start: 2, end: 2 }]);
+	});
+
+	it('preserves explicit zero counts while defaulting omitted counts to one', () => {
+		const hunks = [...parseDiffHunk('@@ -3 +2,0 @@\n-gone\n@@ -5,0 +5 @@\n+new')];
+		assert.deepStrictEqual(hunks.map(h => [h.oldLength, h.newLength]), [[1, 0], [0, 1]]);
+		assert.deepStrictEqual(mapCommentRanges('', hunks, 5), [{ start: 5, end: 5 }]);
+	});
+
 	it('keeps the line before an insertion and maps the line after it', () => {
 		const patch = '@@ -1,2 +1,3 @@\n first\n+local\n second';
 		assert.strictEqual(mapOldPositionToNew(patch, 1), 1);
@@ -261,16 +283,16 @@ describe('review thread positions after local edits', () => {
 
 	it('never offers a fallback thread location as a new comment target', () => {
 		const patch = '@@ -1,4 +1,2 @@\n keep\n-first\n-second\n tail';
-		assert.strictEqual(mapCommentRange(patch, 2, 2, 3), undefined);
-		assert.strictEqual(mapCommentRange('@@ -1 +0,0 @@\n-last', 1, 1, 1), undefined);
-		assert.strictEqual(mapCommentRange('', 2, 0, 3), undefined);
+		assert.deepStrictEqual(commentRanges(patch, 2, 2, 3), []);
+		assert.deepStrictEqual(commentRanges('@@ -1 +0,0 @@\n-last', 1, 1, 1), []);
+		assert.deepStrictEqual(commentRanges('', 2, 0, 3), []);
 		assert.strictEqual(mapOldPositionToNew(patch, 2), 1);
 	});
 
 	it('limits partially deleted comment ranges to surviving lines', () => {
 		const patch = '@@ -1,4 +1,2 @@\n keep\n-first\n-second\n tail';
-		assert.deepStrictEqual(mapCommentRange(patch, 2, 3, 3), { start: 2, end: 2 });
-		assert.deepStrictEqual(mapCommentRange(patch, 1, 3, 3), { start: 1, end: 1 });
+		assert.deepStrictEqual(commentRanges(patch, 2, 3, 3), [{ start: 2, end: 2 }]);
+		assert.deepStrictEqual(commentRanges(patch, 1, 3, 3), [{ start: 1, end: 1 }]);
 	});
 
 	it('keeps positions within a replacement block', () => {
