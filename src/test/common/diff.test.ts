@@ -251,6 +251,13 @@ describe('review thread positions after local edits', () => {
 		}
 	});
 
+	it('anchors a deleted last line to the preceding line, not a trailing empty line', () => {
+		const patch = '@@ -1,2 +1 @@\n keep\n-removed';
+		assert.strictEqual(mapOldPositionToNew(patch, 2), 1);
+		assert.strictEqual(mapOldPositionToNew(patch, 2, 2), 1);
+		assert.strictEqual(mapOldPositionToNew('@@ -1 +0,0 @@\n-last', 1), 1);
+	});
+
 	it('keeps positions within a replacement block', () => {
 		const patch = '@@ -1,3 +1,3 @@\n-a\n-b\n-c\n+x\n+y\n+z';
 		assert.strictEqual(mapOldPositionToNew(patch, 2, 3), 2);

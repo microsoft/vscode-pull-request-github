@@ -41,7 +41,9 @@ function mapPosition(patch: string, line: number, reverse: boolean): number {
 	let removed = 0;
 	let added = 0;
 
-	const replacementPosition = () => targetStart + Math.min(line - start, Math.max(0, added - 1));
+	const replacementPosition = () => added === 0
+		? Math.max(1, targetStart - 1)
+		: targetStart + Math.min(line - start, added - 1);
 
 	for (const row of patchCoordinates(patch)) {
 		const from = reverse ? row.newLine : row.oldLine;
