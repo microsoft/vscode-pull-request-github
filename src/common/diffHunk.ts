@@ -270,7 +270,8 @@ export function getModifiedContentFromDiffHunk(originalContent: string, patch: s
 		const diffHunk: DiffHunk = diffHunkIter.value;
 		diffHunks.push(diffHunk);
 
-		const oriStartLine = diffHunk.oldLineNumber;
+		// A zero-length old range names the line before the insertion.
+		const oriStartLine = diffHunk.oldLineNumber + (diffHunk.oldLength === 0 ? 1 : 0);
 
 		for (let j = lastCommonLine + 1; j < oriStartLine; j++) {
 			right.push(left[j - 1]);

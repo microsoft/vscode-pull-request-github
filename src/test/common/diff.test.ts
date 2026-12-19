@@ -163,6 +163,15 @@ describe('diff hunk parsing', () => {
 	});
 
 	describe('getModifiedContentFromDiffHunk', () => {
+		it('applies an insertion to an empty file without adding an extra newline', () => {
+			assert.strictEqual(getModifiedContentFromDiffHunk('', '@@ -0,0 +1 @@\n+hello'), 'hello\n');
+		});
+
+		it('inserts after the old anchor when a hunk consumes no lines', () => {
+			const patch = '@@ -1,0 +2 @@\n+middle';
+			assert.strictEqual(getModifiedContentFromDiffHunk('first\nlast\n', patch), 'first\nmiddle\nlast\n');
+		});
+
 		const originalContent = [
 			`/*---------------------------------------------------------------------------------------------`,
 			`*  Copyright (c) Microsoft Corporation. All rights reserved.`,
