@@ -23,7 +23,7 @@ import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRe
 import { Protocol } from '../../common/protocol';
 import { GitHubRemote } from '../../common/remote';
 import { GHPRComment, GHPRCommentThread, TemporaryComment } from '../../github/prComment';
-import { DiffLine } from '../../common/diffHunk';
+import { DiffHunk, DiffLine } from '../../common/diffHunk';
 import { MockGitHubRepository } from '../mocks/mockGitHubRepository';
 import { GitApiImpl } from '../../api/api1';
 import { DiffSide, IComment, SubjectType } from '../../common/comment';
@@ -221,6 +221,29 @@ describe('ReviewCommentController', function () {
 		assert.strictEqual(firstController.commentController.id, `${ReviewCommentController.PREFIX}-${remote.owner}-${remote.repositoryName}-${activePullRequest.number}`);
 		assert.strictEqual(secondController.commentController.id, `${ReviewCommentController.PREFIX}-${otherRemote.owner}-${otherRemote.repositoryName}-${otherPullRequest.number}`);
 		assert.notStrictEqual(firstController.commentController.id, secondController.commentController.id);
+	});
+
+	it('keeps file comments available when local edits remove every commentable line', async function () {
+		const fileName = 'data/products.json';
+		const uri = vscode.Uri.joinPath(repository.rootUri, fileName);
+		const change = createLocalFileChange(uri, fileName, repository.rootUri);
+		const reviewModel = new ReviewModel();
+		reviewModel.localFileChanges = [change];
+		const controller = new TestReviewCommentController(reviewManager, manager, repository, reviewModel, gitApiImpl, telemetry);
+		const cancellation = new vscode.CancellationTokenSource();
+		context.subscriptions.push(controller, change, cancellation);
+		sinon.stub(gitApiImpl, 'repositories').get(() => [repository]);
+		sinon.stub(change.changeModel, 'diffHunks').resolves([new DiffHunk(1, 0, 2, 1, 0)]);
+		sinon.stub(repository, 'diffWith').resolves('@@ -2 +1,0 @@\n-deleted\n');
+
+		const document = { uri, lineCount: 3 } as vscode.TextDocument;
+		assert.deepStrictEqual(await controller.provideCommentingRanges(document, cancellation.token), {
+			ranges: [], enableFileComments: true,
+		});
+		const unrelated = { uri: vscode.Uri.joinPath(repository.rootUri, 'other.json'), lineCount: 3 } as vscode.TextDocument;
+		assert.deepStrictEqual(await controller.provideCommentingRanges(unrelated, cancellation.token), {
+			ranges: [], enableFileComments: false,
+		});
 	});
 
 	it('initializes workspace thread data', async function () {

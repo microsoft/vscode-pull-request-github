@@ -559,7 +559,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 			}
 
 			Logger.debug(`Providing ${ranges.length} commenting ranges for ${nodePath.basename(document.uri.fsPath)}.`, ReviewCommentController.ID);
-			return { ranges, enableFileComments: ranges.length > 0 };
+			return { ranges, enableFileComments: !!matchedFile };
 		} else {
 			Logger.debug('No commenting ranges: File scheme differs from repository scheme.', ReviewCommentController.ID);
 		}
