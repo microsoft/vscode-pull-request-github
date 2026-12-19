@@ -15,7 +15,7 @@ import { ReviewManager } from './reviewManager';
 import { ReviewModel } from './reviewModel';
 import { DiffSide, IReviewThread, SubjectType } from '../common/comment';
 import { getCommentingRanges } from '../common/commentingRanges';
-import { mapNewPositionToOld, mapOldPositionToNew } from '../common/diffPositionMapping';
+import { mapCommentRanges, mapNewPositionToOld, mapOldPositionToNew } from '../common/diffPositionMapping';
 import { commands, contexts } from '../common/executeCommands';
 import { GitChangeType, InMemFileChange } from '../common/file';
 import { disposeAll } from '../common/lifecycle';
@@ -543,13 +543,8 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 
 				const contentDiff = await this.getContentDiff(document.uri, matchedFile.fileName);
 
-				for (let i = 0; i < diffHunks.length; i++) {
-					const diffHunk = diffHunks[i];
-					const start = mapOldPositionToNew(contentDiff, diffHunk.newLineNumber, document.lineCount);
-					const end = mapOldPositionToNew(contentDiff, diffHunk.newLineNumber + diffHunk.newLength - 1, document.lineCount);
-					if (start > 0 && end > 0) {
-						ranges.push(new vscode.Range(start - 1, 0, end - 1, 0));
-					}
+				for (const mapped of mapCommentRanges(contentDiff, diffHunks, document.lineCount)) {
+					ranges.push(new vscode.Range(mapped.start - 1, 0, mapped.end - 1, 0));
 				}
 
 				if (ranges.length === 0) {
@@ -560,7 +555,7 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 			}
 
 			Logger.debug(`Providing ${ranges.length} commenting ranges for ${nodePath.basename(document.uri.fsPath)}.`, ReviewCommentController.ID);
-			return { ranges, enableFileComments: ranges.length > 0 };
+			return { ranges, enableFileComments: !!matchedFile };
 		} else {
 			Logger.debug('No commenting ranges: File scheme differs from repository scheme.', ReviewCommentController.ID);
 		}
