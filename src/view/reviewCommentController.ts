@@ -15,7 +15,7 @@ import { ReviewManager } from './reviewManager';
 import { ReviewModel } from './reviewModel';
 import { DiffSide, IReviewThread, SubjectType } from '../common/comment';
 import { getCommentingRanges } from '../common/commentingRanges';
-import { mapNewPositionToOld, mapOldPositionToNew } from '../common/diffPositionMapping';
+import { mapCommentRange, mapNewPositionToOld, mapOldPositionToNew } from '../common/diffPositionMapping';
 import { commands, contexts } from '../common/executeCommands';
 import { GitChangeType, InMemFileChange } from '../common/file';
 import { disposeAll } from '../common/lifecycle';
@@ -545,10 +545,9 @@ export class ReviewCommentController extends CommentControllerBase implements Co
 
 				for (let i = 0; i < diffHunks.length; i++) {
 					const diffHunk = diffHunks[i];
-					const start = mapOldPositionToNew(contentDiff, diffHunk.newLineNumber, document.lineCount);
-					const end = mapOldPositionToNew(contentDiff, diffHunk.newLineNumber + diffHunk.newLength - 1, document.lineCount);
-					if (start > 0 && end > 0) {
-						ranges.push(new vscode.Range(start - 1, 0, end - 1, 0));
+					const mapped = mapCommentRange(contentDiff, diffHunk.newLineNumber, diffHunk.newLength, document.lineCount);
+					if (mapped) {
+						ranges.push(new vscode.Range(mapped.start - 1, 0, mapped.end - 1, 0));
 					}
 				}
 

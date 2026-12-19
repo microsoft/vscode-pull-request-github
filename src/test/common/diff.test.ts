@@ -3,6 +3,7 @@ import { parseDiffHunk, DiffHunk, getModifiedContentFromDiffHunk } from '../../c
 import { DiffLine, DiffChangeType } from '../../common/diffHunk';
 import {
 	getDiffLineByPosition,
+	mapCommentRange,
 	mapNewPositionToOld,
 	mapOldPositionToNew,
 } from '../../common/diffPositionMapping';
@@ -256,6 +257,20 @@ describe('review thread positions after local edits', () => {
 		assert.strictEqual(mapOldPositionToNew(patch, 2), 1);
 		assert.strictEqual(mapOldPositionToNew(patch, 2, 2), 1);
 		assert.strictEqual(mapOldPositionToNew('@@ -1 +0,0 @@\n-last', 1), 1);
+	});
+
+	it('never offers a fallback thread location as a new comment target', () => {
+		const patch = '@@ -1,4 +1,2 @@\n keep\n-first\n-second\n tail';
+		assert.strictEqual(mapCommentRange(patch, 2, 2, 3), undefined);
+		assert.strictEqual(mapCommentRange('@@ -1 +0,0 @@\n-last', 1, 1, 1), undefined);
+		assert.strictEqual(mapCommentRange('', 2, 0, 3), undefined);
+		assert.strictEqual(mapOldPositionToNew(patch, 2), 1);
+	});
+
+	it('limits partially deleted comment ranges to surviving lines', () => {
+		const patch = '@@ -1,4 +1,2 @@\n keep\n-first\n-second\n tail';
+		assert.deepStrictEqual(mapCommentRange(patch, 2, 3, 3), { start: 2, end: 2 });
+		assert.deepStrictEqual(mapCommentRange(patch, 1, 3, 3), { start: 1, end: 1 });
 	});
 
 	it('keeps positions within a replacement block', () => {

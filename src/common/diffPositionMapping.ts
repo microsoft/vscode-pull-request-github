@@ -34,16 +34,24 @@ export function getDiffLineByPosition(diffHunks: DiffHunk[], diffLineNumber: num
 
 // Match unchanged lines exactly. Within a replacement, keep the relative
 // position up to the last replacement line. A pure deletion has no peer.
-function mapPosition(patch: string, line: number, reverse: boolean): number {
+function mapPosition(patch: string, line: number, reverse: boolean, boundary?: 'start' | 'end'): number {
 	let delta = 0;
 	let start = 0;
 	let targetStart = 0;
 	let removed = 0;
 	let added = 0;
 
-	const replacementPosition = () => added === 0
-		? Math.max(1, targetStart - 1)
-		: targetStart + Math.min(line - start, added - 1);
+	const replacementPosition = () => {
+		if (added > 0) {
+			return targetStart + Math.min(line - start, added - 1);
+		}
+		// Only existing threads can fall back to a neighbour. Trim new ranges
+		// inward so their endpoints cross when the entire hunk disappeared.
+		if (boundary) {
+			return boundary === 'start' ? targetStart : targetStart - 1;
+		}
+		return Math.max(1, targetStart - 1);
+	};
 
 	for (const row of patchCoordinates(patch)) {
 		const from = reverse ? row.newLine : row.oldLine;
@@ -87,4 +95,13 @@ export function mapOldPositionToNew(patch: string, line: number, documentLineCou
 // The editor passes and expects zero-based positions, unlike GitHub.
 export function mapNewPositionToOld(patch: string, line: number): number {
 	return mapPosition(patch, line + 1, true) - 1;
+}
+
+export function mapCommentRange(patch: string, firstLine: number, length: number, documentLineCount: number) {
+	if (firstLine < 1 || length < 1) {
+		return undefined;
+	}
+	const start = mapPosition(patch, firstLine, false, 'start');
+	const end = Math.min(mapPosition(patch, firstLine + length - 1, false, 'end'), documentLineCount);
+	return start <= end ? { start, end } : undefined;
 }
