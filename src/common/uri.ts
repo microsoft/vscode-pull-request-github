@@ -395,14 +395,15 @@ export namespace DataUri {
 			let cacheMiss: boolean = false;
 			let cachedContents: Buffer | undefined;
 			try {
+				const isStale = !localOnly && await isCacheStale(context, user);
 				const fileContents = await readAvatarFromCache(context, user);
 				if (!fileContents) {
 					throw new Error('Temporary state not initialized');
 				}
 				cachedContents = Buffer.from(fileContents);
 				innerImageContents = cachedContents;
-				if (!localOnly && await isCacheStale(context, user)) {
-					// The cached avatar is stale: keep the old contents as a fallback
+				if (isStale) {
+					// The cached avatar is stale: keep the old contents as the fallback
 					// and refresh from the network below.
 					throw new Error('Stale cache');
 				}

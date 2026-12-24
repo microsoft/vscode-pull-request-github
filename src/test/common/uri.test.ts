@@ -596,4 +596,36 @@ describe('DataUri.avatarCirclesAsImageDataUris', () => {
 		assert.deepStrictEqual(imageBytes2, updated);
 		assert.ok(fetcherCallCount > 0);
 	});
+
+	it('uses the latest cached bytes when the cache is refreshed concurrently', async function () {
+		const oldBytes = Buffer.from('old-avatar-bytes');
+		const newBytes = Buffer.from('new-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		// Start with an old (stale) cached avatar
+		fakeFs.setFile(file, oldBytes, Date.now() - 25 * 60 * 60 * 1000);
+
+		// Simulate another operation that updates the cache before our read
+		// by updating the file and mtime between staleness check and read.
+		const originalStat = fakeFs.stat.bind(fakeFs);
+		let statCalled = false;
+		fakeFs.stat = async (uri: vscode.Uri) => {
+			if (!statCalled) {
+				statCalled = true;
+				// Update the cache BEFORE calling originalStat so it returns fresh stat
+				fakeFs.setFile(file, newBytes, Date.now());
+			}
+			const result = await originalStat(uri);
+			return result;
+		};
+
+		fetcherCallCount = 0;
+		const fetcher = createCountingFetcher(Buffer.from('should-not-be-called'));
+		const result = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		assert.ok(result[0]);
+		const imageBytes = extractImageBytesFromDataUri(result[0]);
+		// Should use the new bytes, not the old bytes
+		assert.deepStrictEqual(imageBytes, newBytes);
+		// No network request should be made since cache is now fresh
+		assert.strictEqual(fetcherCallCount, 0);
+	});
 });
