@@ -497,6 +497,22 @@ describe('ReviewManager polling', function () {
 			assert.strictEqual(metadata?.model, closedPullRequest);
 			assert.ok(getPullRequestForBranch.calledOnceWithExactly('dev', 'octocat'));
 		});
+
+		it('does not look up a pull request when the tracked branch was deleted', async function () {
+			// After `git fetch --prune`, the branch has no upstream but its config still has the name of the remote
+			await repository.createBranch('deleted-upstream', true);
+			await repository.setConfig('branch.deleted-upstream.remote', 'origin');
+			await repository.setConfig('branch.deleted-upstream.merge', 'refs/heads/deleted-upstream');
+			await PullRequestGitHelper.associateBranchWithPullRequest(repository, openPullRequest, 'deleted-upstream');
+			const configs = await repository.getConfigs();
+			const createGitHubRepository = sinon.stub(manager, 'createGitHubRepository').resolves(githubRepository);
+
+			await reviewManager['checkGitHubForPrBranch'](await repository.getBranch('deleted-upstream'));
+
+			assert.strictEqual(createGitHubRepository.called, false);
+			assert.strictEqual(getPullRequestForBranch.called, false);
+			assert.deepStrictEqual(await repository.getConfigs(), configs);
+		});
 	});
 
 	it('caps backoff at the maximum interval', async function () {

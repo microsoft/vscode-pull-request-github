@@ -2684,6 +2684,10 @@ export class FolderRepositoryManager extends Disposable {
 			return null;
 		}
 		const protocol: Protocol = new Protocol(remoteUrl);
+		if (!protocol.owner) {
+			// Not a repository URL, for example the name of a remote when the upstream branch was deleted
+			return null;
+		}
 		let headGitHubRepo = this.findRepo((input) => compareIgnoreCase(input.remote.owner, protocol.owner) === 0 && compareIgnoreCase(input.remote.repositoryName, protocol.repositoryName) === 0);
 		if (!headGitHubRepo && this.gitHubRepositories.length > 0) {
 			const remote = parseRemote(protocol.repositoryName, remoteUrl, protocol);
