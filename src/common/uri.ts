@@ -265,6 +265,56 @@ export namespace DataUri {
 		}
 	}
 
+	// Tracks in-flight avatar refreshes keyed by cache URI to deduplicate
+	// concurrent refreshes for the same avatar.
+	const inFlightRefreshes = new Map<string, Promise<Buffer | undefined>>();
+
+	async function refreshAvatar(
+		imageSourceUrl: string,
+		context: vscode.ExtensionContext,
+		user: IAccount | ITeam,
+		fetcher: typeof fetch,
+	): Promise<Buffer | undefined> {
+		const cacheUri = fileCacheUri(context, user);
+		const key = cacheUri.toString();
+
+		const existing = inFlightRefreshes.get(key);
+		if (existing) {
+			return existing;
+		}
+
+		const promise = (async (): Promise<Buffer | undefined> => {
+			const doFetch = async (): Promise<Buffer | undefined> => {
+				const response = await fetcher(imageSourceUrl);
+				if (!response.ok) {
+					throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+				}
+				if (response.headers.get('content-type')?.startsWith('image/')) {
+					const buffer = await response.arrayBuffer();
+					if (buffer.byteLength === 0) {
+						throw new Error('Empty avatar image response');
+					}
+					await writeAvatarToCache(context, user, new Uint8Array(buffer));
+					return Buffer.from(buffer);
+				}
+				return undefined;
+			};
+			try {
+				return await doFetch();
+			} catch (e) {
+				// Retry once.
+				return await doFetch();
+			}
+		})();
+
+		inFlightRefreshes.set(key, promise);
+		try {
+			return await promise;
+		} finally {
+			inFlightRefreshes.delete(key);
+		}
+	}
+
 	export function asImageDataURI(contents: Buffer): vscode.Uri {
 		return vscode.Uri.parse(
 			`data:image/svg+xml;size:${contents.byteLength};base64,${contents.toString('base64')}`
@@ -363,33 +413,20 @@ export namespace DataUri {
 				} else {
 					cacheMiss = !cachedContents; // only a genuine miss adds a new cache-log entry
 					const theFetcher = fetcher ?? defaultFetcher;
-					const doFetch = async () => {
-						const response = await theFetcher(imageSourceUrl.toString());
-						if (!response.ok) {
-							throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-						}
-						if (response.headers.get('content-type')?.startsWith('image/')) {
-							const buffer = await response.arrayBuffer();
-							await writeAvatarToCache(context, user, new Uint8Array(buffer));
-							innerImageContents = Buffer.from(buffer);
-						}
-					};
 					try {
-						await doFetch();
-					} catch (e) {
-						// We retry once.
-						try {
-							await doFetch();
-						} catch (retryError) {
-							// Log the error and return a generic user icon instead of crashing
-							const userIdentifier = isITeam(user) ? `${user.org}/${user.slug}` : user.login || 'unknown';
-							Logger.error(`Failed to fetch avatar after retry for user ${userIdentifier}: ${retryError}`, 'avatarCirclesAsImageDataUris');
-							if (cachedContents) {
-								// Return the previously cached avatar instead of a generic icon.
-								innerImageContents = cachedContents;
-							} else {
-								return genericUserIconAsImageDataURI(width, height);
-							}
+						const newBuffer = await refreshAvatar(imageSourceUrl.toString(), context, user, theFetcher);
+						if (newBuffer) {
+							innerImageContents = newBuffer;
+						}
+					} catch (refreshError) {
+						// Log the error and return a generic user icon instead of crashing
+						const userIdentifier = isITeam(user) ? `${user.org}/${user.slug}` : user.login || 'unknown';
+						Logger.error(`Failed to fetch avatar after retry for user ${userIdentifier}: ${refreshError}`, 'avatarCirclesAsImageDataUris');
+						if (cachedContents) {
+							// Return the previously cached avatar instead of a generic icon.
+							innerImageContents = cachedContents;
+						} else {
+							return genericUserIconAsImageDataURI(width, height);
 						}
 					}
 				}

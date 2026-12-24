@@ -480,4 +480,120 @@ describe('DataUri.avatarCirclesAsImageDataUris', () => {
 		assert.strictEqual(result[0], undefined);
 		assert.strictEqual(fetcherCallCount, 0);
 	});
+
+	it('preserves the old cached avatar when a refresh returns an empty body', async function () {
+		const cached = Buffer.from('cached-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+		let callCount = 0;
+		const fetcher = async () => {
+			callCount++;
+			return {
+				ok: true,
+				status: 200,
+				statusText: 'OK',
+				headers: {
+					get: (name: string) => name.toLowerCase() === 'content-type' ? 'image/jpeg' : null,
+				},
+				arrayBuffer: async () => new ArrayBuffer(0),
+			} as any;
+		};
+		const result = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		assert.ok(result[0]);
+		const imageBytes = extractImageBytesFromDataUri(result[0]);
+		assert.deepStrictEqual(imageBytes, cached);
+		assert.strictEqual(callCount, 2);
+		// Verify old cache remains unchanged
+		const cachedContent = fakeFs.getContent(file);
+		assert.ok(cachedContent);
+		assert.deepStrictEqual(cachedContent, cached);
+		assert.ok(loggerErrorStub!.calledOnce);
+	});
+
+	it('returns a generic icon when a refresh returns an empty body with no cached avatar', async function () {
+		let callCount = 0;
+		const fetcher = async () => {
+			callCount++;
+			return {
+				ok: true,
+				status: 200,
+				statusText: 'OK',
+				headers: {
+					get: (name: string) => name.toLowerCase() === 'content-type' ? 'image/jpeg' : null,
+				},
+				arrayBuffer: async () => new ArrayBuffer(0),
+			} as any;
+		};
+		const result = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		assert.ok(result[0]);
+		assert.strictEqual(callCount, 2);
+		assert.ok(loggerErrorStub!.calledOnce);
+		// Verify no cache file was written (empty body should not be cached)
+		const file = cacheFileUri(context, user);
+		const cachedContent = fakeFs.getContent(file);
+		assert.strictEqual(cachedContent, undefined);
+	});
+
+	it('deduplicates concurrent stale-avatar refreshes for the same user', async function () {
+		const cached = Buffer.from('cached-avatar-bytes');
+		const updated = Buffer.from('updated-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+		let fetchCallCount = 0;
+		const fetcher = async () => {
+			fetchCallCount++;
+			// Simulate some delay to ensure both calls overlap
+			await new Promise(resolve => setTimeout(resolve, 10));
+			return {
+				ok: true,
+				status: 200,
+				statusText: 'OK',
+				headers: {
+					get: (name: string) => name.toLowerCase() === 'content-type' ? 'image/jpeg' : null,
+				},
+				arrayBuffer: async () => updated.buffer.slice(updated.byteOffset, updated.byteOffset + updated.byteLength),
+			} as any;
+		};
+		const [result1, result2] = await Promise.all([
+			DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher),
+			DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher),
+		]);
+		assert.ok(result1[0]);
+		assert.ok(result2[0]);
+		const imageBytes1 = extractImageBytesFromDataUri(result1[0]);
+		const imageBytes2 = extractImageBytesFromDataUri(result2[0]);
+		assert.deepStrictEqual(imageBytes1, updated);
+		assert.deepStrictEqual(imageBytes2, updated);
+		assert.strictEqual(fetchCallCount, 1);
+	});
+
+	it('allows a retry after a failed in-flight refresh', async function () {
+		const cached = Buffer.from('cached-avatar-bytes');
+		const updated = Buffer.from('updated-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+
+		// First call fails
+		let firstCallCount = 0;
+		const failingFetcher = async () => {
+			firstCallCount++;
+			throw new Error('network error');
+		};
+		const result1 = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, failingFetcher);
+		assert.ok(result1[0]);
+		const imageBytes1 = extractImageBytesFromDataUri(result1[0]);
+		assert.deepStrictEqual(imageBytes1, cached);
+		assert.strictEqual(firstCallCount, 2);
+		assert.ok(loggerErrorStub!.calledOnce);
+
+		// Second call should succeed (not permanently blocked by the failed refresh)
+		loggerErrorStub!.resetHistory();
+		fetcherCallCount = 0;
+		const successFetcher = createCountingFetcher(updated);
+		const result2 = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, successFetcher);
+		assert.ok(result2[0]);
+		const imageBytes2 = extractImageBytesFromDataUri(result2[0]);
+		assert.deepStrictEqual(imageBytes2, updated);
+		assert.ok(fetcherCallCount > 0);
+	});
 });
