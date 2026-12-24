@@ -206,6 +206,16 @@ export async function asTempStorageURI(uri: vscode.Uri, repository: Repository):
 export namespace DataUri {
 	const iconsFolder = 'userIcons';
 
+	// Avatars are considered stale after 24 hours and are refreshed from the network
+	// when network access is allowed.
+	const cacheExpirationPeriod = 24 * 60 * 60 * 1000;
+
+	// Timeout for avatar refresh requests to avoid indefinite hangs.
+	const avatarRefreshTimeout = 10 * 1000;
+
+	// Default fetcher using the imported cross-fetch implementation
+	const defaultFetcher = fetch;
+
 	function iconFilename(user: IAccount | ITeam): string {
 		// Include avatarUrl hash to invalidate cache when URL changes
 		const baseId = reviewerId(user);
@@ -245,6 +255,78 @@ export namespace DataUri {
 			return vscode.workspace.fs.readFile(file);
 		} catch (e) {
 			return;
+		}
+	}
+
+	async function isCacheStale(context: vscode.ExtensionContext, user: IAccount | ITeam): Promise<boolean> {
+		try {
+			const stat = await vscode.workspace.fs.stat(fileCacheUri(context, user));
+			return Date.now() - stat.mtime > cacheExpirationPeriod;
+		} catch (e) {
+			// Treat a missing or unreadable cache file as stale.
+			return true;
+		}
+	}
+
+	// Tracks in-flight avatar refreshes keyed by cache URI to deduplicate
+	// concurrent refreshes for the same avatar.
+	const inFlightRefreshes = new Map<string, Promise<Buffer | undefined>>();
+
+	async function refreshAvatar(
+		imageSourceUrl: string,
+		context: vscode.ExtensionContext,
+		user: IAccount | ITeam,
+		fetcher: typeof fetch,
+	): Promise<Buffer | undefined> {
+		const cacheUri = fileCacheUri(context, user);
+		const key = cacheUri.toString();
+
+		const existing = inFlightRefreshes.get(key);
+		if (existing) {
+			return existing;
+		}
+
+		const promise = (async (): Promise<Buffer | undefined> => {
+			const controller = new AbortController();
+			const timeoutId = setTimeout(() => controller.abort(), avatarRefreshTimeout);
+			try {
+				const doFetch = async (): Promise<Buffer | undefined> => {
+					const response = await fetcher(imageSourceUrl, { signal: controller.signal });
+					if (!response.ok) {
+						throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+					}
+					if (response.headers.get('content-type')?.startsWith('image/')) {
+						const buffer = await response.arrayBuffer();
+						if (buffer.byteLength === 0) {
+							throw new Error('Empty avatar image response');
+						}
+						await writeAvatarToCache(context, user, new Uint8Array(buffer));
+						return Buffer.from(buffer);
+					}
+					return undefined;
+				};
+				try {
+					return await doFetch();
+				} catch (e) {
+					// Do not retry when aborted due to timeout.
+					const isAborted = e instanceof Error && e.name === 'AbortError';
+					const signalAborted = controller.signal.aborted;
+					if (isAborted || signalAborted) {
+						throw e;
+					}
+					// Retry once for ordinary failures.
+					return await doFetch();
+				}
+			} finally {
+				clearTimeout(timeoutId);
+			}
+		})();
+
+		inFlightRefreshes.set(key, promise);
+		try {
+			return await promise;
+		} finally {
+			inFlightRefreshes.delete(key);
 		}
 	}
 
@@ -301,7 +383,14 @@ export namespace DataUri {
 		return avatarUrl?.includes('githubusercontent.com') ?? false;
 	}
 
-	export async function avatarCirclesAsImageDataUris(context: vscode.ExtensionContext, users: (IAccount | ITeam)[], height: number, width: number, localOnly?: boolean): Promise<(vscode.Uri | undefined)[]> {
+	export async function avatarCirclesAsImageDataUris(
+		context: vscode.ExtensionContext,
+		users: (IAccount | ITeam)[],
+		height: number,
+		width: number,
+		localOnly?: boolean,
+		fetcher?: typeof fetch,
+	): Promise<(vscode.Uri | undefined)[]> {
 		let cacheLogOrder: string[];
 		const cacheLog = cacheLogUri(context);
 		try {
@@ -319,39 +408,42 @@ export namespace DataUri {
 			}
 			let innerImageContents: Buffer | undefined;
 			let cacheMiss: boolean = false;
+			let cachedContents: Buffer | undefined;
 			try {
+				const isStale = !localOnly && await isCacheStale(context, user);
 				const fileContents = await readAvatarFromCache(context, user);
 				if (!fileContents) {
 					throw new Error('Temporary state not initialized');
 				}
-				innerImageContents = Buffer.from(fileContents);
+				cachedContents = Buffer.from(fileContents);
+				innerImageContents = cachedContents;
+				if (isStale) {
+					// The cached avatar is stale: keep the old contents as the fallback
+					// and refresh from the network below.
+					throw new Error('Stale cache');
+				}
 			} catch (e) {
 				if (localOnly) {
-					return;
-				}
-				cacheMiss = true;
-				const doFetch = async () => {
-					const response = await fetch(imageSourceUrl.toString());
-					if (!response.ok) {
-						throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-					}
-					if (response.headers.get('content-type')?.startsWith('image/')) {
-						const buffer = await response.arrayBuffer();
-						await writeAvatarToCache(context, user, new Uint8Array(buffer));
-						innerImageContents = Buffer.from(buffer);
-					}
-				};
-				try {
-					await doFetch();
-				} catch (e) {
-					// We retry once.
+					// Never make a network request. Use the cached avatar even if stale.
+					innerImageContents = cachedContents;
+				} else {
+					cacheMiss = !cachedContents; // only a genuine miss adds a new cache-log entry
+					const theFetcher = fetcher ?? defaultFetcher;
 					try {
-						await doFetch();
-					} catch (retryError) {
+						const newBuffer = await refreshAvatar(imageSourceUrl.toString(), context, user, theFetcher);
+						if (newBuffer) {
+							innerImageContents = newBuffer;
+						}
+					} catch (refreshError) {
 						// Log the error and return a generic user icon instead of crashing
 						const userIdentifier = isITeam(user) ? `${user.org}/${user.slug}` : user.login || 'unknown';
-						Logger.error(`Failed to fetch avatar after retry for user ${userIdentifier}: ${retryError}`, 'avatarCirclesAsImageDataUris');
-						return genericUserIconAsImageDataURI(width, height);
+						Logger.error(`Failed to fetch avatar after retry for user ${userIdentifier}: ${refreshError}`, 'avatarCirclesAsImageDataUris');
+						if (cachedContents) {
+							// Return the previously cached avatar instead of a generic icon.
+							innerImageContents = cachedContents;
+						} else {
+							return genericUserIconAsImageDataURI(width, height);
+						}
 					}
 				}
 			}
