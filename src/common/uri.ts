@@ -210,6 +210,9 @@ export namespace DataUri {
 	// when network access is allowed.
 	const cacheExpirationPeriod = 24 * 60 * 60 * 1000;
 
+	// Timeout for avatar refresh requests to avoid indefinite hangs.
+	const avatarRefreshTimeout = 10 * 1000;
+
 	// Default fetcher using the imported cross-fetch implementation
 	const defaultFetcher = fetch;
 
@@ -284,26 +287,38 @@ export namespace DataUri {
 		}
 
 		const promise = (async (): Promise<Buffer | undefined> => {
-			const doFetch = async (): Promise<Buffer | undefined> => {
-				const response = await fetcher(imageSourceUrl);
-				if (!response.ok) {
-					throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-				}
-				if (response.headers.get('content-type')?.startsWith('image/')) {
-					const buffer = await response.arrayBuffer();
-					if (buffer.byteLength === 0) {
-						throw new Error('Empty avatar image response');
-					}
-					await writeAvatarToCache(context, user, new Uint8Array(buffer));
-					return Buffer.from(buffer);
-				}
-				return undefined;
-			};
+			const controller = new AbortController();
+			const timeoutId = setTimeout(() => controller.abort(), avatarRefreshTimeout);
 			try {
-				return await doFetch();
-			} catch (e) {
-				// Retry once.
-				return await doFetch();
+				const doFetch = async (): Promise<Buffer | undefined> => {
+					const response = await fetcher(imageSourceUrl, { signal: controller.signal });
+					if (!response.ok) {
+						throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+					}
+					if (response.headers.get('content-type')?.startsWith('image/')) {
+						const buffer = await response.arrayBuffer();
+						if (buffer.byteLength === 0) {
+							throw new Error('Empty avatar image response');
+						}
+						await writeAvatarToCache(context, user, new Uint8Array(buffer));
+						return Buffer.from(buffer);
+					}
+					return undefined;
+				};
+				try {
+					return await doFetch();
+				} catch (e) {
+					// Do not retry when aborted due to timeout.
+					const isAborted = e instanceof Error && e.name === 'AbortError';
+					const signalAborted = controller.signal.aborted;
+					if (isAborted || signalAborted) {
+						throw e;
+					}
+					// Retry once for ordinary failures.
+					return await doFetch();
+				}
+			} finally {
+				clearTimeout(timeoutId);
 			}
 		})();
 

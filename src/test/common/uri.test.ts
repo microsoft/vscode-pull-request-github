@@ -628,4 +628,187 @@ describe('DataUri.avatarCirclesAsImageDataUris', () => {
 		// No network request should be made since cache is now fresh
 		assert.strictEqual(fetcherCallCount, 0);
 	});
+
+	function useAsyncFakeTimers() {
+		return sinonSandbox.useFakeTimers() as ReturnType<SinonSandbox['useFakeTimers']> & {
+			tickAsync(ms: number): Promise<number>;
+		};
+	}
+
+	function createAbortableHangingFetcher(onAbort?: (signal: AbortSignal | undefined) => void, onCall?: () => void) {
+		let resolveStarted!: () => void;
+		const started = new Promise<void>(resolve => {
+			resolveStarted = resolve;
+		});
+		const fetcher = async (_url: string, options?: { signal?: AbortSignal }) => {
+			onCall?.();
+			return new Promise<Response>((_resolve, reject) => {
+				options?.signal?.addEventListener('abort', () => {
+					onAbort?.(options?.signal);
+					const err = new Error('The operation was aborted.') as Error & { name?: string };
+					err.name = 'AbortError';
+					reject(err);
+				});
+				resolveStarted();
+			});
+		};
+		return { fetcher, started };
+	}
+
+	it('returns old cached bytes when a stale avatar refresh times out', async function () {
+		const clock = useAsyncFakeTimers();
+		const cached = Buffer.from('cached-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+
+		let abortSignal: AbortSignal | undefined;
+		let aborted = false;
+		const { fetcher, started } = createAbortableHangingFetcher((signal) => {
+			aborted = true;
+			abortSignal = signal;
+		});
+
+		const promise = DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		await started;
+		await clock.tickAsync(10_000);
+		const result = await promise;
+		assert.ok(result[0]);
+		const imageBytes = extractImageBytesFromDataUri(result[0]);
+		assert.deepStrictEqual(imageBytes, cached);
+		assert.ok(aborted, 'AbortSignal should have been aborted');
+		assert.ok(abortSignal?.aborted, 'AbortController should be aborted');
+	});
+
+	it('completes a mixed batch when one stale avatar refresh times out', async function () {
+		const clock = useAsyncFakeTimers();
+		const fresh = Buffer.from('fresh-avatar-bytes');
+		const cached = Buffer.from('cached-avatar-bytes');
+		const freshUser: IAccount = {
+			login: 'fresh-user',
+			id: '2',
+			avatarUrl: 'https://avatars.githubusercontent.com/u/2?v=1',
+			url: 'https://github.com/fresh-user',
+			accountType: AccountType.User,
+		};
+		const freshFile = cacheFileUri(context, freshUser);
+		fakeFs.setFile(freshFile, fresh, Date.now());
+
+		const staleFile = cacheFileUri(context, user);
+		fakeFs.setFile(staleFile, cached, Date.now() - 25 * 60 * 60 * 1000);
+
+		let aborted = false;
+		const { fetcher, started } = createAbortableHangingFetcher(() => {
+			aborted = true;
+		});
+
+		const promise = DataUri.avatarCirclesAsImageDataUris(context, [user, freshUser], width, height, false, fetcher);
+		await started;
+		await clock.tickAsync(10_000);
+		const results = await promise;
+		assert.ok(results[0]);
+		assert.ok(results[1]);
+		const freshBytes = extractImageBytesFromDataUri(results[1]!);
+		assert.deepStrictEqual(freshBytes, fresh);
+		const cachedBytes = extractImageBytesFromDataUri(results[0]!);
+		assert.deepStrictEqual(cachedBytes, cached);
+		assert.ok(aborted, 'AbortSignal should have been aborted');
+	});
+
+	it('shares one fetch for concurrent stale avatar timeouts', async function () {
+		const clock = useAsyncFakeTimers();
+		const cached = Buffer.from('cached-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+
+		let fetchCallCount = 0;
+		let aborted = false;
+		const { fetcher, started } = createAbortableHangingFetcher(
+			() => { aborted = true; },
+			() => { fetchCallCount++; },
+		);
+
+		const p1 = DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		const p2 = DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		await started;
+		await clock.tickAsync(10_000);
+		const [result1, result2] = await Promise.all([p1, p2]);
+		assert.ok(result1[0]);
+		assert.ok(result2[0]);
+		assert.deepStrictEqual(extractImageBytesFromDataUri(result1[0]), cached);
+		assert.deepStrictEqual(extractImageBytesFromDataUri(result2[0]), cached);
+		assert.strictEqual(fetchCallCount, 1, 'Concurrent calls should share one fetch');
+		assert.ok(aborted, 'AbortSignal should have been aborted');
+	});
+
+	it('allows a subsequent refresh after a timed-out refresh', async function () {
+		const clock = useAsyncFakeTimers();
+		const cached = Buffer.from('cached-avatar-bytes');
+		const updated = Buffer.from('updated-avatar-bytes');
+		const file = cacheFileUri(context, user);
+		fakeFs.setFile(file, cached, Date.now() - 25 * 60 * 60 * 1000);
+
+		// First call: fetcher hangs until abort
+		let aborted = false;
+		const { fetcher: slowFetcher, started } = createAbortableHangingFetcher(() => {
+			aborted = true;
+		});
+
+		const p1 = DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, slowFetcher);
+		await started;
+		await clock.tickAsync(10_000);
+		const result1 = await p1;
+		assert.ok(result1[0]);
+		assert.deepStrictEqual(extractImageBytesFromDataUri(result1[0]), cached);
+		assert.ok(aborted);
+
+		// Second call: fetcher succeeds quickly
+		let fetchCallCount = 0;
+		const successFetcher = async () => {
+			fetchCallCount++;
+			return {
+				ok: true,
+				status: 200,
+				statusText: 'OK',
+				headers: {
+					get: (name: string) => name.toLowerCase() === 'content-type' ? 'image/jpeg' : null,
+				},
+				arrayBuffer: async () => updated.buffer.slice(updated.byteOffset, updated.byteOffset + updated.byteLength),
+			} as any;
+		};
+
+		const result2 = await DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, successFetcher);
+		assert.ok(result2[0]);
+		assert.deepStrictEqual(extractImageBytesFromDataUri(result2[0]), updated);
+		assert.strictEqual(fetchCallCount, 1);
+	});
+
+	it('returns generic icon when a stale refresh with no cached avatar times out', async function () {
+		const clock = useAsyncFakeTimers();
+		// No cached avatar exists
+		const file = cacheFileUri(context, user);
+		assert.strictEqual(fakeFs.getContent(file), undefined);
+
+		let aborted = false;
+		const { fetcher, started } = createAbortableHangingFetcher(() => {
+			aborted = true;
+		});
+
+		const promise = DataUri.avatarCirclesAsImageDataUris(context, [user], width, height, false, fetcher);
+		await started;
+		await clock.tickAsync(10_000);
+		const result = await promise;
+		assert.ok(result[0]);
+		// Verify generic icon SVG was returned
+		const uriString = result[0]!.toString(true);
+		assert.ok(uriString.startsWith('data:image/svg+xml'));
+		const base64Start = uriString.indexOf('base64,');
+		assert.ok(base64Start !== -1);
+		const svg = Buffer.from(uriString.substring(base64Start + 7), 'base64').toString('utf8');
+		assert.ok(svg.includes('currentColor'));
+		assert.ok(svg.includes('viewBox="0 0 16 16"'));
+		// Verify the request was aborted
+		assert.ok(aborted, 'AbortSignal should have been aborted');
+		// Verify no empty cache entry was written
+		assert.strictEqual(fakeFs.getContent(file), undefined);
+	});
 });
