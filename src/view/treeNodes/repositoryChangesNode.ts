@@ -18,6 +18,7 @@ import { BaseTreeNode, TreeNode } from './treeNode';
 import { compareIgnoreCase } from '../../common/utils';
 
 export class RepositoryChangesNode extends TreeNode implements vscode.TreeItem {
+	private readonly _onDidDispose = this._register(new vscode.EventEmitter<void>());
 	private _filesCategoryNode?: FilesCategoryNode;
 	private _commitsCategoryNode?: CommitsNode;
 	public command?: vscode.Command;
@@ -105,16 +106,35 @@ export class RepositoryChangesNode extends TreeNode implements vscode.TreeItem {
 		}
 	}
 
+	override dispose(): void {
+		if (this.isDisposed) {
+			return;
+		}
+		this._onDidDispose.fire();
+		super.dispose();
+		this._children = undefined;
+		this._filesCategoryNode = undefined;
+		this._commitsCategoryNode = undefined;
+	}
+
 	override async getChildren(): Promise<TreeNode[]> {
-		await this._progress.progress;
+		if (this.isDisposed) {
+			return [];
+		}
+
+		await this._progress.waitForProgress(this._onDidDispose.event);
+		if (this.isDisposed) {
+			return [];
+		}
+
 		if (!this._filesCategoryNode || !this._commitsCategoryNode) {
 			Logger.appendLine(`Creating file and commit nodes for PR #${this.pullRequestModel.number}`, PR_TREE);
-			this._filesCategoryNode = new FilesCategoryNode(this, this._reviewModel, this.pullRequestModel);
-			this._commitsCategoryNode = new CommitsNode(
+			this._filesCategoryNode = this._register(new FilesCategoryNode(this, this._reviewModel, this.pullRequestModel));
+			this._commitsCategoryNode = this._register(new CommitsNode(
 				this,
 				this._pullRequestManager,
 				this.pullRequestModel,
-			);
+			));
 		}
 		this._children = [this._filesCategoryNode, this._commitsCategoryNode];
 		return this._children;
