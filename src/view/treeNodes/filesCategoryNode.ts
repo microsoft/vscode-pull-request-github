@@ -17,6 +17,7 @@ export class FilesCategoryNode extends TreeNode implements vscode.TreeItem {
 	public override readonly label: string = vscode.l10n.t('Files');
 	public collapsibleState: vscode.TreeItemCollapsibleState;
 	private directories: TreeNode[] = [];
+	private readonly pendingFileRequests: ((nodes: TreeNode[]) => void)[] = [];
 
 	constructor(
 		parent: TreeNodeParent,
@@ -27,6 +28,7 @@ export class FilesCategoryNode extends TreeNode implements vscode.TreeItem {
 		this.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
 		this.childrenDisposables = [];
 		this.childrenDisposables.push(this._reviewModel.onDidChangeLocalFileChanges(() => {
+			this.finishLoading();
 			Logger.appendLine(`Local files have changed, refreshing Files node`, PR_TREE);
 			this.refresh(this);
 		}));
@@ -52,21 +54,35 @@ export class FilesCategoryNode extends TreeNode implements vscode.TreeItem {
 		}));
 	}
 
+	private finishLoading(): void {
+		for (const resolve of this.pendingFileRequests) {
+			resolve([]);
+		}
+		this.pendingFileRequests.length = 0;
+	}
+
+	override dispose(): void {
+		super.dispose();
+		this.finishLoading();
+		this._children = undefined;
+		this.directories = [];
+	}
+
 	getTreeItem(): vscode.TreeItem {
 		return this;
 	}
 
 	override async getChildren(): Promise<TreeNode[]> {
+		if (this.isDisposed) {
+			return [];
+		}
 		super.getChildren(false);
 
 		Logger.appendLine(`Getting children for Files node`, PR_TREE);
 		if (!this._reviewModel.hasLocalFileChanges) {
-			// Provide loading feedback until we get the files.
+			// Wait for the file refresh or for this review to leave the tree.
 			return new Promise<TreeNode[]>(resolve => {
-				const promiseResolver = this._reviewModel.onDidChangeLocalFileChanges(() => {
-					resolve([]);
-					promiseResolver.dispose();
-				});
+				this.pendingFileRequests.push(resolve);
 			});
 		}
 
